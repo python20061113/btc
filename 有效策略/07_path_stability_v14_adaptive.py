@@ -1,0 +1,213 @@
+# -*- coding: utf-8 -*-
+"""前半程路径稳定 v14：严格主信号 + 小仓扩展信号。
+
+严格分支复用稳定、斜率同向和贴线时间约束；扩展分支保留 v6 的覆盖面，
+但只使用小仓。全部特征截止于入场时，不读取本局未来或结算结果。
+"""
+import math
+
+ENABLED = True
+
+STRATEGY = {
+    "name": "07_前半程稳定_v14_双层日稳",
+    "mode": "momentum",
+    "stake": 0.25,
+    "entry_start": 180,
+    "entry_end": 185,
+    "lookback": 15,
+    "trend_lookback": 180,
+    "min_speed": 0.0,
+    "min_impulse": 0.0,
+    "min_distance": 0.0,
+    "min_entry_ask": 0.20,
+    "max_entry_ask": 0.85,
+    "max_spread": 0.04,
+    "tp": None,
+    "exit_remaining": 0,
+    "stop_loss": None,
+    "flip_multiple": 0.0,
+    "flip_min_impulse": 9999.0,
+    "screen_seconds": 150,
+    "max_danger_1": 3,
+    "max_danger_2": 2,
+    "max_danger_3": 1,
+    "max_near_duration": 30.0,
+    "minimum_near_band": 8.0,
+    "maximum_near_band": 30.0,
+    "near_band_vol_multiple": 0.80,
+    "safe_band_multiple": 2.5,
+    "fallback_min_lead_multiple": 1.25,
+    "strict_max_ask": 0.80,
+    "strict_stake": 2.0,
+    "fallback_stake": 0.25,
+    "hold_to_settlement": False,
+    "cross_confirm_seconds": 3.0,
+    "cross_exit_max_bid": 0.15,
+}
+
+
+def _finite(value):
+    return isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _sample(points):
+    sampled = []
+    last_stamp = 0
+    for stamp, price in points:
+        if stamp - last_stamp >= 3000:
+            sampled.append((stamp, price))
+            last_stamp = stamp
+    return sampled
+
+
+def _path_metrics(points, target, near_band, safe_band, start_ms):
+    """Return v6 danger counts plus v13 crossings and time near the target."""
+    v6 = [0, 0, 0]
+    crossings = [0, 0, 0]
+    last_safe_side = 0
+    last_line_side = 0
+    inside_near = False
+    near_duration = 0.0
+    previous_elapsed = None
+    for stamp, price in _sample(points):
+        elapsed = (stamp - start_ms) / 1000.0
+        if elapsed > 150:
+            break
+        index = 0 if elapsed < 60 else 1 if elapsed < 120 else 2
+        distance = price - target
+        line_side = 1 if distance >= 0 else -1
+        safe_side = 1 if distance >= safe_band else -1 if distance <= -safe_band else 0
+        near = abs(distance) <= near_band
+        if near and previous_elapsed is not None:
+            near_duration += max(0.0, elapsed - previous_elapsed)
+        danger = False
+        if near and not inside_near:
+            danger = True
+            inside_near = True
+        elif not near:
+            inside_near = False
+        if safe_side:
+            if last_safe_side and safe_side != last_safe_side:
+                danger = True
+            last_safe_side = safe_side
+        if danger:
+            v6[index] += 1
+        if last_line_side and line_side != last_line_side:
+            crossings[index] += 1
+        last_line_side = line_side
+        previous_elapsed = elapsed
+    if inside_near:
+        v6[2] += 1
+    return tuple(v6), tuple(crossings), near_duration
+
+
+def decide(context):
+    state = context["state"]["round"]
+    if state.get("screen_blocked"):
+        return None
+    p = context["params"]
+    elapsed = context.get("elapsed")
+    target = context.get("target")
+    reference = context.get("reference")
+    if not all(_finite(value) for value in (elapsed, target, reference)):
+        return None
+    if elapsed < p["entry_start"]:
+        return None
+    if not state.get("screened"):
+        start_ms = int(context["round"]["start"] * 1000)
+        cutoff_ms = start_ms + int(p["screen_seconds"] * 1000)
+        points = [(stamp, price) for stamp, price in context["price"].points(elapsed + 1)
+                  if start_ms <= stamp <= cutoff_ms]
+        if len(points) < p["screen_seconds"] * 0.80:
+            state["screen_blocked"] = True
+            return None
+        squared = 0.0
+        steps = 0
+        for (t0, x0), (t1, x1) in zip(points, points[1:]):
+            seconds = (t1 - t0) / 1000.0
+            if 0 < seconds <= 5:
+                squared += (x1 - x0) ** 2 / seconds
+                steps += 1
+        sigma = math.sqrt(squared / steps) if steps else 0.0
+        near_band = max(p["minimum_near_band"], min(
+            p["maximum_near_band"], p["near_band_vol_multiple"] * sigma * math.sqrt(10.0)))
+        safe_band = near_band * p["safe_band_multiple"]
+        v6, crossings, near_duration = _path_metrics(points, target, near_band, safe_band, start_ms)
+        limits = (p["max_danger_1"], p["max_danger_2"], p["max_danger_3"])
+        v6_pass = all(value <= limit for value, limit in zip(v6, limits))
+        strict_pass = (all(value <= limit for value, limit in zip(crossings, limits))
+                       and near_duration <= p["max_near_duration"])
+        state.update(screened=True, near_band=near_band, v6=v6, crossings=crossings,
+                     near_duration=near_duration, v6_pass=v6_pass, strict_pass=strict_pass)
+        if not v6_pass and not strict_pass:
+            state["screen_blocked"] = True
+            return None
+    distance = reference - target
+    side = "up" if distance > 0 else "down"
+    direction = 1 if side == "up" else -1
+    lead_ratio = abs(distance) / max(state["near_band"], 1e-9)
+    ask = context.get(side + "_ask")
+    bid = context.get(side + "_bid")
+    if not _finite(ask) or not _finite(bid) or ask < bid or ask - bid > p["max_spread"]:
+        return None
+    slope_60 = context["price"].slope(60)
+    slope_30 = context["price"].slope(30)
+    impulse_15 = context["price"].change(15)
+    strict_signal = (state["strict_pass"] and slope_60 is not None and slope_60 * direction >= 0
+                     and p["min_entry_ask"] <= ask <= p["strict_max_ask"])
+    fallback_signal = (state["v6_pass"] and lead_ratio >= p["fallback_min_lead_multiple"]
+                       and p["min_entry_ask"] <= ask <= p["max_entry_ask"]
+                       and impulse_15 is not None and impulse_15 * direction > 0
+                       and slope_30 is not None and slope_30 * direction > 0)
+    if strict_signal:
+        amount, tier = p["strict_stake"], "strict"
+    elif fallback_signal:
+        amount, tier = p["fallback_stake"], "fallback"
+    else:
+        state["screen_blocked"] = True
+        return None
+    return {
+        "side": side,
+        "amount": amount,
+        "hold_to_settlement": bool(p["hold_to_settlement"]),
+        "reason": "stable_path_two_tier",
+        "metadata": {"tier": tier, "lead_ratio": round(lead_ratio, 3),
+                     "v6_dangers": list(state["v6"]), "crossings": list(state["crossings"]),
+                     "near_duration": round(state["near_duration"], 3),
+                     "impulse_15": round(impulse_15, 3) if impulse_15 is not None else None,
+                     "slope_30": round(slope_30, 5) if slope_30 is not None else None},
+    }
+
+
+def should_exit(context):
+    """Exit only after a target-line crossing is confirmed as a real reversal."""
+    p = context["params"]
+    position = context.get("position") or {}
+    side = position.get("side")
+    distance = context.get("distance")
+    if not _finite(distance):
+        return None
+    direction = 1 if side == "up" else -1 if side == "down" else 0
+    if not direction:
+        return None
+
+    state = context["state"]["round"]
+    opposite = distance * direction <= 0
+    if not opposite:
+        state.pop("cross_armed_ms", None)
+        return None
+
+    now_ms = context["price"].now_ms
+    armed_ms = state.setdefault("cross_armed_ms", now_ms)
+    age = (now_ms - armed_ms) / 1000.0
+    if age < p["cross_confirm_seconds"]:
+        return None
+
+    impulse_5 = context["price"].change(5)
+    slope_15 = context["price"].slope(15)
+    continuing = ((impulse_5 is not None and impulse_5 * direction < 0)
+                  or (slope_15 is not None and slope_15 * direction < 0))
+    chosen_bid = context.get(side + "_bid")
+    if continuing and _finite(chosen_bid) and chosen_bid <= p["cross_exit_max_bid"]:
+        return "cross_and_market_collapse_stop"
+    return None

@@ -1,0 +1,17 @@
+# Python cache & build artifacts
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+
+# Local secrets & runtime configs (NEVER commit!)
+config.py
+.env
+*.sqlite
+*.sqlite3
+*.db
+*.log
+
+# Large binary (distributed via GitHub Releases)
+*.exe
