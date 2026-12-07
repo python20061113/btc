@@ -22,7 +22,7 @@ ENABLED = True
 STRATEGY = {
     "name": "W3_盘口压力_毒性过滤剥头皮",
     "mode": "momentum",
-    "allow_reentry": True,
+    "allow_reentry": False,
     "stake": 1.30,
     "entry_start": 30,
     "entry_end": 265,
@@ -42,9 +42,9 @@ STRATEGY = {
     "continuous_lookback_seconds": 120,
     "min_clean_rounds": 0,
     # 高频闭环与仓位
-    "max_trades_per_round": 3,
+    "max_trades_per_round": 1,
     "max_round_spend": 4.50,
-    "reentry_cooldown_seconds": 10.0,
+    "reentry_cooldown_seconds": 60.0,
     "cont_stake": 1.40,
     "elastic_stake": 1.20,
     "min_stake": 1.00,
@@ -55,12 +55,12 @@ STRATEGY = {
     "min_same_ask_frames": 3,
     "max_rem_peak_ratio": 0.45,
     "max_replenish_ratio": 0.25,
-    "min_ask_drop": 0.055,
-    "min_abnormal_drop": 0.05,
+    "min_ask_drop": 0.08,
+    "min_abnormal_drop": 0.075,
     # 速度感知退出参数
-    "tp_net_usdt": 0.09,
-    "trail_arm_usdt": 0.06,
-    "trail_dd_usdt": 0.03,
+    "tp_net_usdt": 0.18,
+    "trail_arm_usdt": 0.12,
+    "trail_dd_usdt": 0.05,
     "abort_toxicity": 0.72,
     "max_hold_seconds": 20.0,
 }

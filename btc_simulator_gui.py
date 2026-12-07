@@ -30,12 +30,26 @@ from pathlib import Path
 from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundHistoryView,
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
- build_account_context, build_spot_context)
+ build_account_context, build_spot_context,
+ SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles)
 
 ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
 TZ=timezone(timedelta(hours=8))
 USER_DIR=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local'/'share')))/'BTCReplay'
 USER_DIR.mkdir(parents=True,exist_ok=True)
+
+
+def default_data_root():
+ return Path(r'E:\预测数据') if Path('E:\\').exists() else (USER_DIR/'data')
+
+
+def default_strategy_folder():
+ for candidate in (ROOT/'有效策略',ROOT/'BTC'/'有效策略',Path.cwd()/'有效策略'):
+  if candidate.is_dir():
+   return str(candidate)
+ return ''
+
+
 CONFIG=USER_DIR/'settings.json'
 MAX_IMPUTED_SAMPLE_SECONDS=2
 STRATEGY_SIGNALS={}
@@ -43,7 +57,7 @@ STRATEGY_EXITS={}
 STRATEGY_SIZERS={}
 SAFETY_MODULE=None
 DEFAULTS={
- 'database':r'E:\预测数据\BTC五分钟_当前长期数据.sqlite','output':'',
+ 'database':str(default_data_root()/'BTC五分钟_当前长期数据.sqlite'),'output':'',
  'day':'','coverage_mode':'window','initial_cash':100.0,'latency_ms':1000,'signal_max_age_seconds':2,
  'fee_bps_override':None,'beijing_hours':[],
  'profiles':[
@@ -952,7 +966,10 @@ class DesktopApp:
   self.tk,self.ttk,self.root=tk,ttk,root;root.title('BTC 五分钟历史模拟盘');root.geometry('1280x900');root.minsize(1050,720)
   self.settings=load_config();self.dataset=None;self.start=self.end=0;self.cache={};self.busy=False;self.events=queue.Queue();self.drag=None;self.drop_refs=None;self.backtest_selection={};self.strategy_selector_window=None;self.strategy_selector_body=None
   self.backtest_generation=0;self.backtest_cancel_event=None;self.backtest_pause_event=None;self.backtest_restart_job=None;self.restart_after_dataset_load=False
-  self.strategy_folder=tk.StringVar(value=self.settings.get('strategy_folder',''))
+  saved_folder=str(self.settings.get('strategy_folder','') or '').strip()
+  if not saved_folder or not Path(saved_folder).expanduser().is_dir():
+   saved_folder=default_strategy_folder()
+  self.strategy_folder=tk.StringVar(value=saved_folder)
   self.backtest_range_start=tk.StringVar(value=self.settings.get('backtest_range_start',''))
   self.backtest_range_end=tk.StringVar(value=self.settings.get('backtest_range_end',''))
   self.bt_start_date=tk.StringVar();self.bt_start_hour=tk.StringVar();self.bt_start_minute=tk.StringVar()
@@ -1081,14 +1098,14 @@ class DesktopApp:
   self.live_panel=LiveSimulationPanel(self.live_host,tk,ttk,dict(
    profiles=lambda:self.settings['profiles'],reload=lambda:self.reload_strategies(quiet=False),runtime=self.live_runtime,
    history_db=lambda:self.dataset['path'] if self.dataset and self.dataset.get('kind')=='sqlite' else self.settings.get('database',''),
-   config_paths=lambda:[ROOT/'config.py',Path.cwd()/'config.py',ROOT.parent/'config.py',ROOT.parent/'btc_recorder_v2'/'config.py'],
+   config_paths=lambda:[ROOT/'config.py',ROOT/'BTC'/'config.py',Path.cwd()/'config.py',ROOT.parent/'config.py',ROOT.parent/'btc_recorder_v2'/'config.py'],
    risk_path=lambda:USER_DIR/'live_daily_risk.json',report_path=lambda:USER_DIR/'live_last_report.json'))
   from real_trader import RealTradingPanel
   self.real_panel=RealTradingPanel(self.real_host,tk,ttk,dict(
    profiles=lambda:self.settings['profiles'],runtime=self.live_runtime,
    history_db=lambda:self.dataset['path'] if self.dataset and self.dataset.get('kind')=='sqlite' else self.settings.get('database',''),
-   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:Path(r'E:\预测数据\真实盘账本\real_trading.sqlite'),
-   log_dir=lambda:Path(r'E:\预测数据\真实交易日志')))
+   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:default_data_root()/'真实盘账本'/'real_trading.sqlite',
+   log_dir=lambda:default_data_root()/'真实交易日志'))
   self.show_mode('history')
   self.install_drop();root.after(100,self.poll);root.after(150,lambda:self.reload_strategies(quiet=True))
   root.after(250,self.load_default_database)
@@ -1527,7 +1544,7 @@ class DesktopApp:
 
  def rebuild_backtest_selector(self,profiles,initial=False):
   names=[p['name'] for p in profiles]
-  if hasattr(self,'trade_strategy_box'):self.trade_strategy_box['values']=names
+  if hasattr(self,'trade_strategy_box'):self.refresh_trade_strategy_box()
   if initial:
    configured=self.settings.get('backtest_selected')
    selected=set(names if configured is None else configured)
@@ -1545,24 +1562,96 @@ class DesktopApp:
  def open_strategy_selector(self):
   if self.strategy_selector_window is not None and self.strategy_selector_window.winfo_exists():
    self.strategy_selector_window.lift();self.strategy_selector_window.focus_force();return
+  self._sel_series_filter='全部系列'
+  self._sel_cat_filter='全部类型'
   window=self.tk.Toplevel(self.root);self.strategy_selector_window=window
-  window.title('选择策略');window.transient(self.root);window.resizable(False,False)
+  window.title('选择策略（按系列 / 按类型筛选勾选）');window.transient(self.root);window.geometry('640x640');window.minsize(540,480)
   window.protocol('WM_DELETE_WINDOW',self.close_strategy_selector)
-  self.ttk.Label(window,text='连续勾选需要回测的策略；最后点击项作为当前查看策略。',padding=(12,10,12,6)).pack(fill='x')
-  self.strategy_selector_body=self.ttk.Frame(window,padding=(12,2,12,8));self.strategy_selector_body.pack(fill='both',expand=True)
+  self.ttk.Label(window,text='先按系列或按类型筛选，再逐个勾选或“全选当前”；切换筛选条件会保留已勾选项。',padding=(12,10,12,4)).pack(fill='x')
+  self.selector_quick_frame=self.ttk.Frame(window,padding=(12,2,12,6));self.selector_quick_frame.pack(fill='x')
+  list_wrap=self.ttk.Frame(window,padding=(12,2,12,6));list_wrap.pack(fill='both',expand=True)
+  canvas=self.tk.Canvas(list_wrap,bg='#ffffff',highlightthickness=1,highlightbackground='#cbd5e1')
+  vbar=self.ttk.Scrollbar(list_wrap,orient='vertical',command=canvas.yview)
+  self.strategy_selector_body=self.ttk.Frame(canvas,padding=(8,6,8,6))
+  self.strategy_selector_body.bind('<Configure>',lambda _e:canvas.configure(scrollregion=canvas.bbox('all')))
+  cwin=canvas.create_window((0,0),window=self.strategy_selector_body,anchor='nw')
+  canvas.bind('<Configure>',lambda e:canvas.itemconfigure(cwin,width=e.width))
+  canvas.configure(yscrollcommand=vbar.set);canvas.pack(side='left',fill='both',expand=True);vbar.pack(side='right',fill='y')
+  def _wheel(e):canvas.yview_scroll(int(-1*(e.delta/120)),'units')
+  canvas.bind('<MouseWheel>',_wheel);self.strategy_selector_body.bind('<MouseWheel>',_wheel)
+  self._selector_wheel=_wheel;self._selector_canvas=canvas
   buttons=self.ttk.Frame(window,padding=(12,4,12,12));buttons.pack(fill='x')
-  self.ttk.Button(buttons,text='全选',command=lambda:self.set_all_backtest_strategies(True)).pack(side='left')
-  self.ttk.Button(buttons,text='取消全选',command=lambda:self.set_all_backtest_strategies(False)).pack(side='left',padx=6)
+  self.ttk.Button(buttons,text='全选当前',command=lambda:self.set_visible_backtest_strategies(True)).pack(side='left')
+  self.ttk.Button(buttons,text='取消当前',command=lambda:self.set_visible_backtest_strategies(False)).pack(side='left',padx=4)
+  self.ttk.Button(buttons,text='清空全部',command=lambda:self.set_all_backtest_strategies(False)).pack(side='left',padx=4)
+  self.selector_count_var=self.tk.StringVar(value='')
+  self.ttk.Label(buttons,textvariable=self.selector_count_var).pack(side='left',padx=10)
   self.ttk.Button(buttons,text='完成',command=self.close_strategy_selector).pack(side='right')
   self.populate_strategy_selector();window.update_idletasks()
-  x=self.root.winfo_rootx()+max(20,(self.root.winfo_width()-window.winfo_reqwidth())//2);y=self.root.winfo_rooty()+90
+  x=self.root.winfo_rootx()+max(20,(self.root.winfo_width()-window.winfo_reqwidth())//2);y=self.root.winfo_rooty()+60
   window.geometry('+%d+%d'%(x,y));window.focus_force()
+
+ def set_backtest_filter(self,series_filter=None,cat_filter=None):
+  if series_filter is not None:self._sel_series_filter=series_filter
+  if cat_filter is not None:self._sel_cat_filter=cat_filter
+  self.populate_strategy_selector()
+  if hasattr(self,'_selector_canvas') and self._selector_canvas is not None:
+   self._selector_canvas.yview_moveto(0)
+
+ def visible_backtest_names(self):
+  profiles=self.settings.get('profiles',[])
+  s_f=getattr(self,'_sel_series_filter','全部系列')
+  c_f=getattr(self,'_sel_cat_filter','全部类型')
+  return [p['name'] for p in filter_profiles(profiles,s_f,c_f) if p['name'] in self.backtest_selection]
+
+ def set_visible_backtest_strategies(self,value):
+  for name in self.visible_backtest_names():
+   self.backtest_selection[name].set(bool(value))
+  self.backtest_selection_changed()
 
  def populate_strategy_selector(self):
   if self.strategy_selector_body is None:return
+  profiles=self.settings.get('profiles',[])
+  meta_by_name={p['name']:classify_strategy(p) for p in profiles}
+  s_f=getattr(self,'_sel_series_filter','全部系列')
+  c_f=getattr(self,'_sel_cat_filter','全部类型')
+  if hasattr(self,'selector_quick_frame') and self.selector_quick_frame is not None:
+   for child in self.selector_quick_frame.winfo_children():child.destroy()
+   row_series=self.ttk.Frame(self.selector_quick_frame);row_series.pack(fill='x',pady=(0,4))
+   self.ttk.Label(row_series,text='按系列：',width=8).pack(side='left')
+   self.ttk.Button(row_series,text='全部(%d)'%len(profiles),style='Accent.TButton' if s_f=='全部系列' else 'TButton',
+                   command=lambda:self.set_backtest_filter(series_filter='全部系列')).pack(side='left',padx=2)
+   for code in SERIES_ORDER:
+    cnt=sum(1 for p in profiles if meta_by_name[p['name']]['series_code']==code)
+    if cnt:
+     st='Accent.TButton' if s_f==SERIES_SHORT[code] else 'TButton'
+     self.ttk.Button(row_series,text='%s(%d)'%(SERIES_SHORT[code],cnt),style=st,
+                     command=lambda sc=SERIES_SHORT[code]:self.set_backtest_filter(series_filter=sc)).pack(side='left',padx=2)
+   row_cat=self.ttk.Frame(self.selector_quick_frame);row_cat.pack(fill='x')
+   self.ttk.Label(row_cat,text='按类型：',width=8).pack(side='left')
+   self.ttk.Button(row_cat,text='全部(%d)'%len(profiles),style='Accent.TButton' if c_f=='全部类型' else 'TButton',
+                   command=lambda:self.set_backtest_filter(cat_filter='全部类型')).pack(side='left',padx=2)
+   cats=list(CATEGORY_ORDER)+sorted({m['category'] for m in meta_by_name.values() if m['category'] not in CATEGORY_ORDER})
+   for cat in cats:
+    cnt=sum(1 for p in profiles if meta_by_name[p['name']]['category']==cat)
+    if cnt:
+     st='Accent.TButton' if c_f==cat else 'TButton'
+     self.ttk.Button(row_cat,text='%s(%d)'%(CATEGORY_SHORT.get(cat,cat),cnt),style=st,
+                     command=lambda ct=cat:self.set_backtest_filter(cat_filter=ct)).pack(side='left',padx=2)
   for child in self.strategy_selector_body.winfo_children():child.destroy()
-  for row,(name,variable) in enumerate(self.backtest_selection.items()):
-   self.ttk.Checkbutton(self.strategy_selector_body,text=name,variable=variable,command=lambda n=name:self.strategy_check_changed(n)).grid(row=row,column=0,sticky='w',pady=3)
+  visible=self.visible_backtest_names()
+  if not visible:
+   self.ttk.Label(self.strategy_selector_body,text='当前筛选条件下没有匹配的策略，请切换系列或类型。').grid(row=0,column=0,sticky='w',pady=12)
+  else:
+   for row,name in enumerate(visible):
+    variable=self.backtest_selection[name]
+    m=meta_by_name.get(name,{'series_short':'旧系列','category_short':'其他'})
+    label='[%s · %s] %s'%(m['series_short'],m['category_short'],name)
+    cb=self.ttk.Checkbutton(self.strategy_selector_body,text=label,variable=variable,command=lambda n=name:self.strategy_check_changed(n))
+    cb.grid(row=row,column=0,sticky='w',pady=3)
+    if hasattr(self,'_selector_wheel'):cb.bind('<MouseWheel>',self._selector_wheel)
+  if hasattr(self,'selector_count_var'):
+   self.selector_count_var.set('显示 %d/%d · 已勾选 %d/%d'%(len(visible),len(self.backtest_selection),len(self.selected_backtest_names()),len(self.backtest_selection)))
 
  def close_strategy_selector(self):
   if self.strategy_selector_window is not None:
@@ -1577,6 +1666,9 @@ class DesktopApp:
  def update_backtest_selection_label(self):
   selected=len(self.selected_backtest_names());total=len(self.backtest_selection)
   current=self.strategy.get() or '—';self.strategy_select_button.configure(text='策略：%s｜回测 %d/%d'%(current,selected,total))
+  if hasattr(self,'selector_count_var') and self.strategy_selector_window is not None and self.strategy_selector_window.winfo_exists():
+   visible_cnt=len(self.visible_backtest_names())
+   self.selector_count_var.set('显示 %d/%d · 已勾选 %d/%d'%(visible_cnt,total,selected,total))
 
  def backtest_selection_changed(self):
   restart=self.cancel_backtest('回测策略选择已改变')
@@ -1586,6 +1678,16 @@ class DesktopApp:
  def set_all_backtest_strategies(self,value):
   for variable in self.backtest_selection.values():variable.set(bool(value))
   self.backtest_selection_changed()
+
+ def refresh_trade_strategy_box(self):
+  if not hasattr(self,'trade_strategy_box'):return
+  profiles=self.settings.get('profiles',[])
+  s_val=self.trade_series_filter.get() if hasattr(self,'trade_series_filter') else '全部系列'
+  c_val=self.trade_category_filter.get() if hasattr(self,'trade_category_filter') else '全部类型'
+  filtered=[p['name'] for p in filter_profiles(profiles,s_val,c_val)]
+  self.trade_strategy_box['values']=filtered
+  if filtered and self.strategy.get() not in filtered:
+   self.strategy.set(filtered[0]);self.show_result()
 
  def reload_strategies(self,quiet=False):
   from tkinter import messagebox
@@ -1798,10 +1900,19 @@ class DesktopApp:
   self.summary_tree.bind('<<TreeviewSelect>>',self.summary_selected)
   self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
   trade_bar=ttk.Frame(self.trade_tab);trade_bar.pack(fill='x',pady=(0,8))
+  ttk.Label(trade_bar,text='按系列').pack(side='left')
+  self.trade_series_filter=tk.StringVar(value='全部系列')
+  self.trade_series_box=ttk.Combobox(trade_bar,textvariable=self.trade_series_filter,values=['全部系列']+[SERIES_LABELS[c] for c in SERIES_ORDER],state='readonly',width=20)
+  self.trade_series_box.pack(side='left',padx=(4,8))
+  self.trade_series_box.bind('<<ComboboxSelected>>',lambda _e:self.refresh_trade_strategy_box())
+  ttk.Label(trade_bar,text='按类型').pack(side='left')
+  self.trade_category_filter=tk.StringVar(value='全部类型')
+  self.trade_category_box=ttk.Combobox(trade_bar,textvariable=self.trade_category_filter,values=['全部类型']+list(CATEGORY_ORDER),state='readonly',width=20)
+  self.trade_category_box.pack(side='left',padx=(4,8))
+  self.trade_category_box.bind('<<ComboboxSelected>>',lambda _e:self.refresh_trade_strategy_box())
   ttk.Label(trade_bar,text='查看策略').pack(side='left')
-  self.trade_strategy_box=ttk.Combobox(trade_bar,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=34);self.trade_strategy_box.pack(side='left',padx=8)
+  self.trade_strategy_box=ttk.Combobox(trade_bar,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=30);self.trade_strategy_box.pack(side='left',padx=6)
   self.trade_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
-  ttk.Label(trade_bar,text='在这里切换即可查看对应的逐局记录，无需返回收益汇总。').pack(side='left',padx=6)
   cols=('round','start','side','entry','exit','cost','returned','pnl','status','reason')
   self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','单局净盈亏','状态','退出/跳过原因'],[210,145,60,145,145,70,90,90,100,180])
   self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')

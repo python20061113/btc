@@ -20,7 +20,9 @@ STRATEGY = {
     "max_spread": 0.03,
     "tp": None,
     "stop_loss": None,
-    "exit_remaining": 3,
+    "exit_remaining": 0,
+    "collapse_exit_max_bid": 0.25,
+    "min_trend_vr": 1.15,
     "flip_multiple": 0,
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 120,
@@ -162,6 +164,31 @@ def _breakout(context):
             "amount": context["params"]["breakout_stake"]}
 
 
+def _variance_ratio(price_view, window_seconds=120):
+    pts = price_view.points(window_seconds)
+    if len(pts) < 24:
+        return None
+    sampled = []
+    last_t = None
+    for ts, px in pts:
+        if not _finite(px):
+            continue
+        if last_t is None or ts - last_t >= 950:
+            sampled.append(float(px))
+            last_t = ts
+    if len(sampled) < 20:
+        return None
+    r1 = [sampled[i] - sampled[i - 1] for i in range(1, len(sampled))]
+    r5 = [sampled[i] - sampled[i - 5] for i in range(5, len(sampled))]
+    if len(r1) < 10 or len(r5) < 6:
+        return None
+    v1 = sum(x * x for x in r1) / len(r1)
+    v5 = sum(x * x for x in r5) / len(r5)
+    if v1 <= 1e-9:
+        return None
+    return v5 / (5.0 * v1)
+
+
 def decide(context):
     p = context["params"]
     elapsed, remaining = context.get("elapsed"), context.get("remaining")
@@ -172,6 +199,9 @@ def decide(context):
     if not _get(context.get("data_quality"), "ready", False):
         return None
     if context.get("price") is None or not all(_finite(context.get(k)) for k in ("reference", "target")):
+        return None
+    vr = _variance_ratio(context["price"], 120)
+    if vr is None or vr < float(p.get("min_trend_vr", 1.15)):
         return None
     rid = _get(context.get("round"), "id")
     if not rid or _session(context).get("last_signal_round") == rid:
@@ -196,5 +226,21 @@ def decide(context):
     sources = [signal["source"] for signal in candidates]
     _session(context)["last_signal_round"] = rid
     return {"side": chosen["side"], "amount": chosen["amount"],
-            "hold_to_settlement": True, "reason": "merged01_" + "+".join(sources),
+            "hold_to_settlement": False, "reason": "merged01_" + "+".join(sources),
             "metadata": {"sources": sources, "quote": chosen["quote"]}}
+
+
+def should_exit(context):
+    p = context["params"]
+    pos = context.get("position") or {}
+    side = pos.get("side")
+    ref, target = context.get("reference"), context.get("target")
+    if side not in ("up", "down") or not _finite(ref) or not _finite(target):
+        return None
+    direction = 1.0 if side == "up" else -1.0
+    if (float(ref) - float(target)) * direction >= 0.0:
+        return None
+    bid = context.get(side + "_bid")
+    if _finite(bid) and float(bid) <= float(p.get("collapse_exit_max_bid", 0.25)):
+        return "merged01_reversal_collapse_stop"
+    return None

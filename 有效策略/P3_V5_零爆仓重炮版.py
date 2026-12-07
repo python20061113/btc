@@ -110,10 +110,17 @@ def decide(context):
     if safe_budget < float(p["min_stake"]):
         return None
 
-    ref, target = context.get("reference"), context.get("target")
+    ref, target, remaining = context.get("reference"), context.get("target"), context.get("remaining")
     price = context.get("price")
-    if not _finite(ref) or not _finite(target) or price is None:
+    if not _finite(ref) or not _finite(target) or not _finite(remaining) or remaining <= 0 or price is None:
         return None
+
+    rv_150 = price.realized_volatility(window_seconds=150, min_samples=30)
+    rv_30 = price.realized_volatility(window_seconds=30, min_samples=10)
+    vols = [float(v) for v in (rv_150, rv_30) if _finite(v) and float(v) > 0.05]
+    if not vols:
+        return None
+    sigma_eff = max(vols)
 
     chg_15 = price.change(15)
     chg_5 = price.change(5)
@@ -121,11 +128,15 @@ def decide(context):
     if any(x is None for x in (chg_15, chg_5, slope_20)):
         return None
 
-    dist = ref - target
+    dist = float(ref) - float(target)
+    z_dist = dist / (sigma_eff * math.sqrt(float(remaining)))
+    z_15 = float(chg_15) / (sigma_eff * math.sqrt(15.0))
+    z_5 = float(chg_5) / (sigma_eff * math.sqrt(5.0))
+    z_slope = float(slope_20) / sigma_eff
     side = None
-    if 34.0 <= dist <= 75.0 and chg_15 <= -12.0 and chg_5 <= -3.0 and slope_20 <= -0.4:
+    if 0.85 <= z_dist <= 2.35 and z_15 <= -0.55 and z_5 <= -0.25 and z_slope <= -0.10:
         side = "down"
-    elif -75.0 <= dist <= -34.0 and chg_15 >= 12.0 and chg_5 >= 3.0 and slope_20 >= 0.4:
+    elif -2.35 <= z_dist <= -0.85 and z_15 >= 0.55 and z_5 >= 0.25 and z_slope >= 0.10:
         side = "up"
 
     if side is None:

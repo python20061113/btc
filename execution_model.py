@@ -6,6 +6,7 @@ REFERENCE_EVENT_MAX_AGE_MS = 5000
 # Live paper and historical replay both make their once-per-second decision at
 # this phase. Keep it here so the two independently running engines cannot
 # silently drift apart.
+#奶龙
 STRATEGY_TICK_OFFSET_MS = 500
 BLOCKED_MARKET_STATUSES = frozenset({
     "CLOSED", "PAUSED", "RESOLVED", "HALTED", "INACTIVE", "SUSPENDED",

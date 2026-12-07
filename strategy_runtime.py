@@ -407,3 +407,149 @@ def normalize_exit_decision(answer):
             return None
         return str(answer.get("reason") or "strategy_exit")
     raise ValueError("should_exit须返回原因字符串、退出指令字典或None")
+
+
+SERIES_ORDER = ("X", "Y", "Z", "W", "LEGACY")
+SERIES_SHORT = {
+    "X": "X系列",
+    "Y": "Y系列",
+    "Z": "Z系列",
+    "W": "W系列",
+    "LEGACY": "旧系列",
+}
+SERIES_LABELS = {
+    "X": "X系列 (Gemini 4 Neon)",
+    "Y": "Y系列 (GPT-6.2 Astra)",
+    "Z": "Z系列 (DeepSeek v4.1)",
+    "W": "W系列 (Qwen4 Max)",
+    "LEGACY": "旧系列",
+}
+CATEGORY_ORDER = (
+    "现货领跑与期权定价套利",
+    "盘口微观结构与剥头皮",
+    "趋势突破与体制自适应",
+    "均值回归与极值反转",
+    "稳态路径与尾盘凸性锁胜",
+    "多因子与在线集成旗舰",
+)
+CATEGORY_SHORT = {
+    "现货领跑与期权定价套利": "定价/现货套利",
+    "盘口微观结构与剥头皮": "微观/剥头皮",
+    "趋势突破与体制自适应": "趋势/体制",
+    "均值回归与极值反转": "反转/回归",
+    "稳态路径与尾盘凸性锁胜": "稳态/尾盘",
+    "多因子与在线集成旗舰": "多因子/集成",
+}
+_CATEGORY_BY_KEY = {
+    "X1_三层定价现货领跑套利.py": "现货领跑与期权定价套利",
+    "X1_三层定价_现货领跑EV": "现货领跑与期权定价套利",
+    "X2_双幂跳跃过滤与厚尾定价.py": "现货领跑与期权定价套利",
+    "X2_双幂跳跃过滤_厚尾定价": "现货领跑与期权定价套利",
+    "W1_结算感知预言机时滞锁定定价.py": "现货领跑与期权定价套利",
+    "W1_结算感知_预言机时滞锁定": "现货领跑与期权定价套利",
+    "Y2_双源异侧穿线抢跑.py": "现货领跑与期权定价套利",
+    "Y2_双源异侧_穿线抢跑": "现货领跑与期权定价套利",
+    "Z1_经验概率曲面相对错价.py": "现货领跑与期权定价套利",
+    "Z1_经验概率曲面_相对错价": "现货领跑与期权定价套利",
+    "Z2_隐含波动率方差溢价与合成套利.py": "现货领跑与期权定价套利",
+    "Z2_隐含波动率_方差溢价套利": "现货领跑与期权定价套利",
+    "Q1_期权隐含偏离套利.py": "现货领跑与期权定价套利",
+    "Q1_期权隐含偏离套利": "现货领跑与期权定价套利",
+    "X3_订单流微观结构与微价偏离.py": "盘口微观结构与剥头皮",
+    "X3_微观结构_OFI微价驱动": "盘口微观结构与剥头皮",
+    "W3_盘口压力毒性过滤统一剥头皮.py": "盘口微观结构与剥头皮",
+    "W3_盘口压力_毒性过滤剥头皮": "盘口微观结构与剥头皮",
+    "Y4_卖一耗竭扫档前置.py": "盘口微观结构与剥头皮",
+    "Y4_卖一耗竭_扫档前置": "盘口微观结构与剥头皮",
+    "Y5_盘口错杀报价弹性回补.py": "盘口微观结构与剥头皮",
+    "Y5_盘口错杀_报价弹性回补": "盘口微观结构与剥头皮",
+    "T1_高频反复进出测试版.py": "盘口微观结构与剥头皮",
+    "T1_高频反复进出测试版": "盘口微观结构与剥头皮",
+    "01_顺势合并.py": "趋势突破与体制自适应",
+    "合并01_趋势与突破": "趋势突破与体制自适应",
+    "X4_赫斯特与方差比体制自适应.py": "趋势突破与体制自适应",
+    "X4_体制自适应_Hurst方差比": "趋势突破与体制自适应",
+    "Y1_跨局接力开盘惯性抢价.py": "趋势突破与体制自适应",
+    "Y1_跨局接力_开盘惯性抢价": "趋势突破与体制自适应",
+    "Y3_波动压缩首破扩张.py": "趋势突破与体制自适应",
+    "Y3_波动压缩_首破扩张": "趋势突破与体制自适应",
+    "Y6_冲击接力跳跃第二脚.py": "趋势突破与体制自适应",
+    "Y6_冲击接力_跳跃第二脚": "趋势突破与体制自适应",
+    "Z3_时段体制钟双模切换.py": "趋势突破与体制自适应",
+    "Z3_时段体制钟_趋势回归双模": "趋势突破与体制自适应",
+    "P3_V5_零爆仓重炮版.py": "均值回归与极值反转",
+    "P3_V5_零爆仓重炮版": "均值回归与极值反转",
+    "X5_无量纲反转精修版.py": "均值回归与极值反转",
+    "X5_无量纲反转_P3V6精修": "均值回归与极值反转",
+    "02_反转尾盘合并.py": "均值回归与极值反转",
+    "合并02_极值反转与尾盘": "均值回归与极值反转",
+    "前半程稳定最牛第一版.py": "稳态路径与尾盘凸性锁胜",
+    "07_前半程稳定_v13_高效平衡": "稳态路径与尾盘凸性锁胜",
+    "07_path_stability_v14_adaptive.py": "稳态路径与尾盘凸性锁胜",
+    "07_前半程稳定_v14_双层日稳": "稳态路径与尾盘凸性锁胜",
+    "X6_前半程稳态与现货共振精修版.py": "稳态路径与尾盘凸性锁胜",
+    "X6_稳态共振_v15精修": "稳态路径与尾盘凸性锁胜",
+    "X7_尾盘凸性不对称与毒流过滤.py": "稳态路径与尾盘凸性锁胜",
+    "X7_尾盘凸性_防毒流锁胜": "稳态路径与尾盘凸性锁胜",
+    "Y7_尾盘挑战者穿线时间差.py": "稳态路径与尾盘凸性锁胜",
+    "Y7_尾盘挑战者_穿线时间差": "稳态路径与尾盘凸性锁胜",
+    "Y8_静止领先倒计时重定价.py": "稳态路径与尾盘凸性锁胜",
+    "Y8_静止领先_倒计时重定价": "稳态路径与尾盘凸性锁胜",
+    "X8_多因子集成与高频剥头皮旗舰.py": "多因子与在线集成旗舰",
+    "X8_全因子集成_双擎旗舰": "多因子与在线集成旗舰",
+    "W2_在线专家加权自适应集成旗舰.py": "多因子与在线集成旗舰",
+    "W2_在线专家加权_自适应集成": "多因子与在线集成旗舰",
+    "Q4_Q1V2与v13高胜率双核.py": "多因子与在线集成旗舰",
+    "Q4_Q1V2与v13高胜率双核": "多因子与在线集成旗舰",
+}
+
+
+def classify_strategy(profile):
+    """Return consistent series & paradigm classification for any strategy profile."""
+    import os
+    src_name = os.path.basename(str(profile.get("_source_file") or ""))
+    strat_name = str(profile.get("name") or "")
+    probe = (src_name or strat_name).strip()
+    upper = probe.upper()
+    series_code = "LEGACY"
+    if len(upper) >= 2 and upper[0] in ("X", "Y", "Z", "W") and (upper[1].isdigit() or upper[1] == "_"):
+        series_code = upper[0]
+    category = _CATEGORY_BY_KEY.get(src_name) or _CATEGORY_BY_KEY.get(strat_name)
+    if category is None:
+        text = (src_name + " " + strat_name).lower()
+        if any(k in text for k in ("集成", "双核", "多因子", "专家")):
+            category = "多因子与在线集成旗舰"
+        elif any(k in text for k in ("反转", "回归", "p3")):
+            category = "均值回归与极值反转"
+        elif any(k in text for k in ("剥头皮", "微观", "ofi", "耗竭", "错杀", "高频")):
+            category = "盘口微观结构与剥头皮"
+        elif any(k in text for k in ("稳态", "稳定", "尾盘", "凸性", "倒计时")):
+            category = "稳态路径与尾盘凸性锁胜"
+        elif any(k in text for k in ("定价", "期权", "波动率", "时滞", "概率", "穿线", "领跑")):
+            category = "现货领跑与期权定价套利"
+        elif any(k in text for k in ("趋势", "突破", "体制", "接力", "扩张", "跳跃")):
+            category = "趋势突破与体制自适应"
+        else:
+            category = "其他类型"
+    return {
+        "series_code": series_code,
+        "series_short": SERIES_SHORT[series_code],
+        "series_label": SERIES_LABELS[series_code],
+        "category": category,
+        "category_short": CATEGORY_SHORT.get(category, category),
+    }
+
+
+def filter_profiles(profiles, series_filter="全部系列", category_filter="全部类型"):
+    """Filter profiles by series (code/short/label) and category (full/short)."""
+    out = []
+    for p in profiles:
+        meta = classify_strategy(p)
+        if series_filter and series_filter != "全部系列":
+            if series_filter not in (meta["series_code"], meta["series_short"], meta["series_label"]):
+                continue
+        if category_filter and category_filter != "全部类型":
+            if category_filter not in (meta["category"], meta["category_short"]):
+                continue
+        out.append(p)
+    return out

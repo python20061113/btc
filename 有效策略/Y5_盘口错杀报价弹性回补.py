@@ -39,14 +39,14 @@ STRATEGY = {
     "continuous_lookback_seconds": 120,
     "min_clean_rounds": 0,
     # Y5 专属参数
-    "min_ask_drop": 0.06,
-    "min_abnormal_drop": 0.055,
+    "min_ask_drop": 0.085,
+    "min_abnormal_drop": 0.075,
     "reversion_target_ratio": 0.50,
     "depth_multiplier": 1.5,
     "fixed_stake": 1.50,
     "daily_safety_buffer": 0.50,
-    "tp_net_usdt": 0.09,
-    "abort_accel_sigma": 1.20,
+    "tp_net_usdt": 0.18,
+    "abort_accel_sigma": 0.90,
     "max_hold_seconds": 18.0,
 }
 

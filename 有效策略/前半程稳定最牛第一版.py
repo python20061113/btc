@@ -9,8 +9,8 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.0,
     
-    "entry_start": 180,
-    "entry_end": 185,
+    "entry_start": 170,
+    "entry_end": 195,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -42,7 +42,7 @@ STRATEGY = {
     # 🚨 去掉距离限制，贴线也买
     "minimum_entry_lead_multiple": 0.0, 
     
-    "hold_to_settlement": True,
+    "hold_to_settlement": False,
     "take_profit": 0.15, 
 }
 

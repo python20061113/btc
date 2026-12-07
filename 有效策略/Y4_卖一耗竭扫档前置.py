@@ -36,15 +36,17 @@ STRATEGY = {
     "min_clean_rounds": 0,
     # Y4 专属参数
     "scan_window_seconds": 15,
-    "min_same_price_frames": 3,
-    "max_rem_peak_ratio": 0.45,
+    "min_same_price_frames": 4,
+    "min_depletion_seconds": 2.5,
+    "min_spot_impulse_sigma": 0.80,
+    "max_rem_peak_ratio": 0.35,
     "max_replenish_ratio": 0.25,
     "min_bid_size_ratio": 0.65,
     "depth_multiplier": 1.25,
     "fixed_stake": 1.50,
     "daily_safety_buffer": 0.50,
-    "tp_net_usdt": 0.06,
-    "trail_arm_usdt": 0.05,
+    "tp_net_usdt": 0.15,
+    "trail_arm_usdt": 0.10,
     "trail_dd_usdt": 0.025,
     "replenish_abort_mult": 2.2,
     "bid_retreat_tol": 0.02,
@@ -75,7 +77,7 @@ def _depletion_score(snaps, side, p):
         return None
 
     run = []
-    for _, feat in reversed(snaps):
+    for ts, feat in reversed(snaps):
         a = feat.get(side + "_ask")
         b = feat.get(side + "_bid")
         az = feat.get(side + "_ask_size")
@@ -84,13 +86,15 @@ def _depletion_score(snaps, side, p):
             break
         if abs(float(a) - float(ask0)) >= 1e-6:
             break
-        run.append((float(az), float(b), float(bz)))
+        run.append((int(ts), float(az), float(b), float(bz)))
 
     if len(run) < int(p["min_same_price_frames"]):
         return None
     run.reverse()  # chronological order on identical ask0
+    if (run[-1][0] - run[0][0]) / 1000.0 < float(p["min_depletion_seconds"]):
+        return None
 
-    peak_sz = max(item[0] for item in run)
+    peak_sz = max(item[1] for item in run)
     if peak_sz <= 0 or float(asz0) > float(p["max_rem_peak_ratio"]) * peak_sz:
         return None
     net_drop = peak_sz - float(asz0)
@@ -99,13 +103,13 @@ def _depletion_score(snaps, side, p):
 
     replenish = 0.0
     for i in range(1, len(run)):
-        delta = run[i][0] - run[i - 1][0]
+        delta = run[i][1] - run[i - 1][1]
         if delta > 0:
             replenish += delta
     if replenish > float(p["max_replenish_ratio"]) * net_drop:
         return None
 
-    start_bid, start_bsz = run[0][1], run[0][2]
+    start_bid, start_bsz = run[0][2], run[0][3]
     if float(bid0) < start_bid - 1e-6:
         return None
     if start_bsz > 0 and float(bsz0) < float(p["min_bid_size_ratio"]) * start_bsz:
@@ -167,7 +171,7 @@ def decide(context):
 
     best_pick = None
     for side, direction in (("up", 1.0), ("down", -1.0)):
-        if _finite(chg_5) and float(chg_5) * direction < -0.30 * float(sigma) * math.sqrt(5.0):
+        if not _finite(chg_5) or float(chg_5) * direction < float(p["min_spot_impulse_sigma"]) * float(sigma) * math.sqrt(5.0):
             continue
 
         dep = _depletion_score(snaps, side, p)

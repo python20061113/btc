@@ -51,9 +51,9 @@ STRATEGY = {
     "daily_shrink": 0.25,
     "min_settled_rounds": 8,
     "min_consensus": 0.62,
-    "max_trades_per_round": 3,
+    "max_trades_per_round": 2,
     "max_round_spend": 4.50,
-    "reentry_cooldown_seconds": 12.0,
+    "reentry_cooldown_seconds": 25.0,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
     # Stage 1 剥头皮 & Stage 2 持有
@@ -63,13 +63,13 @@ STRATEGY = {
     "scalp_max_stake": 1.50,
     "hold_start": 175,
     "hold_min_score": 0.32,
-    "hold_min_edge": 0.035,
+    "hold_min_edge": 0.055,
     "hold_max_stake": 3.00,
-    "scalp_tp_min": 0.08,
-    "scalp_tp_ratio": 0.07,
-    "scalp_trail_arm": 0.07,
+    "scalp_tp_min": 0.15,
+    "scalp_tp_ratio": 0.12,
+    "scalp_trail_arm": 0.10,
     "scalp_trail_dd": 0.04,
-    "scalp_stop_pnl": -0.18,
+    "scalp_stop_pnl": -0.14,
 }
 
 _EXPERTS = ("pricing", "flow", "trend", "theta", "reversal", "breakout")
@@ -373,7 +373,7 @@ def decide(context):
     return {
         "side": side,
         "amount": stake,
-        "hold_to_settlement": hold_flag,
+        "hold_to_settlement": False,
         "reason": f"W2_{'hold' if hold_flag else 'scalp'}_sc={comp_score:+.2f}_c={consensus:.2f}",
         "metadata": {
             "stage": "hold" if hold_flag else "scalp",
@@ -398,12 +398,30 @@ def should_exit(context):
     elapsed = context.get("elapsed")
     age = position.get("age_seconds")
     dd = position.get("drawdown_from_peak")
+    meta = position.get("metadata") or {}
     rstate = context.get("state", {}).get("round", {})
 
     def _mark(reason):
         if _finite(elapsed):
             rstate["last_exit_elapsed"] = float(elapsed)
         return reason
+
+    if meta.get("stage") == "hold":
+        # Stage 2 持有到期，但若尾盘 <=45s 现货反向穿线且浮亏超 50% 则保护止损
+        spot_px = context.get("spot_price")
+        target = context.get("target")
+        if (
+            _finite(remaining)
+            and float(remaining) <= 45.0
+            and _finite(spot_px)
+            and _finite(target)
+            and _finite(net_profit)
+            and float(net_profit) <= -0.50 * float(gross_cost)
+        ):
+            direction = 1.0 if side == "up" else -1.0
+            if (float(spot_px) - float(target)) * direction < 0.0:
+                return _mark("W2_hold_late_reversal_stop")
+        return None
 
     tp_target = max(float(p["scalp_tp_min"]), float(p["scalp_tp_ratio"]) * float(gross_cost))
     if _finite(net_profit) and float(net_profit) >= tp_target:

@@ -20,6 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from live_simulator import API_BASE, LiveFeed, PaperSession, TZ, finite, levels
+from strategy_runtime import SERIES_ORDER, SERIES_LABELS, CATEGORY_ORDER, filter_profiles
 
 
 API_CREDENTIAL = "BTC5M/Predict/Mainnet/APIKey"
@@ -637,8 +638,24 @@ class RealTradingPanel:
         self.label(header, variable=self.status, size=11, color=self.RED, side="right")
 
         control = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=11);control.pack(fill="x", padx=22, pady=(0, 10))
+        left_pick = tk.Frame(control, bg=self.CARD);left_pick.pack(side="left")
+        filter_row = tk.Frame(left_pick, bg=self.CARD);filter_row.pack(fill="x", pady=(0, 4))
+        self.label(filter_row, "按系列", size=9, color=self.MUTED, side="left")
+        self.filter_series_var = tk.StringVar(value="全部系列")
+        self.filter_series_box = ttk.Combobox(filter_row, textvariable=self.filter_series_var,
+                                              values=["全部系列"] + [SERIES_LABELS[c] for c in SERIES_ORDER],
+                                              state="readonly", width=18)
+        self.filter_series_box.pack(side="left", padx=(4, 8))
+        self.filter_series_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
+        self.label(filter_row, "按类型", size=9, color=self.MUTED, side="left")
+        self.filter_category_var = tk.StringVar(value="全部类型")
+        self.filter_category_box = ttk.Combobox(filter_row, textvariable=self.filter_category_var,
+                                                values=["全部类型"] + list(CATEGORY_ORDER),
+                                                state="readonly", width=18)
+        self.filter_category_box.pack(side="left", padx=(4, 0))
+        self.filter_category_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
         self.strategy_var = tk.StringVar()
-        self.strategy_box = ttk.Combobox(control, textvariable=self.strategy_var, state="readonly", width=30, height=10)
+        self.strategy_box = ttk.Combobox(left_pick, textvariable=self.strategy_var, state="readonly", width=34, height=10)
         self.strategy_box.pack(side="left", padx=(0, 8))
         for text, command in (("凭据设置", self.credentials_dialog), ("验证账户", self.test_connection),
                               ("检查授权", self.check_approvals), ("执行授权", self.execute_approvals)):
@@ -683,9 +700,15 @@ class RealTradingPanel:
              self.config["slippage_bps"] / 100, self.ledger.daily_pnl()))
 
     def refresh_profiles(self):
-        names = [p["name"] for p in self.cb["profiles"]()]
+        profiles = self.cb["profiles"]()
+        s_val = self.filter_series_var.get() if hasattr(self, "filter_series_var") else "全部系列"
+        c_val = self.filter_category_var.get() if hasattr(self, "filter_category_var") else "全部类型"
+        names = [p["name"] for p in filter_profiles(profiles, s_val, c_val)]
         self.strategy_box["values"] = names
-        if names and self.strategy_var.get() not in names:self.strategy_var.set(names[0])
+        if names and self.strategy_var.get() not in names:
+            self.strategy_var.set(names[0])
+        elif not names:
+            self.strategy_var.set("")
 
     def refresh_credential_state(self):
         has_api = bool(CredentialStore.read(API_CREDENTIAL))
@@ -832,7 +855,9 @@ class RealTradingPanel:
         self.session=PaperSession(runtime,self.preload(lookback),self.ledger.daily_pnl(),datetime.now(TZ).strftime("%Y-%m-%d"))
         self.session.history_db_path = self.cb["history_db"]()
         api=CredentialStore.read(API_CREDENTIAL);self.feed=LiveFeed(api,self.feed_emit);self.feed.start()
-        self.running=True;self.actual_positions.clear();self.round_spend.clear();self.last_market_state=None;self._market_issue_since=None;self._market_issue_reported=None;self._market_ever_ok=False;self.strategy_box.configure(state="disabled")
+        self.running=True;self.actual_positions.clear();self.round_spend.clear();self.last_market_state=None;self._market_issue_since=None;self._market_issue_reported=None;self._market_ever_ok=False
+        self.strategy_box.configure(state="disabled")
+        self.filter_series_box.configure(state="disabled");self.filter_category_box.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.status.set("真实小额运行中 · "+name)
         self.add_log("开始真实小额交易：%s" % name, category="lifecycle", strategy=name)
@@ -846,7 +871,9 @@ class RealTradingPanel:
         self.pending_retry_sell=None
         if self.feed:
             feed=self.feed;self.feed=None;threading.Thread(target=feed.stop,daemon=True).start()
-        self.strategy_box.configure(state="readonly");self.start_btn.configure(state="normal");self.stop_btn.configure(state="disabled")
+        self.strategy_box.configure(state="readonly")
+        self.filter_series_box.configure(state="readonly");self.filter_category_box.configure(state="readonly")
+        self.start_btn.configure(state="normal");self.stop_btn.configure(state="disabled")
         self.warmup_announced = False
         if hasattr(self, "warmup_bar"):
             self.warmup_bar["value"] = 0;self.warmup_pct.set("0%")

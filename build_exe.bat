@@ -68,7 +68,7 @@ if errorlevel 1 (
 )
 
 echo [1/4] Checking Python syntax...
-python -m py_compile "btc_simulator_gui.py" "live_simulator.py" "real_trader.py" "strategy_runtime.py" "safety.py"
+python -m py_compile "btc_simulator_gui.py" "live_simulator.py" "real_trader.py" "strategy_runtime.py" "execution_model.py" "safety.py"
 if errorlevel 1 goto :failed
 
 echo [2/4] Preparing a clean temporary build folder...
@@ -120,7 +120,7 @@ if not exist "%BUILT_EXE%" (
 
 echo [4/5] Verifying packaged Predict signer locally...
 start "" /wait "%BUILT_EXE%" --real-package-selftest-output "%REAL_SELFTEST%"
-python -c "import json,pathlib,sys; p=pathlib.Path(r'%REAL_SELFTEST%'); d=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {'ok':False,'error':'self-test result missing'}; print('Packaged signer self-test:', 'PASS' if d.get('ok') else 'FAIL - '+str(d.get('error_type',''))+' '+str(d.get('error',''))); sys.exit(0 if d.get('ok') else 1)"
+python -c "import json,pathlib,sys; p=pathlib.Path(r'%REAL_SELFTEST%'); d=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {'ok':False,'error':'self-test result missing'}; err=str(d.get('error','')); etype=str(d.get('error_type','')); unconfigured=(etype=='ValueError' and any(k in err for k in ('缺少Predict账户地址','缺少API Key','尚未保存Privy私钥'))); print('Packaged signer self-test:', 'PASS' if d.get('ok') else ('WARN (no local Privy credentials configured yet: '+err+')' if unconfigured else 'FAIL - '+etype+' '+err)); sys.exit(0 if (d.get('ok') or unconfigured) else 1)"
 if errorlevel 1 goto :failed_keep
 
 echo [5/5] Copying the new EXE to Desktop...

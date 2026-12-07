@@ -40,8 +40,10 @@ STRATEGY = {
     # Y7 专属参数
     "min_remaining": 20.0,
     "max_remaining": 65.0,
-    "max_tau_ratio": 0.50,
-    "max_tau_seconds": 25.0,
+    "max_tau_ratio": 0.35,
+    "max_tau_seconds": 15.0,
+    "max_dist_sigma": 0.60,
+    "min_accel_ratio": 1.15,
     "max_ask_runup_5s": 0.08,
     "depth_multiplier": 1.5,
     "fixed_stake": 1.50,
@@ -162,6 +164,20 @@ def decide(context):
     elif s_star > k and r > k:
         side, direction = "down", -1.0
     else:
+        return None
+
+    sigma = price.realized_volatility(window_seconds=60, min_samples=10)
+    if not _finite(sigma) or float(sigma) <= 0.05:
+        return None
+    if abs(k - s_star) > float(p["max_dist_sigma"]) * float(sigma) * math.sqrt(float(remaining)):
+        return None
+
+    d3 = spot_view.change(3)
+    d8 = spot_view.change(8)
+    if not _finite(d3) or not _finite(d8):
+        return None
+    v3, v8 = float(d3) * direction / 3.0, float(d8) * direction / 8.0
+    if v3 <= 0.0 or v8 <= 0.0 or v3 < float(p["min_accel_ratio"]) * v8:
         return None
 
     tau_hit = _estimate_tau(spot_view, s_star, k, direction)

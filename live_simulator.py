@@ -21,7 +21,8 @@ from pathlib import Path
 from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundHistoryView,
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
- build_account_context, build_spot_context)
+ build_account_context, build_spot_context,
+ SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles)
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, STRATEGY_TICK_OFFSET_MS,
  buy_fok, sell_fok, market_status_allows_trading)
 
@@ -145,7 +146,7 @@ def discover_key(paths):
         try:
             tree = ast.parse(path.read_text(encoding="utf-8-sig"), str(path))
             for node in tree.body:
-                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "API_KEY" for t in node.targets):
+                if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in ("API_KEY", "PREDICT_API_KEY") for t in node.targets):
                     value = ast.literal_eval(node.value)
                     if isinstance(value, str) and value.strip() and not value.startswith("在这里"):
                         return value.strip(), str(path)
@@ -213,12 +214,16 @@ class LiveFeed:
                 if not self.discovery_ok:
                     self.emit("status", "Predict.fun局次连接正常")
                 self.discovery_ok = True
+                with self.lock:
+                    cur_active = self.active()
+                wait_sec = 1.5 if (cur_active is None or cur_active.get("target") is None) else 5.0
             except Exception as error:
                 self.discovery_ok = False
                 if time.time() - self.last_discovery_warning >= 30:
                     self.last_discovery_warning = time.time()
                     self.emit("warning", "局次发现失败：%s %s" % (type(error).__name__, str(error)[:100]))
-            self.stop_event.wait(5)
+                wait_sec = 3.0
+            self.stop_event.wait(wait_sec)
 
     def prediction(self):
         try:
@@ -379,6 +384,7 @@ class PaperSession:
         self.position = None
         self.pending = None
         self.traded_rounds = set()
+        self.round_spent = {}
         self.realized = 0.0
         self.daily_realized = float(daily_realized)
         self.daily_key = daily_key or datetime.now(TZ).strftime("%Y-%m-%d")
@@ -719,7 +725,8 @@ class PaperSession:
             output.append(self.event("error", "策略返回了无效投入金额"))
             self.traded_rounds.add(round_info["id"])
             return output
-        refusal = self.order_allowed(amount)
+        round_spent = self.round_spent.get(round_info["id"], 0.0)
+        refusal = self.order_allowed(amount, "entry_buy", round_spent)
         if refusal:
             output.append(self.event("blocked", "安全规则拒绝入场：" + refusal))
             self.traded_rounds.add(round_info["id"])
@@ -728,7 +735,8 @@ class PaperSession:
         safety_reentry = bool((getattr(self.safety, "LIMITS", None) or {}).get("allow_reentry", False))
         if not (safety_reentry and self.profile.get("allow_reentry")):
             self.traded_rounds.add(round_info["id"])
-        output.append(self.event("signal", "信号：%s，计划投入 %.2f USDT" % ("涨" if side == "up" else "跌", amount)))
+        output.append(self.event("signal", "信号：%s，计划投入 %.2f USDT" % ("涨" if side == "up" else "跌", amount),
+                                 side=side, amount=amount, reason=plan.get("reason"), round_id=round_info["id"]))
         return output
 
     def execute_pending(self, snapshot):
@@ -751,9 +759,10 @@ class PaperSession:
             if quantity is None:
                 return [self.event("cancel", "入场盘口深度不足")]
             self.cash -= pending["amount"]
+            self.round_spent[round_info["id"]] = self.round_spent.get(round_info["id"], 0.0) + pending["amount"]
             plan = pending.get("plan") or {}
             info = pending["info"]
-            self.position = {"round_id": round_info["id"], "side": pending["side"], "shares": quantity, "cost": pending["amount"], "proceeds": 0.0, "flipped": False, "entry_ms": snapshot["now_ms"], "entry_elapsed": pending.get("entry_elapsed"), "peak_pnl": None, "target": round_info.get("target"), "end_ms": int(round_info["end"]*1000), "info": info, "hold_to_settlement": bool(plan.get("hold_to_settlement")), "metadata": plan.get("metadata") or {},
+            self.position = {"round_id": round_info["id"], "side": pending["side"], "shares": quantity, "cost": pending["amount"], "proceeds": 0.0, "flipped": False, "entry_ms": snapshot["now_ms"], "entry_elapsed": pending.get("entry_elapsed"), "peak_pnl": None, "target": round_info.get("target"), "end_ms": int(round_info["end"]*1000), "info": info, "hold_to_settlement": bool(plan.get("hold_to_settlement")), "entry_reason": plan.get("reason"), "metadata": plan.get("metadata") or {},
                 "entry_reference": info.get("reference"), "entry_distance": info.get("distance"),
                 "entry_impulse": info.get("impulse"), "entry_speed": info.get("speed"),
                 "entry_ask": buy_levels[0][0] if buy_levels else None,
@@ -762,7 +771,7 @@ class PaperSession:
                 "entry_reference_event_ms": (snapshot.get("reference") or {}).get("event_ms")}
             self.trade_count += 1
             return [self.event("buy", "模拟买%s %.2f USDT" % ("涨" if pending["side"] == "up" else "跌", pending["amount"]),
-                               amount=pending["amount"], side=pending["side"], round_id=round_info["id"])]
+                               amount=pending["amount"], side=pending["side"], reason=plan.get("reason"), round_id=round_info["id"])]
         position = self.position
         if not position:
             return []
@@ -774,6 +783,7 @@ class PaperSession:
                 return [self.event("cancel", "换边到达时盘口深度不足，保留原仓")]
             old_side = position["side"]
             self.cash += old_return - amount
+            self.round_spent[round_info["id"]] = self.round_spent.get(round_info["id"], 0.0) + amount
             position["cost"] += amount
             position["proceeds"] = position.get("proceeds", 0.0) + old_return
             position["side"] = other
@@ -799,7 +809,9 @@ class PaperSession:
         self.losses += pnl < 0
         reason = pending.get("reason", "exit")
         trade = {"round_id": position["round_id"], "side": position["side"], "cost": position["cost"], "returned": gross_return,
-                 "pnl": pnl, "reason": reason, "flipped": bool(position.get("flipped")), "entry_ms": position["entry_ms"], "exit_ms": snapshot["now_ms"],
+                 "pnl": pnl, "reason": reason, "entry_reason": position.get("entry_reason"),
+                 "entry_metadata": position.get("metadata") or {},
+                 "flipped": bool(position.get("flipped")), "entry_ms": position["entry_ms"], "exit_ms": snapshot["now_ms"],
                  "entry_reference": position.get("entry_reference"), "entry_distance": position.get("entry_distance"),
                  "entry_impulse": position.get("entry_impulse"), "entry_speed": position.get("entry_speed"),
                  "entry_ask": position.get("entry_ask"), "entry_bid": position.get("entry_bid"),
@@ -871,7 +883,7 @@ class PaperSession:
                 if wrong and abs(impulse) >= self.profile.get("flip_min_impulse", float("inf")):
                     other = "down" if self.position["side"] == "up" else "up"
                     amount = self.position["cost"] * float(self.profile["flip_multiple"])
-                    refusal = self.order_allowed(amount, "flip_buy", self.position["cost"])
+                    refusal = self.order_allowed(amount, "flip_buy", self.round_spent.get(round_info["id"], self.position["cost"]))
                     if refusal:
                         return [self.event("blocked", "安全规则拒绝换边：" + refusal)]
                     self.pending = {"kind": "flip", "due_ms": now_ms + int(self.settings["latency_ms"]),
@@ -901,7 +913,9 @@ class PaperSession:
         self.cash += returned;self.realized += pnl;self.daily_realized += pnl
         self.wins += pnl > 0;self.losses += pnl < 0;self.last_mark = pnl
         trade = {"round_id": position["round_id"], "side": position["side"], "cost": position["cost"], "returned": gross_return,
-                 "pnl": pnl, "reason": "settlement", "flipped": bool(position.get("flipped")), "entry_ms": position["entry_ms"], "exit_ms": position["end_ms"],
+                 "pnl": pnl, "reason": "settlement", "entry_reason": position.get("entry_reason"),
+                 "entry_metadata": position.get("metadata") or {},
+                 "flipped": bool(position.get("flipped")), "entry_ms": position["entry_ms"], "exit_ms": position["end_ms"],
                  "entry_reference": position.get("entry_reference"), "entry_distance": position.get("entry_distance"),
                  "entry_impulse": position.get("entry_impulse"), "entry_speed": position.get("entry_speed"),
                  "entry_ask": position.get("entry_ask"), "entry_bid": position.get("entry_bid"),
@@ -973,6 +987,13 @@ class LiveSimulationPanel:
     def __init__(self, parent, tk, ttk, callbacks):
         self.parent, self.tk, self.ttk, self.cb = parent, tk, ttk, callbacks
         self.feed = self.session = None
+        self.sessions = {}
+        self.selected_strategies = []
+        self.warmup_announced_map = {}
+        self.active_tab = "log"
+        self.selector_window = None
+        self.last_rank_refresh = 0.0
+        self.last_rank_sig = None
         self.running = False
         self.locked = False
         self.started_at = None
@@ -995,16 +1016,47 @@ class LiveSimulationPanel:
     def build(self):
         tk, ttk = self.tk, self.ttk
         self.parent.configure(bg=self.BG)
+        style = ttk.Style(self.parent)
+        style.configure("LiveRank.Treeview", font=("Microsoft YaHei UI", 9), rowheight=23,
+                        background="#08101c", fieldbackground="#08101c", foreground=self.TEXT, borderwidth=0)
+        style.configure("LiveRank.Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"),
+                        background="#162235", foreground="#cbd5e1", padding=(4, 5), relief="flat")
+        style.map("LiveRank.Treeview", background=[("selected", "#1e3a5f")], foreground=[("selected", self.TEXT)])
+
         header = tk.Frame(self.parent, bg=self.BG, padx=22, pady=16);header.pack(fill="x")
         self.label(header, "实时模拟盘（已合并影子模拟）", size=23, bold=True, side="left")
-        self.live_status = tk.StringVar(value="未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
+        self.live_status = tk.StringVar(value="未启动 · 支持单选或多模型同测 · 不发送真实订单")
         self.label(header, variable=self.live_status, size=11, color=self.MUTED, side="right")
 
         control = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=12);control.pack(fill="x", padx=22, pady=(0, 10))
         left = tk.Frame(control, bg=self.CARD);left.pack(side="left", fill="x", expand=True)
-        self.label(left, "选择唯一策略", size=9, color=self.MUTED, side="top", anchor="w")
+        filter_row = tk.Frame(left, bg=self.CARD);filter_row.pack(fill="x", anchor="w")
+        self.label(filter_row, "按系列", size=9, color=self.MUTED, side="left")
+        self.filter_series_var = tk.StringVar(value="全部系列")
+        self.filter_series_box = ttk.Combobox(filter_row, textvariable=self.filter_series_var,
+                                              values=["全部系列"] + [SERIES_LABELS[c] for c in SERIES_ORDER],
+                                              state="readonly", width=18, font=("Microsoft YaHei UI", 9))
+        self.filter_series_box.pack(side="left", padx=(4, 10))
+        self.filter_series_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
+        self.label(filter_row, "按类型", size=9, color=self.MUTED, side="left")
+        self.filter_category_var = tk.StringVar(value="全部类型")
+        self.filter_category_box = ttk.Combobox(filter_row, textvariable=self.filter_category_var,
+                                                values=["全部类型"] + list(CATEGORY_ORDER),
+                                                state="readonly", width=18, font=("Microsoft YaHei UI", 9))
+        self.filter_category_box.pack(side="left", padx=(4, 0))
+        self.filter_category_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
+
+        picker_row = tk.Frame(left, bg=self.CARD);picker_row.pack(side="left", pady=(6, 0))
         self.strategy_var = tk.StringVar()
-        self.strategy_box = ttk.Combobox(left, textvariable=self.strategy_var, state="readonly", width=34, height=10, font=("Microsoft YaHei UI", 11));self.strategy_box.pack(side="left", pady=(4, 0))
+        self.strategy_box = ttk.Combobox(picker_row, textvariable=self.strategy_var, state="readonly", width=28, height=12, font=("Microsoft YaHei UI", 10))
+        self.strategy_box.pack(side="left")
+        self.strategy_box.bind("<<ComboboxSelected>>", self._on_single_select)
+        self.multi_select_btn = tk.Button(picker_row, text="多选策略 (1)", command=self.open_multi_selector, bg="#1e293b", fg=self.ACCENT,
+                                          font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=10, pady=5)
+        self.multi_select_btn.pack(side="left", padx=(8, 4))
+        self.select_all_btn = tk.Button(picker_row, text="全选/选中筛选", command=self.select_all_strategies, bg="#1e293b", fg=self.TEXT,
+                                        font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=10, pady=5)
+        self.select_all_btn.pack(side="left", padx=2)
         buttons = tk.Frame(control, bg=self.CARD);buttons.pack(side="right")
         self.start_btn = tk.Button(buttons, text="▶ 开始实时模拟", command=self.start, bg=self.GREEN, fg="#04140f", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=18, pady=9);self.start_btn.pack(side="left", padx=4)
         self.stop_btn = tk.Button(buttons, text="停止", command=self.stop, state="disabled", bg="#f59e0b", fg="#1a1104", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=14, pady=9);self.stop_btn.pack(side="left", padx=4)
@@ -1012,7 +1064,7 @@ class LiveSimulationPanel:
         self.end_btn = tk.Button(buttons, text="结束本次", command=self.end_session, bg=self.RED, fg="white", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=14, pady=9);self.end_btn.pack(side="left", padx=4)
 
         warmup_card = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=18, pady=9);warmup_card.pack(fill="x", padx=22, pady=(0, 10))
-        self.warmup_var = tk.StringVar(value="等待开始 · 启动后自动预热 180 秒（3分钟）")
+        self.warmup_var = tk.StringVar(value="等待开始 · 启动后自动预热（支持单策略或多模型同盘）")
         self.warmup_label = self.label(warmup_card, variable=self.warmup_var, size=10, color=self.MUTED, bold=True, side="left")
         self.warmup_pct = tk.StringVar(value="0%")
         self.label(warmup_card, variable=self.warmup_pct, size=10, color=self.MUTED, side="right", padx=(8, 0))
@@ -1046,17 +1098,277 @@ class LiveSimulationPanel:
             self.label(card, variable=variables[2], size=10, color=self.MUTED, fill="x", pady=(4, 0))
 
         account = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=12);account.grid(row=1, column=1, sticky="nsew", padx=(8, 0), pady=(8, 0))
-        self.label(account, "纸面账户", size=12, bold=True, fill="x")
+        acct_top = tk.Frame(account, bg=self.CARD);acct_top.pack(fill="x")
+        self.label(acct_top, "纸面账户 / 多模型实时对比", size=12, bold=True, side="left")
+        tab_bar = tk.Frame(acct_top, bg=self.CARD);tab_bar.pack(side="right")
+        self.tab_rank_btn = tk.Button(tab_bar, text="实时排名榜", command=lambda: self.switch_account_tab("rank"),
+                                      font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=8, pady=2)
+        self.tab_rank_btn.pack(side="left", padx=(0, 4))
+        self.tab_log_btn = tk.Button(tab_bar, text="实时日志", command=lambda: self.switch_account_tab("log"),
+                                     font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=8, pady=2)
+        self.tab_log_btn.pack(side="left")
+
         self.account_text = tk.StringVar(value="等待开始")
-        self.label(account, variable=self.account_text, size=11, fill="x", pady=(6, 6))
-        self.log = tk.Listbox(account, bg="#08101c", fg=self.TEXT, selectbackground="#1e3a5f", borderwidth=0, highlightthickness=1, highlightbackground="#172538", font=("Microsoft YaHei UI", 9));self.log.pack(fill="both", expand=True)
+        self.label(account, variable=self.account_text, size=10, fill="x", pady=(6, 6))
+
+        self.account_body = tk.Frame(account, bg=self.CARD);self.account_body.pack(fill="both", expand=True)
+        self.log_frame = tk.Frame(self.account_body, bg=self.CARD)
+        self.log = tk.Listbox(self.log_frame, bg="#08101c", fg=self.TEXT, selectbackground="#1e3a5f", borderwidth=0, highlightthickness=1, highlightbackground="#172538", font=("Microsoft YaHei UI", 9))
+        self.log.pack(fill="both", expand=True)
+
+        self.rank_frame = tk.Frame(self.account_body, bg=self.CARD)
+        rank_cols = ("rank", "name", "status", "trades", "realized", "unrealized", "total", "pos")
+        self.rank_tree = ttk.Treeview(self.rank_frame, columns=rank_cols, show="headings", style="LiveRank.Treeview", selectmode="browse")
+        rank_specs = (
+            ("rank", "#", 32, "center"),
+            ("name", "策略名称", 155, "w"),
+            ("status", "状态", 52, "center"),
+            ("trades", "平仓(胜/负)", 76, "center"),
+            ("realized", "已实现", 68, "e"),
+            ("unrealized", "浮动", 62, "e"),
+            ("total", "总盈亏", 70, "e"),
+            ("pos", "持仓", 52, "center"),
+        )
+        for cid, heading, width, anchor in rank_specs:
+            self.rank_tree.heading(cid, text=heading)
+            self.rank_tree.column(cid, width=width, minwidth=30, anchor=anchor, stretch=(cid == "name"))
+        self.rank_tree.tag_configure("pos", foreground=self.GREEN)
+        self.rank_tree.tag_configure("neg", foreground=self.RED)
+        self.rank_tree.tag_configure("flat", foreground="#cbd5e1")
+        rank_scroll = ttk.Scrollbar(self.rank_frame, orient="vertical", command=self.rank_tree.yview)
+        self.rank_tree.configure(yscrollcommand=rank_scroll.set)
+        self.rank_tree.pack(side="left", fill="both", expand=True)
+        rank_scroll.pack(side="right", fill="y")
+        self.switch_account_tab("log")
+
+    def switch_account_tab(self, tab):
+        self.active_tab = "rank" if tab == "rank" else "log"
+        if self.active_tab == "rank":
+            self.log_frame.pack_forget()
+            self.rank_frame.pack(fill="both", expand=True)
+            self.tab_rank_btn.configure(bg=self.ACCENT, fg="#04141f")
+            self.tab_log_btn.configure(bg="#1e293b", fg=self.MUTED)
+        else:
+            self.rank_frame.pack_forget()
+            self.log_frame.pack(fill="both", expand=True)
+            self.tab_log_btn.configure(bg=self.ACCENT, fg="#04141f")
+            self.tab_rank_btn.configure(bg="#1e293b", fg=self.MUTED)
+
+    @staticmethod
+    def _series_tag(profile):
+        return classify_strategy(profile)["series_short"]
+
+    def _on_single_select(self, _event=None):
+        name = self.strategy_var.get()
+        if name:
+            self.selected_strategies = [name]
+            self._sync_selector_label()
+
+    def _sync_selector_label(self):
+        total = len(self.cb["profiles"]())
+        count = len(self.selected_strategies)
+        if count <= 1:
+            self.multi_select_btn.configure(text="多选策略 (%d)" % count, fg=self.ACCENT)
+        else:
+            self.multi_select_btn.configure(text="多选策略 (已选 %d/%d)" % (count, total), fg=self.GREEN)
+
+    def select_all_strategies(self):
+        if self.locked:
+            return
+        names = list(self.strategy_box["values"])
+        if not names:
+            return
+        self.selected_strategies = names
+        if self.strategy_var.get() not in names:
+            self.strategy_var.set(names[0])
+        self._sync_selector_label()
+
+    def open_multi_selector(self):
+        if self.locked:
+            return
+        tk = self.tk
+        profiles = self.cb["profiles"]()
+        names = [p["name"] for p in profiles]
+        if not names:
+            return
+        if self.selector_window is not None and self.selector_window.winfo_exists():
+            self.selector_window.lift()
+            self.selector_window.focus_force()
+            return
+
+        win = tk.Toplevel(self.parent)
+        self.selector_window = win
+        win.title("选择同时测试的模型（按系列 / 按类型筛选勾选）")
+        win.configure(bg=self.BG)
+        win.geometry("640x630")
+        win.transient(self.parent.winfo_toplevel())
+
+        top = tk.Frame(win, bg=self.BG, padx=14, pady=10);top.pack(fill="x")
+        self.label(top, "先按系列或按类型筛选，再逐个勾选或“全选当前”；切换筛选条件会保留已勾选项", size=10, color=self.MUTED, anchor="w", fill="x")
+
+        meta_map = {p["name"]: classify_strategy(p) for p in profiles}
+        vars_map = {}
+        for p in profiles:
+            vars_map[p["name"]] = tk.BooleanVar(value=(p["name"] in set(self.selected_strategies or ([self.strategy_var.get()] if self.strategy_var.get() else []))))
+        status_var = tk.StringVar()
+        filter_state = {
+            "series": self.filter_series_var.get() if hasattr(self, "filter_series_var") else "全部系列",
+            "category": self.filter_category_var.get() if hasattr(self, "filter_category_var") else "全部类型",
+        }
+        series_btns = {}
+        cat_btns = {}
+
+        quick1 = tk.Frame(win, bg=self.BG, padx=14, pady=2);quick1.pack(fill="x")
+        self.label(quick1, "按系列：", size=9, color=self.MUTED, side="left")
+        quick2 = tk.Frame(win, bg=self.BG, padx=14, pady=4);quick2.pack(fill="x")
+        self.label(quick2, "按类型：", size=9, color=self.MUTED, side="left")
+
+        list_wrap = tk.Frame(win, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=6, pady=6)
+        list_wrap.pack(fill="both", expand=True, padx=14, pady=6)
+        canvas = tk.Canvas(list_wrap, bg="#08101c", highlightthickness=0)
+        vbar = self.ttk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg="#08101c")
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas_win = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(canvas_win, width=e.width))
+        canvas.configure(yscrollcommand=vbar.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        vbar.pack(side="right", fill="y")
+
+        def _on_wheel(e):
+            canvas.yview_scroll(int(-1 * (e.delta / 120)), "units")
+
+        canvas.bind("<MouseWheel>", _on_wheel)
+        inner.bind("<MouseWheel>", _on_wheel)
+
+        def visible_profiles():
+            return filter_profiles(profiles, filter_state["series"], filter_state["category"])
+
+        def update_count():
+            vis_cnt = len(visible_profiles())
+            cnt = sum(1 for v in vars_map.values() if v.get())
+            status_var.set("显示 %d/%d · 已勾选 %d/%d" % (vis_cnt, len(names), cnt, len(names)))
+
+        def render_list():
+            for key_s, btn in series_btns.items():
+                active = (filter_state["series"] == key_s)
+                btn.configure(bg=self.ACCENT if active else "#1e293b", fg="#04141f" if active else self.TEXT)
+            for key_c, btn in cat_btns.items():
+                active = (filter_state["category"] == key_c)
+                btn.configure(bg=self.ACCENT if active else "#162235", fg="#04141f" if active else self.TEXT)
+            for child in inner.winfo_children():
+                child.destroy()
+            vis = visible_profiles()
+            if not vis:
+                self.label(inner, "当前筛选条件下没有匹配的策略，请切换系列或类型。", size=10, color=self.MUTED, padx=10, pady=12)
+            else:
+                for p in vis:
+                    name = p["name"]
+                    m = meta_map[name]
+                    cb = tk.Checkbutton(
+                        inner, text="[%s · %s] %s" % (m["series_short"], m["category_short"], name),
+                        variable=vars_map[name], command=update_count,
+                        bg="#08101c", fg=self.TEXT, selectcolor="#1e3a5f", activebackground="#0f1c30", activeforeground=self.TEXT,
+                        anchor="w", font=("Microsoft YaHei UI", 10), padx=8, pady=3, highlightthickness=0,
+                    )
+                    cb.pack(fill="x")
+                    cb.bind("<MouseWheel>", _on_wheel)
+            canvas.yview_moveto(0)
+            update_count()
+
+        def set_filter(series=None, category=None):
+            if series is not None:
+                filter_state["series"] = series
+            if category is not None:
+                filter_state["category"] = category
+            render_list()
+
+        def set_visible(flag):
+            for p in visible_profiles():
+                vars_map[p["name"]].set(flag)
+            update_count()
+
+        def clear_all():
+            for v in vars_map.values():
+                v.set(False)
+            update_count()
+
+        b_all_s = tk.Button(quick1, text="全部(%d)" % len(profiles), command=lambda: set_filter(series="全部系列"),
+                            font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=7, pady=3)
+        b_all_s.pack(side="left", padx=2)
+        series_btns["全部系列"] = b_all_s
+        for code in SERIES_ORDER:
+            cnt = sum(1 for p in profiles if meta_map[p["name"]]["series_code"] == code)
+            if cnt:
+                s_lbl = SERIES_LABELS[code]
+                btn = tk.Button(quick1, text="%s(%d)" % (SERIES_SHORT[code], cnt),
+                                command=lambda sl=s_lbl: set_filter(series=sl),
+                                font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=7, pady=3)
+                btn.pack(side="left", padx=2)
+                series_btns[s_lbl] = btn
+
+        b_all_c = tk.Button(quick2, text="全部(%d)" % len(profiles), command=lambda: set_filter(category="全部类型"),
+                            font=("Microsoft YaHei UI", 8, "bold"), relief="flat", cursor="hand2", padx=6, pady=3)
+        b_all_c.pack(side="left", padx=2)
+        cat_btns["全部类型"] = b_all_c
+        cats = list(CATEGORY_ORDER) + sorted({m["category"] for m in meta_map.values() if m["category"] not in CATEGORY_ORDER})
+        for cat in cats:
+            cnt = sum(1 for p in profiles if meta_map[p["name"]]["category"] == cat)
+            if cnt:
+                btn = tk.Button(quick2, text="%s(%d)" % (CATEGORY_SHORT.get(cat, cat), cnt),
+                                command=lambda ct=cat: set_filter(category=ct),
+                                font=("Microsoft YaHei UI", 8, "bold"), relief="flat", cursor="hand2", padx=6, pady=3)
+                btn.pack(side="left", padx=2)
+                cat_btns[cat] = btn
+
+        render_list()
+        bottom = tk.Frame(win, bg=self.BG, padx=14, pady=10);bottom.pack(fill="x")
+        for text, cmd, bg_c, fg_c in (
+            ("全选当前", lambda: set_visible(True), "#1e293b", self.ACCENT),
+            ("取消当前", lambda: set_visible(False), "#1e293b", self.TEXT),
+            ("清空全部", clear_all, "#1e293b", "#f87171"),
+        ):
+            tk.Button(bottom, text=text, command=cmd, bg=bg_c, fg=fg_c, font=("Microsoft YaHei UI", 9, "bold"),
+                      relief="flat", cursor="hand2", padx=8, pady=5).pack(side="left", padx=2)
+        self.label(bottom, variable=status_var, size=9, color=self.ACCENT, bold=True, side="left", padx=(8, 0))
+
+        def confirm():
+            chosen = [n for n in names if vars_map[n].get()]
+            if not chosen:
+                from tkinter import messagebox
+                messagebox.showinfo("提示", "请至少勾选 1 个策略。", parent=win)
+                return
+            self.selected_strategies = chosen
+            self.strategy_var.set(chosen[0])
+            self._sync_selector_label()
+            win.destroy()
+
+        tk.Button(bottom, text="取消", command=win.destroy, bg="#334155", fg=self.TEXT, font=("Microsoft YaHei UI", 10),
+                  relief="flat", cursor="hand2", padx=12, pady=6).pack(side="right", padx=(6, 0))
+        tk.Button(bottom, text="确定", command=confirm, bg=self.GREEN, fg="#04140f", font=("Microsoft YaHei UI", 10, "bold"),
+                  relief="flat", cursor="hand2", padx=14, pady=6).pack(side="right")
+
+        win._set_filter = set_filter
+        win._set_visible = set_visible
+        win._clear_all = clear_all
+        win._inner = inner
+        win._confirm = confirm
 
     def refresh_profiles(self):
         profiles = self.cb["profiles"]()
-        names = [p["name"] for p in profiles]
-        self.strategy_box["values"] = names
-        if self.strategy_var.get() not in names and names:
-            self.strategy_var.set(names[0])
+        all_names = [p["name"] for p in profiles]
+        s_val = self.filter_series_var.get() if hasattr(self, "filter_series_var") else "全部系列"
+        c_val = self.filter_category_var.get() if hasattr(self, "filter_category_var") else "全部类型"
+        filtered_names = [p["name"] for p in filter_profiles(profiles, s_val, c_val)]
+        self.strategy_box["values"] = filtered_names
+        self.selected_strategies = [n for n in self.selected_strategies if n in all_names]
+        if self.strategy_var.get() not in filtered_names:
+            self.strategy_var.set(filtered_names[0] if filtered_names else "")
+        if not self.selected_strategies and self.strategy_var.get() in all_names:
+            self.selected_strategies = [self.strategy_var.get()]
+        elif len(self.selected_strategies) == 1 and filtered_names and self.selected_strategies[0] not in filtered_names:
+            self.selected_strategies = [self.strategy_var.get()]
+        self._sync_selector_label()
 
     def emit(self, kind, text):
         self.messages.put((kind, text))
@@ -1075,25 +1387,35 @@ class LiveSimulationPanel:
         except Exception:
             return []
 
-    def read_daily_risk(self):
+    def read_daily_risk_map(self):
         today = datetime.now(TZ).strftime("%Y-%m-%d")
         try:
             data = json.loads(Path(self.cb["risk_path"]()).read_text(encoding="utf-8"))
-            if data.get("date") == today and finite(data.get("realized_pnl")):
-                return today, float(data["realized_pnl"])
+            if data.get("date") == today:
+                by_s = {}
+                raw_map = data.get("by_strategy")
+                if isinstance(raw_map, dict):
+                    for k, v in raw_map.items():
+                        if finite(v):
+                            by_s[str(k)] = float(v)
+                if not by_s and finite(data.get("realized_pnl")):
+                    by_s["__legacy__"] = float(data["realized_pnl"])
+                return today, by_s
         except Exception:
             pass
-        return today, 0.0
+        return today, {}
 
     def save_daily_risk(self):
-        if not self.session:
+        if not self.sessions:
             return
-        value = (self.session.daily_key, round(self.session.daily_realized, 10))
+        primary = self.session or next(iter(self.sessions.values()))
+        by_s = {name: round(sess.daily_realized, 10) for name, sess in self.sessions.items()}
+        value = (primary.daily_key, round(primary.daily_realized, 10), tuple(sorted(by_s.items())))
         if value == self.saved_daily:
             return
         try:
             path = Path(self.cb["risk_path"]());path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"date": value[0], "realized_pnl": value[1]}, ensure_ascii=False), encoding="utf-8")
+            path.write_text(json.dumps({"date": value[0], "realized_pnl": value[1], "by_strategy": by_s}, ensure_ascii=False), encoding="utf-8")
             self.saved_daily = value
         except OSError:
             self.add_log("警告：无法保存当日风险账本")
@@ -1101,21 +1423,36 @@ class LiveSimulationPanel:
     def reset_daily_risk(self):
         """Reset only the persisted daily paper-risk allowance."""
         today = datetime.now(TZ).strftime("%Y-%m-%d")
-        if self.session:
-            self.session.daily_key = today
-            self.session.daily_realized = 0.0
+        if self.sessions:
+            for sess in self.sessions.values():
+                sess.daily_key = today
+                sess.daily_realized = 0.0
             self.saved_daily = None
             self.save_daily_risk()
         else:
             try:
                 path = Path(self.cb["risk_path"]());path.parent.mkdir(parents=True, exist_ok=True)
                 temp = path.with_suffix(path.suffix + ".tmp")
-                temp.write_text(json.dumps({"date": today, "realized_pnl": 0.0}, ensure_ascii=False), encoding="utf-8")
-                temp.replace(path);self.saved_daily = (today, 0.0)
+                temp.write_text(json.dumps({"date": today, "realized_pnl": 0.0, "by_strategy": {}}, ensure_ascii=False), encoding="utf-8")
+                temp.replace(path);self.saved_daily = (today, 0.0, ())
             except OSError:
                 self.add_log("警告：无法重置当日风险账本")
                 return
         self.add_log("已重置今日模拟风控额度；余额和本次盈亏保持不变")
+
+    def _set_picker_state(self, locked):
+        if locked:
+            self.strategy_box.configure(state="disabled")
+            self.filter_series_box.configure(state="disabled")
+            self.filter_category_box.configure(state="disabled")
+            self.multi_select_btn.configure(state="disabled")
+            self.select_all_btn.configure(state="disabled")
+        else:
+            self.strategy_box.configure(state="readonly")
+            self.filter_series_box.configure(state="readonly")
+            self.filter_category_box.configure(state="readonly")
+            self.multi_select_btn.configure(state="normal")
+            self.select_all_btn.configure(state="normal")
 
     def start(self):
         from tkinter import messagebox
@@ -1125,45 +1462,71 @@ class LiveSimulationPanel:
         if not key:
             messagebox.showinfo("缺少API Key", "实时模拟专用API Key不可用。")
             return
-        if self.locked and self.session:
+        if self.locked and self.sessions:
             self.feed = LiveFeed(key, self.emit);self.feed.start();self.running = True
             self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
-            self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % self.session.profile["name"])
+            if len(self.sessions) > 1:
+                self.live_status.set("运行中 · 同测 %d 个模型 · 最近一小时滚动缓存" % len(self.sessions))
+            else:
+                self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % next(iter(self.sessions)))
             self.add_log("继续实时模拟；原统计与缓存保留")
             return
         # Use the strategy snapshot already loaded by the desktop application.
-        # Reloading here used to couple live startup to the historical panel's
-        # global ``busy`` flag, so a running backtest incorrectly prevented an
-        # otherwise independent live paper session from starting.
         self.refresh_profiles()
-        name = self.strategy_var.get()
-        if not name:
-            messagebox.showinfo("选择策略", "请先选择一个策略")
+        available = list(self.strategy_box["values"])
+        names = [n for n in self.selected_strategies if n in available]
+        if not names and self.strategy_var.get() in available:
+            names = [self.strategy_var.get()]
+        if not names:
+            messagebox.showinfo("选择策略", "请先选择至少一个策略")
             return
-        runtime = self.cb["runtime"](name)
-        lookback = max(runtime["profile"]["trend_lookback"], runtime["profile"]["lookback"], runtime["profile"].get("stability_lookback_seconds", 0)) + 15
-        daily_key, daily_pnl = self.read_daily_risk()
+        runtimes = [self.cb["runtime"](n) for n in names]
+        lookback = max(
+            max(rt["profile"]["trend_lookback"], rt["profile"]["lookback"], rt["profile"].get("stability_lookback_seconds", 0))
+            for rt in runtimes
+        ) + 15
+        daily_key, daily_map = self.read_daily_risk_map()
         preload = self.preload(lookback)
-        self.session = PaperSession(runtime, preload, daily_pnl, daily_key)
-        self.session.history_db_path = self.cb["history_db"]()
-        self.saved_daily = (daily_key, round(daily_pnl, 10))
+        history_db = self.cb["history_db"]()
+        self.sessions = {}
+        self.warmup_announced_map = {}
+        for n, rt in zip(names, runtimes):
+            d_pnl = daily_map.get(n, daily_map.get("__legacy__", 0.0) if len(names) == 1 else 0.0)
+            sess = PaperSession(rt, preload, d_pnl, daily_key)
+            sess.history_db_path = history_db
+            self.sessions[n] = sess
+            self.warmup_announced_map[n] = False
+        self.session = next(iter(self.sessions.values()))
+        self.saved_daily = None
+        self.save_daily_risk()
         self.feed = LiveFeed(key, self.emit)
         self.feed.start()
         self.started_at = time.time()
         self.running = self.locked = True
+        self.warmup_announced = False
+        self.last_rank_refresh = 0.0
+        self.last_rank_sig = None
         self.price_points.clear();self.last_chart_second = None;self.log.delete(0, "end")
-        self.strategy_box.configure(state="disabled")
+        self._set_picker_state(True)
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
-        self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % name)
-        self.add_log("开始：" + name)
-        self.add_log("今日风控账本：%+.4f U" % self.session.daily_realized)
+        if len(names) > 1:
+            self.switch_account_tab("rank")
+            self.live_status.set("运行中 · 同测 %d 个模型 · 最近一小时滚动缓存" % len(names))
+            self.add_log("开始同盘多模型测试（共 %d 个）：%s" % (len(names), "、".join(names[:5]) + ("…" if len(names) > 5 else "")))
+            self.refresh_leaderboard(force=True)
+        else:
+            self.switch_account_tab("log")
+            self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % names[0])
+            self.add_log("开始：" + names[0])
+            self.add_log("今日风控账本：%+.4f U" % self.session.daily_realized)
         self.add_log("历史预热：%d条；不足时自动等待实时数据补齐" % len(preload))
 
     def stop(self):
         if not self.running:
             return
-        if self.session and self.last_snapshot:
-            self.session.force_close(self.last_snapshot)
+        if self.sessions and self.last_snapshot:
+            for sess in self.sessions.values():
+                sess.force_close(self.last_snapshot)
             self.save_daily_risk()
         if self.feed:
             old_feed=self.feed;threading.Thread(target=old_feed.stop, daemon=True).start();self.feed=None
@@ -1173,15 +1536,85 @@ class LiveSimulationPanel:
         self.live_status.set("已停止 · 缓存和统计保留；可继续或结束本次")
         self.add_log("已停止连接；缓存未删除")
 
+    def _show_multi_report_dialog(self, summary, report_path):
+        tk = self.tk
+        win = tk.Toplevel(self.parent)
+        win.title("多模型实时模拟对比报告")
+        win.configure(bg=self.BG)
+        win.geometry("760x480")
+        win.transient(self.parent.winfo_toplevel())
+
+        top = tk.Frame(win, bg=self.BG, padx=16, pady=12);top.pack(fill="x")
+        mins, secs = divmod(summary["duration_seconds"], 60)
+        self.label(top, "多模型同盘实时模拟对比报告（共 %d 个模型 · 运行 %d分%02d秒）" %
+                   (summary["strategy_count"], mins, secs), size=13, bold=True, anchor="w", fill="x")
+        self.label(top, "总平仓 %d 笔（%d胜/%d负）｜累计总已实现盈亏 %+.4f USDT｜已保存：%s" %
+                   (summary["total_closed_trades"], summary["total_wins"], summary["total_losses"],
+                    summary["total_realized_pnl"], report_path), size=9, color=self.MUTED, anchor="w", fill="x", pady=(4, 0))
+
+        box = tk.Frame(win, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=8, pady=8)
+        box.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        cols = ("rank", "name", "trades", "win_rate", "realized", "avg", "dd")
+        tree = self.ttk.Treeview(box, columns=cols, show="headings", style="LiveRank.Treeview")
+        for cid, title, w, anc in (
+            ("rank", "排名", 44, "center"), ("name", "策略名称", 220, "w"), ("trades", "平仓(胜/负)", 92, "center"),
+            ("win_rate", "胜率", 64, "center"), ("realized", "已实现盈亏", 92, "e"),
+            ("avg", "均笔盈亏", 86, "e"), ("dd", "最大回撤", 84, "e"),
+        ):
+            tree.heading(cid, text=title)
+            tree.column(cid, width=w, anchor=anc, stretch=(cid == "name"))
+        tree.tag_configure("pos", foreground=self.GREEN)
+        tree.tag_configure("neg", foreground=self.RED)
+        tree.tag_configure("flat", foreground="#cbd5e1")
+        for idx, rep in enumerate(summary["strategies"], 1):
+            pnl = float(rep["realized_pnl"])
+            tag = "pos" if pnl > 1e-9 else "neg" if pnl < -1e-9 else "flat"
+            tree.insert("", "end", values=(
+                "#%d" % idx, rep["strategy"], "%d (%d/%d)" % (rep["closed_trades"], rep["wins"], rep["losses"]),
+                "%.1f%%" % (rep["win_rate"] * 100), "%+.4f" % pnl, "%+.4f" % rep["average_pnl"],
+                "%.4f" % rep["max_realized_drawdown"],
+            ), tags=(tag,))
+        sb = self.ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        btn_bar = tk.Frame(win, bg=self.BG, padx=16, pady=8);btn_bar.pack(fill="x")
+        tk.Button(btn_bar, text="关闭", command=win.destroy, bg=self.ACCENT, fg="#04141f",
+                  font=("Microsoft YaHei UI", 10, "bold"), relief="flat", cursor="hand2", padx=18, pady=6).pack(side="right")
+
     def end_session(self):
         from tkinter import messagebox
-        if not self.session:
+        if not self.sessions:
             return
         if self.running:
             self.stop()
-        report = self.session.report()
+        reports = [sess.report() for sess in self.sessions.values()]
         path = Path(self.cb["report_path"]());path.parent.mkdir(parents=True,exist_ok=True)
-        payload = json.dumps(report,ensure_ascii=False,indent=2)
+
+        if len(reports) == 1:
+            report = reports[0]
+            payload = json.dumps(report,ensure_ascii=False,indent=2)
+        else:
+            reports.sort(key=lambda r: (r["realized_pnl"], r["win_rate"], r["closed_trades"]), reverse=True)
+            total_trades = sum(int(r["closed_trades"]) for r in reports)
+            total_wins = sum(int(r["wins"]) for r in reports)
+            total_losses = sum(int(r["losses"]) for r in reports)
+            total_pnl = round(sum(float(r["realized_pnl"]) for r in reports), 8)
+            duration_s = max((int(r.get("duration_seconds") or 0) for r in reports), default=0)
+            report = {
+                "mode": "multi_strategy",
+                "strategy": "多模型同测 (%d个)" % len(reports),
+                "strategy_count": len(reports),
+                "duration_seconds": duration_s,
+                "total_closed_trades": total_trades,
+                "total_wins": total_wins,
+                "total_losses": total_losses,
+                "total_realized_pnl": total_pnl,
+                "strategies": reports,
+            }
+            payload = json.dumps(report, ensure_ascii=False, indent=2)
+
         temp = path.with_suffix(path.suffix+".tmp")
         temp.write_text(payload,encoding="utf-8");temp.replace(path)
         stamp = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
@@ -1192,30 +1625,45 @@ class LiveSimulationPanel:
         for stale in old_reports[3:]:
             try: stale.unlink()
             except OSError: pass
-        minutes,seconds=divmod(report["duration_seconds"],60)
-        text=("策略：%s\n运行：%d分%02d秒\n已实现净收益：%+.4f USDT\n平仓：%d（%d胜/%d负） 胜率：%.1f%%\n"
-              "平均每笔：%+.4f USDT\n最大已实现回撤：%.4f USDT\n投入次数：1U=%d，2U=%d，5U=%d\n不确定仓位：%d\n\n最新报告已覆盖保存：%s" %
-              (report["strategy"],minutes,seconds,report["realized_pnl"],report["closed_trades"],report["wins"],report["losses"],
-               report["win_rate"]*100,report["average_pnl"],report["max_realized_drawdown"],report["position_sizes"]["1"],
-               report["position_sizes"]["2"],report["position_sizes"]["5"],report["unresolved"],path))
-        self.session.purge_market_data()
+
+        for sess in self.sessions.values():
+            sess.purge_market_data()
         self.feed = self.session = self.last_snapshot = None
+        self.sessions = {}
+        self.warmup_announced_map = {}
         self.locked = False;self.started_at = None
         self.price_points.clear();self.log.delete(0, "end")
-        self.strategy_box.configure(state="readonly")
+        for item in self.rank_tree.get_children():
+            self.rank_tree.delete(item)
+        self._set_picker_state(False)
         self.start_btn.configure(state="normal",text="开始实时模拟");self.stop_btn.configure(state="disabled")
-        self.live_status.set("未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
+        self.live_status.set("未启动 · 支持单选或多模型同测 · 不发送真实订单")
         self.round_time.set("等待连接");self.round_detail.set("目标 —\n参考 —\n价差 —");self.price_text.set("参考价 —   现货 —")
         for variables in (self.up_vars, self.down_vars):
             for variable in variables: variable.set("—")
-        self.account_text.set("上次报告\n净收益 %+.4f U｜%d胜/%d负｜最大回撤 %.4f U" %
-                              (report["realized_pnl"],report["wins"],report["losses"],report["max_realized_drawdown"]))
         self.connection.set("预测流 ○   参考价 ○   币安 ○");self.draw_chart()
-        messagebox.showinfo("本次实时模拟报告",text)
+
+        if len(reports) == 1:
+            r0 = reports[0]
+            minutes, seconds = divmod(r0["duration_seconds"], 60)
+            text = ("策略：%s\n运行：%d分%02d秒\n已实现净收益：%+.4f USDT\n平仓：%d（%d胜/%d负） 胜率：%.1f%%\n"
+                    "平均每笔：%+.4f USDT\n最大已实现回撤：%.4f USDT\n投入次数：1U=%d，2U=%d，5U=%d\n不确定仓位：%d\n\n最新报告已覆盖保存：%s" %
+                    (r0["strategy"], minutes, seconds, r0["realized_pnl"], r0["closed_trades"], r0["wins"], r0["losses"],
+                     r0["win_rate"]*100, r0["average_pnl"], r0["max_realized_drawdown"], r0["position_sizes"]["1"],
+                     r0["position_sizes"]["2"], r0["position_sizes"]["5"], r0["unresolved"], path))
+            self.account_text.set("上次报告\n净收益 %+.4f U｜%d胜/%d负｜最大回撤 %.4f U" %
+                                  (r0["realized_pnl"], r0["wins"], r0["losses"], r0["max_realized_drawdown"]))
+            messagebox.showinfo("本次实时模拟报告", text)
+        else:
+            top1 = reports[0]
+            self.account_text.set("上次多模型报告（%d个）｜总平仓 %d 笔｜累计 %+.4f U\n最佳 #%s (%+.4f U)" %
+                                  (report["strategy_count"], report["total_closed_trades"], report["total_realized_pnl"],
+                                   top1["strategy"], top1["realized_pnl"]))
+            self._show_multi_report_dialog(report, path)
 
     def add_log(self, text):
         self.log.insert("end", datetime.now(TZ).strftime("%H:%M:%S  ") + text)
-        if self.log.size() > 100:
+        if self.log.size() > 300:
             self.log.delete(0)
         self.log.yview_moveto(1)
 
@@ -1228,13 +1676,57 @@ class LiveSimulationPanel:
                     self.live_status.set("启动失败：" + message);self.stop()
         except queue.Empty:
             pass
-        if self.running and self.feed:
-            snapshot = self.feed.snapshot(self.session.settings.get("signal_max_age_seconds",2));self.last_snapshot = snapshot
-            for event in self.session.update(snapshot):
-                self.add_log(event["text"])
+        if self.running and self.feed and self.sessions:
+            signal_age = max(float(s.settings.get("signal_max_age_seconds", 2)) for s in self.sessions.values())
+            snapshot = self.feed.snapshot(signal_age);self.last_snapshot = snapshot
+            multi = len(self.sessions) > 1
+            for name, sess in self.sessions.items():
+                for event in sess.update(snapshot):
+                    if multi:
+                        if event.get("kind") != "diagnostic":
+                            self.add_log("[%s] %s" % (name, event["text"]))
+                    else:
+                        self.add_log(event["text"])
             self.save_daily_risk()
             self.update_display(snapshot)
         self.parent.after(250, self.tick)
+
+    def _ranked_rows(self, now_ms, rstart):
+        rows = []
+        for name, sess in self.sessions.items():
+            pos = sess.position
+            unrl = float(sess.last_mark) if (pos and sess.last_mark is not None) else 0.0
+            total = sess.realized + unrl
+            win_rate = (sess.wins / len(sess.closed_trades)) if sess.closed_trades else 0.0
+            _, _, _, _, ready, _ = sess.warmup_status(now_ms, rstart)
+            pos_str = "—" if not pos else ("%s %.1f" % ("涨" if pos["side"] == "up" else "跌", pos["cost"]))
+            rows.append((total, sess.realized, win_rate, len(sess.closed_trades), name, ready, sess.wins, sess.losses, unrl, pos_str))
+        rows.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        return rows
+
+    def refresh_leaderboard(self, snapshot=None, force=False):
+        if not self.sessions:
+            return
+        now_m = time.monotonic()
+        if not force and now_m - self.last_rank_refresh < 0.9:
+            return
+        now_ms = snapshot["now_ms"] if snapshot else int(time.time() * 1000)
+        rstart = (snapshot.get("round") or {}).get("start") if snapshot else None
+        rows = self._ranked_rows(now_ms, rstart)
+        sig = tuple((r[4], round(r[0], 4), r[3], r[5], r[9]) for r in rows)
+        if not force and sig == self.last_rank_sig:
+            self.last_rank_refresh = now_m
+            return
+        self.last_rank_sig = sig
+        self.last_rank_refresh = now_m
+        for item in self.rank_tree.get_children():
+            self.rank_tree.delete(item)
+        for idx, (total, realized, _wr, n_tr, name, ready, wins, losses, unrl, pos_str) in enumerate(rows, 1):
+            tag = "pos" if total > 1e-9 else "neg" if total < -1e-9 else "flat"
+            self.rank_tree.insert("", "end", values=(
+                idx, name, "就绪" if ready else "预热", "%d(%d/%d)" % (n_tr, wins, losses),
+                "%+.3f" % realized, "%+.3f" % unrl, "%+.3f" % total, pos_str,
+            ), tags=(tag,))
 
     def update_display(self, snapshot):
         now, round_info = snapshot["now_ms"] / 1000, snapshot.get("round")
@@ -1262,36 +1754,82 @@ class LiveSimulationPanel:
                 ("—" if quotes.get(prefix + "_ask_size") is None else "%.2f" % quotes[prefix + "_ask_size"], "—" if quotes.get(prefix + "_bid_size") is None else "%.2f" % quotes[prefix + "_bid_size"]))
         ref_ok = snapshot.get("reference") is not None
         self.connection.set("预测流 %s   参考价 %s   币安 %s" % ("●" if snapshot.get("connected") else "○", "●" if ref_ok else "○", "●" if snapshot.get("spot") else "○"))
-        position = self.session.position
-        position_text = "无持仓" if not position else "%s %.2fU｜浮动 %s" % ("涨" if position["side"] == "up" else "跌", position["cost"], "—" if self.session.last_mark is None else "%+.4f" % self.session.last_mark)
-        elapsed = max(0,int(time.time()-self.started_at)) if self.started_at else 0
-        self.account_text.set("余额 %.4f U｜已实现 %+.4f U｜今日风控 %+.4f U\n%s｜交易 %d｜%d胜/%d负\n已运行 %02d:%02d｜原始策略数据仅保留最近1小时" %
-            (self.session.cash, self.session.realized, self.session.daily_realized, position_text, self.session.trade_count, self.session.wins, self.session.losses, elapsed // 60, elapsed % 60))
+
         rstart = round_info.get("start") if round_info else None
-        cont, req_s, c_r, r_r, ready, stitched = self.session.warmup_status(snapshot["now_ms"], rstart)
-        p_sec = min(1.0, cont / req_s) if req_s > 0 else 1.0
-        p_rnd = min(1.0, c_r / r_r) if r_r > 0 else 1.0
-        pct = min(100.0, min(p_sec, p_rnd) * 100.0)
-        self.warmup_bar["value"] = pct
-        self.warmup_pct.set("%.0f%%" % pct)
-        if ready:
-            tag = "历史库已无缝对接" if stitched else "已满足策略所需窗口"
-            self.warmup_var.set("✓ 数据已完整对接（%s）· 策略正式运行中（已连续 %d 秒）" % (tag, int(cont)))
-            self.warmup_label.configure(fg=self.GREEN)
-            if not self.warmup_announced:
-                self.warmup_announced = True
-                self.live_status.set("运行中 · 数据已完整对接")
-                self.add_log("✓ %s，数据已完整对接，策略正式开始运行！" % tag)
-        else:
-            rem_s = max(0, int(math.ceil(req_s - cont)))
-            if r_r > 0 and c_r < r_r:
-                self.warmup_var.set("数据预热中：已连续 %d/%d 秒｜完整局 %d/%d（等待历史库重合对接…）" % (int(cont), int(req_s), c_r, r_r))
+        elapsed = max(0, int(time.time() - self.started_at)) if self.started_at else 0
+
+        if len(self.sessions) == 1:
+            sess = next(iter(self.sessions.values()))
+            position = sess.position
+            position_text = "无持仓" if not position else "%s %.2fU｜浮动 %s" % ("涨" if position["side"] == "up" else "跌", position["cost"], "—" if sess.last_mark is None else "%+.4f" % sess.last_mark)
+            self.account_text.set("余额 %.4f U｜已实现 %+.4f U｜今日风控 %+.4f U\n%s｜交易 %d｜%d胜/%d负\n已运行 %02d:%02d｜原始策略数据仅保留最近1小时" %
+                (sess.cash, sess.realized, sess.daily_realized, position_text, sess.trade_count, sess.wins, sess.losses, elapsed // 60, elapsed % 60))
+            cont, req_s, c_r, r_r, ready, stitched = sess.warmup_status(snapshot["now_ms"], rstart)
+            p_sec = min(1.0, cont / req_s) if req_s > 0 else 1.0
+            p_rnd = min(1.0, c_r / r_r) if r_r > 0 else 1.0
+            pct = min(100.0, min(p_sec, p_rnd) * 100.0)
+            self.warmup_bar["value"] = pct
+            self.warmup_pct.set("%.0f%%" % pct)
+            if ready:
+                tag = "历史库已无缝对接" if stitched else "已满足策略所需窗口"
+                self.warmup_var.set("✓ 数据已完整对接（%s）· 策略正式运行中（已连续 %d 秒）" % (tag, int(cont)))
+                self.warmup_label.configure(fg=self.GREEN)
+                if not self.warmup_announced:
+                    self.warmup_announced = True
+                    self.live_status.set("运行中 · 数据已完整对接")
+                    self.add_log("✓ %s，数据已完整对接，策略正式开始运行！" % tag)
             else:
-                self.warmup_var.set("数据预热中：已连续 %d / %d 秒（还需约 %d 秒｜同步检测历史库重合…）" % (int(cont), int(req_s), rem_s))
-            self.warmup_label.configure(fg="#fbbf24")
-            if self.warmup_announced:
-                self.warmup_announced = False
-                self.live_status.set("重新预热中…")
+                rem_s = max(0, int(math.ceil(req_s - cont)))
+                if r_r > 0 and c_r < r_r:
+                    self.warmup_var.set("数据预热中：已连续 %d/%d 秒｜完整局 %d/%d（等待历史库重合对接…）" % (int(cont), int(req_s), c_r, r_r))
+                else:
+                    self.warmup_var.set("数据预热中：已连续 %d / %d 秒（还需约 %d 秒｜同步检测历史库重合…）" % (int(cont), int(req_s), rem_s))
+                self.warmup_label.configure(fg="#fbbf24")
+                if self.warmup_announced:
+                    self.warmup_announced = False
+                    self.live_status.set("重新预热中…")
+            self.refresh_leaderboard(snapshot)
+        else:
+            rows = self._ranked_rows(snapshot["now_ms"], rstart)
+            ready_cnt = sum(1 for r in rows if r[5])
+            total_closed = sum(r[3] for r in rows)
+            total_wins = sum(r[6] for r in rows)
+            total_losses = sum(r[7] for r in rows)
+            sum_total = sum(r[0] for r in rows)
+            top1 = rows[0]
+            self.account_text.set("同测 %d 模型｜就绪 %d/%d｜平仓 %d (%d胜/%d负)｜累计总盈亏 %+.4f U\n领跑 #%s (%+.4f U)｜已运行 %02d:%02d" %
+                (len(rows), ready_cnt, len(rows), total_closed, total_wins, total_losses, sum_total, top1[4], top1[0], elapsed // 60, elapsed % 60))
+            self.refresh_leaderboard(snapshot)
+
+            pcts = []
+            max_rem_s = 0
+            stitched_any = False
+            cont_max = 0
+            for name, sess in self.sessions.items():
+                cont, req_s, c_r, r_r, ready, stitched = sess.warmup_status(snapshot["now_ms"], rstart)
+                cont_max = max(cont_max, int(cont))
+                stitched_any = stitched_any or stitched
+                p_sec = min(1.0, cont / req_s) if req_s > 0 else 1.0
+                p_rnd = min(1.0, c_r / r_r) if r_r > 0 else 1.0
+                pcts.append(min(p_sec, p_rnd) * 100.0)
+                if not ready:
+                    max_rem_s = max(max_rem_s, int(math.ceil(max(0.0, req_s - cont))))
+                if ready and not self.warmup_announced_map.get(name):
+                    self.warmup_announced_map[name] = True
+                    self.add_log("✓ [%s] 预热就绪，开始实盘判断" % name)
+                elif not ready and self.warmup_announced_map.get(name):
+                    self.warmup_announced_map[name] = False
+            avg_pct = min(100.0, sum(pcts) / len(pcts)) if pcts else 0.0
+            self.warmup_bar["value"] = avg_pct
+            self.warmup_pct.set("%d/%d" % (ready_cnt, len(rows)))
+            if ready_cnt == len(rows):
+                tag = "历史库已无缝对接" if stitched_any else "全部模型已满足预热"
+                self.warmup_var.set("✓ %s · %d 个模型全部运行中（已连续 %d 秒）" % (tag, len(rows), cont_max))
+                self.warmup_label.configure(fg=self.GREEN)
+                self.live_status.set("运行中 · 同测 %d 模型（全部就绪）" % len(rows))
+            else:
+                self.warmup_var.set("多模型预热中：已就绪 %d/%d 个｜已连续 %d 秒（其余约需 %d 秒或等待完整局）" % (ready_cnt, len(rows), cont_max, max_rem_s))
+                self.warmup_label.configure(fg="#fbbf24")
 
     def draw_chart(self):
         canvas = self.chart;canvas.delete("all");width,height = canvas.winfo_width(),canvas.winfo_height()
