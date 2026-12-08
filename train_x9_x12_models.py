@@ -571,6 +571,7 @@ def _train_ensemble(
     num_leaves: int = 4,
     reg_lambda: float = 30.0,
     frames_per_round: int = 4,
+    base_mode: str = "mid",
 ):
     feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
     by_round = defaultdict(list)
@@ -608,8 +609,11 @@ def _train_ensemble(
 
         X = np.array([[float(s["feats"][fn]) for fn in feat_names] for s in sub_samples], dtype=float)
         y = np.array([s["y"] for s in sub_samples], dtype=float)
-        p_prior = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in sub_samples]), 0.002, 0.998)
-        init_score = np.log(p_prior / (1.0 - p_prior))
+        if base_mode == "mid":
+            p_base = np.clip(np.array([float(s["p_mid"]) for s in sub_samples], dtype=float), 0.002, 0.998)
+        else:
+            p_base = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in sub_samples]), 0.002, 0.998)
+        init_score = np.log(p_base / (1.0 - p_base))
         weights = np.asarray(sub_weights, dtype=float)
 
         if use_lgb:
@@ -674,12 +678,14 @@ def _fit_platt_calibrator(
     feat_names: list[str],
     use_tau_term: bool = True,
     reg_l2: float = 0.5,
+    base_mode: str = "mid",
 ) -> dict:
     """Global parametric Platt scaling with optional smooth tau/300 slope interaction."""
     if not cal_samples or not models:
         return {"type": "platt_tau", "a": 0.0, "b": 1.0, "c": 0.0}
 
     ens = _CORE.ResidualEnsembleModel({
+        "base_mode": base_mode,
         "prior_df": prior_df,
         "feature_names": list(feat_names),
         "models": models,
@@ -691,7 +697,7 @@ def _fit_platt_calibrator(
     ys = []
     for s in cal_samples:
         p_prior = _CORE.student_t_cdf(s["z_spot"], df=prior_df)
-        p_raw = ens.predict(s["feats"], p_prior, s["tau"], kappa=0.0)["p_mean"]
+        p_raw = ens.predict(s["feats"], p_prior, s["tau"], kappa=0.0, p_mid=s["p_mid"])["p_mean"]
         raw_logits.append(_CORE.logit(p_raw))
         t_norms.append(_CORE.clamp(float(s["tau"]) / 300.0, 0.0, 1.0))
         ys.append(float(s["y"]))
@@ -787,12 +793,15 @@ def _aggregate_round_probs(oos_samples: list[dict], cal_probs: np.ndarray) -> li
 
 def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsembleModel):
     by_r = defaultdict(list)
+    all_eps = []
     for s in cal_samples:
         p_prior = _CORE.student_t_cdf(s["z_spot"], df=model.prior_df)
-        pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.0)
+        pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.0, p_mid=s["p_mid"])
         eps = float(s["up_bid"]) - pred["p_mean"]
+        all_eps.append(eps)
         by_r[s["round_id"]].append((s["ts_ms"], _CORE.logit(pred["p_mean"]), eps))
 
+    mu_eps = _CORE.clamp(float(np.mean(all_eps)), -0.04, 0.02) if len(all_eps) >= 20 else -0.008
     eps_x, eps_y, dx_steps = [], [], []
     for rows in by_r.values():
         rows.sort(key=lambda r: r[0])
@@ -806,7 +815,7 @@ def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsemble
     phi = 0.65
     sigma_eps = 0.035
     if len(eps_x) >= 20:
-        ex, ey = np.asarray(eps_x), np.asarray(eps_y)
+        ex, ey = np.asarray(eps_x) - mu_eps, np.asarray(eps_y) - mu_eps
         denom = float(np.sum(ex * ex))
         if denom > 1e-9:
             phi = _CORE.clamp(float(np.sum(ex * ey)) / denom, 0.20, 0.92)
@@ -816,10 +825,18 @@ def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsemble
     sigma_x_base = 0.14
     if len(dx_steps) >= 20:
         sigma_x_base = _CORE.clamp(float(np.std(dx_steps)), 0.06, 0.35)
-    return phi, sigma_eps, sigma_x_base
+    return phi, sigma_eps, sigma_x_base, mu_eps
 
 
-def _eval_oos_round_pnl(oos_samples: list[dict], model: _CORE.ResidualEnsembleModel, tables: dict, risk_averse: bool) -> list[dict]:
+def _eval_oos_round_pnl(
+    oos_samples: list[dict],
+    model: _CORE.ResidualEnsembleModel,
+    tables: dict,
+    risk_averse: bool,
+    exit_ucb_kappa: float = 0.60,
+    min_hold_seconds: float = 15.0,
+    bellman_min_adv: float = 0.015,
+) -> list[dict]:
     """Simulate per-round B1 hold vs Bellman early-exit PnL matching LGBM2~LGBM4 sizing rules."""
     by_r = defaultdict(list)
     for s in oos_samples:
@@ -835,7 +852,7 @@ def _eval_oos_round_pnl(oos_samples: list[dict], model: _CORE.ResidualEnsembleMo
         early_exited = False
         for s in rows:
             p_prior = _CORE.student_t_cdf(s["z_spot"], df=model.prior_df)
-            pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.50)
+            pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.50, p_mid=s["p_mid"])
             fv = FeeView(s["fee_bps"])
             if pos is None:
                 if s["tau"] < 25.0:
@@ -856,20 +873,22 @@ def _eval_oos_round_pnl(oos_samples: list[dict], model: _CORE.ResidualEnsembleMo
                     y_side = float(s["y"] if side == "up" else (1 - s["y"]))
                     pnl_hold = shares * y_side - stake
                     pnl_exit = pnl_hold
-                    pos = {"side": side, "shares": shares, "stake": stake, "y": y_side}
+                    pos = {"side": side, "shares": shares, "stake": stake, "y": y_side, "entry_ts_ms": s["ts_ms"]}
             else:
-                pred_c = model.predict(s["feats"], p_prior, s["tau"], kappa=0.0)
-                p_side = pred_c["p_mean"] if pos["side"] == "up" else (1.0 - pred_c["p_mean"])
+                if (s["ts_ms"] - pos["entry_ts_ms"]) / 1000.0 < min_hold_seconds:
+                    continue
+                pred_c = model.predict(s["feats"], p_prior, s["tau"], kappa=exit_ucb_kappa, p_mid=s["p_mid"])
+                p_side = pred_c["p_ucb_up"] if pos["side"] == "up" else pred_c["p_ucb_down"]
                 p_side = _CORE.clamp(p_side, 0.002, 0.998)
                 bid = s["up_bid"] if pos["side"] == "up" else s["down_bid"]
                 eps = _CORE.clamp(bid - p_side, -0.25, 0.25)
                 fee_amt = (s["fee_bps"] / 10000.0) * min(bid, 1.0 - bid)
                 b_net = _CORE.clamp(bid - fee_amt - float(tables["slip_exit"][0]), 0.0, 1.0)
-                gamma_eff = _CORE.clamp(pos["shares"] * 0.30, 0.0, float(tables["gammas"][-1])) if risk_averse else 0.0
+                gamma_eff = _CORE.clamp(0.35 * _CORE.clamp(pos["stake"] / 15.0, 0.05, 1.50), 0.0, float(tables["gammas"][-1])) if risk_averse else 0.0
                 v_cont = _CORE._interp_v_cont(tables, gamma_eff, s["tau"], _CORE.logit(p_side), eps)
                 q_fail = float(tables["q_fail"][0])
                 r_exit = (1.0 - q_fail) * float(_CORE._cara_u(b_net, gamma_eff)) + q_fail * v_cont
-                if r_exit > v_cont + 1e-4:
+                if r_exit > v_cont + bellman_min_adv:
                     early_exited = True
                     pnl_exit = pos["shares"] * b_net - pos["stake"]
                     d_exit = pnl_exit - pnl_hold
@@ -963,6 +982,10 @@ def main():
     parser.add_argument("--reg-lambda", type=float, default=30.0, help="L2 leaf regularization (20~50 recommended)")
     parser.add_argument("--frames-per-round", type=int, default=4, help="Random frames sampled per round for each bagged model")
     parser.add_argument("--no-tau-cal", action="store_true", help="Disable tau/300 interaction and use pure 2-param Platt scaling")
+    parser.add_argument("--base-mode", choices=["mid", "prior"], default="mid", help="Base log-odds anchor (mid or prior)")
+    parser.add_argument("--exit-ucb-kappa", type=float, default=0.60, help="UCB multiplier on exit-side probability")
+    parser.add_argument("--min-hold-seconds", type=float, default=15.0, help="Cooldown seconds before Bellman early exit is allowed")
+    parser.add_argument("--bellman-min-adv", type=float, default=0.015, help="Minimum utility advantage threshold to trigger early exit")
     parser.add_argument("--bootstrap", type=int, default=1000, help="Round-clustered Block Bootstrap iterations")
     parser.add_argument("--block-rounds", type=int, default=1, help="Block size in rounds for Block Bootstrap")
     parser.add_argument("--force-bellman-eval", action="store_true", help="Print Bellman OOS PnL comparison even when probability gate fails")
@@ -1010,17 +1033,18 @@ def main():
             num_leaves=args.num_leaves,
             reg_lambda=args.reg_lambda,
             frames_per_round=args.frames_per_round,
+            base_mode=args.base_mode,
         )
-        f_cal = _fit_platt_calibrator(cal, f_models, f_df, feat_names, use_tau_term=not args.no_tau_cal)
-        raw_ens = _CORE.ResidualEnsembleModel({"prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": None})
-        cal_ens = _CORE.ResidualEnsembleModel({"prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": f_cal})
+        f_cal = _fit_platt_calibrator(cal, f_models, f_df, feat_names, use_tau_term=not args.no_tau_cal, base_mode=args.base_mode)
+        raw_ens = _CORE.ResidualEnsembleModel({"base_mode": args.base_mode, "prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": None})
+        cal_ens = _CORE.ResidualEnsembleModel({"base_mode": args.base_mode, "prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": f_cal})
 
         w_oos = _round_equal_weights(oos)
         ys_f = np.array([s["y"] for s in oos], dtype=float)
         mids_f = np.array([s["p_mid"] for s in oos], dtype=float)
         prior_f = np.array([_CORE.student_t_cdf(s["z_spot"], df=f_df) for s in oos], dtype=float)
-        raw_f = np.array([raw_ens.predict(s["feats"], pp, s["tau"], 0.0)["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
-        cal_f = np.array([cal_ens.predict(s["feats"], pp, s["tau"], 0.0)["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
+        raw_f = np.array([raw_ens.predict(s["feats"], pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
+        cal_f = np.array([cal_ens.predict(s["feats"], pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
 
         ll_c, ll_m, bss_c, ece_c = _eval_prob_metrics(cal_f, ys_f, mids_f, weights=w_oos)
         print(
@@ -1029,10 +1053,10 @@ def main():
             f" | OOS LogLoss={ll_c:.4f}(mid={ll_m:.4f}) BSS={bss_c:+.4f} ECE={ece_c:.4f}"
         )
 
-        phi, sigma_eps, sigma_x_base = _fit_bellman_dynamics(cal, cal_ens)
-        f_tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base)
-        pooled_m1_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False))
-        pooled_m2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=True))
+        phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal, cal_ens)
+        f_tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base, mu_eps=mu_eps)
+        pooled_m1_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv))
+        pooled_m2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=True, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv))
 
         pooled_oos_samples.extend(oos)
         pooled_prior_p.extend(prior_f.tolist())
@@ -1094,10 +1118,12 @@ def main():
         num_leaves=args.num_leaves,
         reg_lambda=args.reg_lambda,
         frames_per_round=args.frames_per_round,
+        base_mode=args.base_mode,
     )
-    platt_cal = _fit_platt_calibrator(cal_dep, models, prior_df, feat_names, use_tau_term=not args.no_tau_cal)
+    platt_cal = _fit_platt_calibrator(cal_dep, models, prior_df, feat_names, use_tau_term=not args.no_tau_cal, base_mode=args.base_mode)
     artifact = {
-        "version": 2,
+        "version": 3,
+        "base_mode": args.base_mode,
         "trained_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "source": src_desc,
         "trainer_backend": trainer_kind,
@@ -1107,11 +1133,15 @@ def main():
         "calibrator": platt_cal,
         "calibrators": {},
         "training_config": {
+            "base_mode": args.base_mode,
             "max_depth": args.max_depth,
             "num_leaves": args.num_leaves,
             "reg_lambda": args.reg_lambda,
             "frames_per_round": args.frames_per_round,
             "use_tau_cal": not args.no_tau_cal,
+            "exit_ucb_kappa": args.exit_ucb_kappa,
+            "min_hold_seconds": args.min_hold_seconds,
+            "bellman_min_adv": args.bellman_min_adv,
             "deploy_rounds": {"train": n_tr_dep, "cal": n_cal_dep},
         },
         "rolling_oos_summary": {
@@ -1127,16 +1157,16 @@ def main():
     ens_path.write_text(json.dumps(artifact, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     cal_ens = _CORE.ResidualEnsembleModel(artifact)
-    phi, sigma_eps, sigma_x_base = _fit_bellman_dynamics(cal_dep, cal_ens)
+    phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal_dep, cal_ens)
     t1 = time.perf_counter()
-    tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base)
+    tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base, mu_eps=mu_eps)
     solve_sec = time.perf_counter() - t1
     bellman_path = out_dir / "bellman_v_table.npz"
     np.savez_compressed(bellman_path, **tables)
     print(
-        f"[DEPLOY] rounds(tr={n_tr_dep},cal={n_cal_dep}) | df={prior_df} | "
+        f"[DEPLOY] base={args.base_mode} rounds(tr={n_tr_dep},cal={n_cal_dep}) | df={prior_df} | "
         f"platt=(a={platt_cal['a']:+.4f},b={platt_cal['b']:.4f},c={platt_cal['c']:+.4f}) | "
-        f"train_time={t1 - t0:.2f}s | bellman(phi={phi:.3f},sigma_eps={sigma_eps:.4f},sigma_x={sigma_x_base:.3f}) "
+        f"train_time={t1 - t0:.2f}s | bellman(mu_eps={mu_eps:+.4f},phi={phi:.3f},sigma_eps={sigma_eps:.4f},sigma_x={sigma_x_base:.3f}) "
         f"solve_time={solve_sec:.2f}s | saved={ens_path.name},{bellman_path.name}"
     )
 

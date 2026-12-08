@@ -486,18 +486,24 @@ def _apply_calibrator(p_raw: float, tau: float, calibrator: dict | None, legacy_
 
 
 class ResidualEnsembleModel:
-    """Residual Log-Odds GBDT Ensemble + Parametric Calibration + LCB."""
+    """Residual Log-Odds GBDT Ensemble + Parametric Calibration + LCB/UCB."""
 
     def __init__(self, artifact: dict | None = None):
         self.artifact = artifact
+        self.base_mode = str(artifact.get("base_mode", "prior")) if artifact else "prior"
         self.prior_df = float(artifact.get("prior_df", 5.0)) if artifact else 5.0
         self.feature_names = list(artifact.get("feature_names", CORE_MODEL_FEATURES)) if artifact else list(CORE_MODEL_FEATURES)
         self.models = artifact.get("models", []) if artifact else []
         self.calibrator = artifact.get("calibrator") if artifact else None
         self.calibrators = artifact.get("calibrators", {}) if artifact else {}
 
-    def predict(self, feats: dict, p_prior: float, tau: float, kappa: float = 0.50):
-        l_prior = logit(p_prior)
+    def predict(self, feats: dict, p_prior: float, tau: float, kappa: float = 0.50, p_mid: float | None = None):
+        if self.base_mode == "mid":
+            raw_mid = p_mid if p_mid is not None else feats.get("p_mid", p_prior)
+            p_base = clamp(float(raw_mid), 0.002, 0.998) if finite(raw_mid) else p_prior
+            l_base = logit(p_base)
+        else:
+            l_base = logit(p_prior)
         if not self.models:
             # Cold-start fallback before offline training: perturbed multi-expert ensemble around analytical prior
             d_logit = (
@@ -506,9 +512,9 @@ class ResidualEnsembleModel:
                 + 0.10 * clamp(feats["mom_10"], -2.0, 2.0)
                 - 0.25 * clamp(feats["prior_minus_mid"], -0.2, 0.2)
             )
-            p0 = sigmoid(l_prior + 0.5 * d_logit)
-            p1 = sigmoid(l_prior + 1.0 * d_logit)
-            p2 = sigmoid(l_prior + 0.8 * d_logit + 0.08 * feats["split_sign"] * (1.0 if feats["z_spot"] > 0 else -1.0))
+            p0 = sigmoid(l_base + 0.5 * d_logit)
+            p1 = sigmoid(l_base + 1.0 * d_logit)
+            p2 = sigmoid(l_base + 0.8 * d_logit + 0.08 * feats["split_sign"] * (1.0 if feats["z_spot"] > 0 else -1.0))
             preds = [p0, p1, p2]
         else:
             x_vec = [float(feats.get(fn, 0.0)) for fn in self.feature_names]
@@ -517,7 +523,7 @@ class ResidualEnsembleModel:
                 raw_delta = 0.0
                 for tr in m_trees:
                     raw_delta += _eval_tree(tr, x_vec)
-                p_raw = sigmoid(l_prior + clamp(raw_delta, -2.5, 2.5))
+                p_raw = sigmoid(l_base + clamp(raw_delta, -2.5, 2.5))
                 p_cal = _apply_calibrator(p_raw, tau, self.calibrator, self.calibrators)
                 preds.append(clamp(p_cal, 0.002, 0.998))
 
@@ -526,11 +532,15 @@ class ResidualEnsembleModel:
         p_std = math.sqrt(max(0.0, var))
         p_lcb_up = clamp(p_mean - kappa * p_std, 0.002, 0.998)
         p_lcb_down = clamp((1.0 - p_mean) - kappa * p_std, 0.002, 0.998)
+        p_ucb_up = clamp(p_mean + kappa * p_std, 0.002, 0.998)
+        p_ucb_down = clamp((1.0 - p_mean) + kappa * p_std, 0.002, 0.998)
         return {
             "p_mean": p_mean,
             "p_std": p_std,
             "p_lcb_up": p_lcb_up,
             "p_lcb_down": p_lcb_down,
+            "p_ucb_up": p_ucb_up,
+            "p_ucb_down": p_ucb_down,
         }
 
 
@@ -573,10 +583,11 @@ def solve_bellman_tables(
     phi: float = 0.65,
     sigma_eps: float = 0.035,
     sigma_x_base: float = 0.14,
+    mu_eps: float = -0.008,
     slip_exit: float = 0.008,
     q_fail: float = 0.05,
     fee_bps: float = 200.0,
-    gammas: tuple[float, ...] = (0.0, 0.5, 1.2, 2.5),
+    gammas: tuple[float, ...] = (0.0, 0.10, 0.25, 0.50),
 ) -> dict:
     """Solve 3D (tau, x=logit(p), eps=bid-p) Bellman DP table using Gauss-Hermite quadrature."""
     taus = np.arange(0.0, horizon + 1e-9, dt, dtype=float)  # 151 steps
@@ -597,8 +608,12 @@ def solve_bellman_tables(
     x_min, x_step = xs[0], xs[1] - xs[0]
     e_min, e_step = eps_grid[0], eps_grid[1] - eps_grid[0]
 
-    # Precompute OU eps transition indices & weights (independent of tau)
-    eps_next = np.clip(phi * eps_grid[:, None] + sigma_eps * math.sqrt(max(1e-6, 1.0 - phi * phi)) * z2[None, :], eps_grid[0], eps_grid[-1])
+    # Precompute OU eps transition indices & weights with non-zero mean mu_eps
+    eps_next = np.clip(
+        mu_eps + phi * (eps_grid[:, None] - mu_eps) + sigma_eps * math.sqrt(max(1e-6, 1.0 - phi * phi)) * z2[None, :],
+        eps_grid[0],
+        eps_grid[-1],
+    )
     e_pos = (eps_next - e_min) / e_step
     e_lo = np.clip(np.floor(e_pos).astype(int), 0, ne - 2)
     e_hi = e_lo + 1
@@ -667,6 +682,7 @@ def solve_bellman_tables(
         "q_fail": np.asarray([q_fail], dtype=float),
         "slip_exit": np.asarray([slip_exit], dtype=float),
         "fee_bps": np.asarray([fee_bps], dtype=float),
+        "mu_eps": np.asarray([mu_eps], dtype=float),
     }
 
 
@@ -767,7 +783,7 @@ def decide_x_strategy(context: dict, mode: str):
         p_down = 1.0 - p_up
         p_std = 0.0
     else:
-        pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=float(p.get("lcb_kappa", 0.50)))
+        pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=float(p.get("lcb_kappa", 0.50)), p_mid=bundle["p_mid"])
         p_up = pred["p_lcb_up"]
         p_down = pred["p_lcb_down"]
         p_std = pred["p_std"]
@@ -839,6 +855,14 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
     if side not in ("up", "down"):
         return None
 
+    p = context["params"]
+    min_hold_sec = float(p.get("min_hold_seconds", 15.0))
+    age_sec = pos.get("age_seconds")
+    if not finite(age_sec) and finite(context.get("elapsed")) and finite(pos.get("entry_elapsed")):
+        age_sec = float(context["elapsed"]) - float(pos["entry_elapsed"])
+    if finite(age_sec) and float(age_sec) < min_hold_sec:
+        return None
+
     remaining = context.get("remaining")
     sell_bid = context.get(side + "_bid")
     if not finite(remaining) or not finite(sell_bid) or float(sell_bid) <= 0.0:
@@ -849,8 +873,9 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
     if feats is None:
         return None
 
-    pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=0.0)
-    p_side = pred["p_mean"] if side == "up" else (1.0 - pred["p_mean"])
+    exit_kappa = float(p.get("exit_ucb_kappa", 0.60))
+    pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=exit_kappa, p_mid=bundle["p_mid"])
+    p_side = pred["p_ucb_up"] if side == "up" else pred["p_ucb_down"]
     p_side = clamp(p_side, 0.002, 0.998)
     eps_now = clamp(float(sell_bid) - p_side, -0.25, 0.25)
 
@@ -868,20 +893,19 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
 
     gamma_eff = 0.0
     if risk_averse:
-        p = context["params"]
-        shares = float(pos.get("shares") or 1.0)
-        base_g = float(p.get("cara_gamma", 0.30))
+        base_g = float(p.get("cara_gamma", 0.35))
+        stake = float(pos.get("cost") or pos.get("stake") or (float(pos.get("shares") or 1.0) * float(sell_bid)))
         acct = context.get("account") or {}
-        d_lim = acct.get("daily_loss_limit")
         d_rem = acct.get("daily_remaining_risk")
-        risk_mult = (float(d_lim) / max(0.75, float(d_rem))) if (finite(d_lim) and finite(d_rem)) else 1.0
-        gamma_eff = clamp(shares * base_g * clamp(risk_mult, 1.0, 4.0), 0.0, float(tables["gammas"][-1]))
+        denom = max(2.0, float(d_rem)) if finite(d_rem) else 15.0
+        exposure_ratio = clamp(stake / denom, 0.05, 1.50)
+        gamma_eff = clamp(base_g * exposure_ratio, 0.0, float(tables["gammas"][-1]))
 
     v_cont = _interp_v_cont(tables, gamma_eff, float(remaining), logit(p_side), eps_now)
     u_exit = float(_cara_u(b_net, gamma_eff))
     r_exit = (1.0 - q_fail) * u_exit + q_fail * v_cont
 
-    min_advantage = float(context["params"].get("bellman_min_advantage", 1e-4))
+    min_advantage = float(p.get("bellman_min_advantage", 0.015))
     if r_exit > v_cont + min_advantage:
         tag = "M2_bellman_cara_exit" if risk_averse else "M1_bellman_rn_exit"
         return f"{tag}(b={b_net:.3f},p={p_side:.3f},eps={eps_now:+.3f})"
