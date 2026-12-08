@@ -73,6 +73,7 @@ CORE_MODEL_FEATURES = [
 
 _MODEL_CACHE = {"mtime": None, "model": None}
 _BELLMAN_CACHE = {"mtime": None, "tables": None}
+_FEAT_CACHE = {}
 
 
 def finite(v) -> bool:
@@ -290,6 +291,21 @@ def extract_features(context: dict, prior_df: float = 5.0):
         return None, None
     tau = max(1.0, float(remaining))
     now_ms = int(price_view.now_ms)
+    rnd_id = (context.get("round") or {}).get("id")
+    spot_px = context.get("spot_price")
+    up_bid = context.get("up_bid")
+    up_ask = context.get("up_ask")
+    down_ask = context.get("down_ask")
+    up_bsz = context.get("up_bid_size") or 0.0
+    up_asz = context.get("up_ask_size") or 0.0
+    f_key = (
+        rnd_id, now_ms, round(float(prior_df), 4),
+        float(target), tau, float(ref),
+        up_bid, up_ask, down_ask, up_bsz, up_asz, spot_px,
+    )
+    cached = _FEAT_CACHE.get(f_key)
+    if cached is not None and cached[0] is price_view and cached[1] is spot_view and cached[2] is book_view:
+        return dict(cached[3]), dict(cached[4])
 
     # Primary volatility source: Binance spot 1Hz, fallback to Chainlink
     sp_pts = spot_view.points(600) if spot_view is not None else []
@@ -316,7 +332,6 @@ def extract_features(context: dict, prior_df: float = 5.0):
     vr_5, er_120 = _variance_ratio_and_er(secs_use, vals_use, 120)
 
     basis_med, basis_chg_3, basis_chg_10 = _basis_stats(spot_view, price_view, context.get("spot_basis"))
-    spot_px = context.get("spot_price")
     s_star = (float(spot_px) - basis_med) if finite(spot_px) else float(ref)
     basis_now = (float(spot_px) - float(ref) - basis_med) if finite(spot_px) else 0.0
 
@@ -328,11 +343,6 @@ def extract_features(context: dict, prior_df: float = 5.0):
     sec_stale, last_jump_z = _oracle_staleness(price_view, now_ms, sigma_eff)
     split_sign = 1.0 if (s_star - float(target)) * (float(ref) - float(target)) < 0.0 else 0.0
 
-    up_bid = context.get("up_bid")
-    up_ask = context.get("up_ask")
-    down_ask = context.get("down_ask")
-    up_bsz = context.get("up_bid_size") or 0.0
-    up_asz = context.get("up_ask_size") or 0.0
     if not finite(up_bid) or not finite(up_ask):
         return None, None
     p_mid = 0.5 * (float(up_bid) + float(up_ask))
@@ -404,6 +414,9 @@ def extract_features(context: dict, prior_df: float = 5.0):
         "spread": spread,
         "mom_3": mom_3,
     }
+    if len(_FEAT_CACHE) > 64:
+        _FEAT_CACHE.clear()
+    _FEAT_CACHE[f_key] = (price_view, spot_view, book_view, dict(feats), dict(bundle))
     return feats, bundle
 
 

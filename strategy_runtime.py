@@ -24,21 +24,43 @@ def finite(value):
         return False
 
 
+def build_segment_starts(times_ms, max_gap_ms=DEFAULT_MAX_GAP_MS):
+    """Precompute continuous-segment start index for every point in O(N)."""
+    n = len(times_ms)
+    if not n:
+        return []
+    starts = [0] * n
+    seg = 0
+    gap = int(max_gap_ms)
+    prev = times_ms[0]
+    for i in range(1, n):
+        cur = times_ms[i]
+        if cur - prev > gap:
+            seg = i
+        starts[i] = seg
+        prev = cur
+    return starts
+
+
 class PriceSeriesView:
     """Read-only causal price history, clipped after the latest data gap."""
-    def __init__(self, times_ms, values, now_ms, max_gap_ms=DEFAULT_MAX_GAP_MS):
+    def __init__(self, times_ms, values, now_ms, max_gap_ms=DEFAULT_MAX_GAP_MS, segment_starts=None):
         self._times = times_ms
         self._prices = values
         self._end = bisect.bisect_right(times_ms, now_ms)
         self.now_ms = int(now_ms)
         self.max_gap_ms = int(max_gap_ms)
+        self._seg_starts = segment_starts
         self._segment_start = self._end
         if self._end:
-            self._segment_start = self._end - 1
-            while self._segment_start > 0:
-                if self._times[self._segment_start] - self._times[self._segment_start - 1] > self.max_gap_ms:
-                    break
-                self._segment_start -= 1
+            if segment_starts is not None:
+                self._segment_start = segment_starts[self._end - 1]
+            else:
+                self._segment_start = self._end - 1
+                while self._segment_start > 0:
+                    if self._times[self._segment_start] - self._times[self._segment_start - 1] > self.max_gap_ms:
+                        break
+                    self._segment_start -= 1
 
     @property
     def segment_id(self):
@@ -90,6 +112,8 @@ class PriceSeriesView:
             return False
         if right <= left or end_ms - self._times[right - 1] > self.max_gap_ms:
             return False
+        if self._seg_starts is not None:
+            return self._seg_starts[right - 1] <= left
         previous = self._times[left]
         for index in range(left + 1, right):
             stamp = self._times[index]
@@ -107,14 +131,23 @@ class PriceSeriesView:
         return list(zip(self._times[start:self._end], self._prices[start:self._end]))
 
     def values(self, window_seconds):
-        return [p for _, p in self.points(window_seconds)]
+        start = bisect.bisect_left(self._times, self.now_ms - float(window_seconds) * 1000,
+                                   self._segment_start, self._end)
+        return list(self._prices[start:self._end])
 
     def change(self, seconds):
         old = self.at(seconds)
         return None if old is None or self.current is None else self.current - old
 
     def changes(self, windows=(5, 10, 15, 30, 60, 120, 180, 300)):
-        return {int(w): self.change(w) for w in windows if self.change(w) is not None}
+        if self.current is None:
+            return {}
+        out = {}
+        for w in windows:
+            val = self.change(w)
+            if val is not None:
+                out[int(w)] = val
+        return out
 
     def mean(self, window_seconds):
         xs = self.values(window_seconds)
@@ -176,11 +209,18 @@ class PriceSeriesView:
 
 class RoundHistoryView:
     """Prior completed 300-second rounds derived only from already-known prices."""
-    def __init__(self, price_view, current_start):
+    def __init__(self, price_view, current_start, cache=None):
         self.price = price_view
         self.current_start = float(current_start)
+        self._cache = cache
 
     def at_elapsed(self, elapsed, lookback_seconds=3600):
+        cache_key = None
+        if self._cache is not None:
+            cache_key = (round(float(elapsed), 3), float(lookback_seconds))
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                return list(cached)
         result = []
         start = int(self.current_start) // 300 * 300 - 300
         oldest = self.current_start - float(lookback_seconds)
@@ -198,7 +238,9 @@ class RoundHistoryView:
                 result.append({"start": start, "target": target, "probe": probe, "final": final,
                                "distance": probe - target, "lead": lead, "winner": winner, "stable": lead == winner})
             start -= 300
-        return result
+        if cache_key is not None:
+            self._cache[cache_key] = result
+        return list(result)
 
     def stability(self, elapsed, lookback_seconds=3600, direction=None, min_abs_distance=0.0):
         rows = [r for r in self.at_elapsed(elapsed, lookback_seconds)

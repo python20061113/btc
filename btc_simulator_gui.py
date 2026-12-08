@@ -30,7 +30,7 @@ from pathlib import Path
 from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundHistoryView,
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
- build_account_context, build_spot_context,
+ build_account_context, build_spot_context, build_segment_starts,
  SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles,
  parse_optional_positive_float, apply_manual_tp_sl, manual_tp_sl_exit)
 
@@ -132,7 +132,16 @@ def validate(c):
 class History:
  def __init__(self,db,c):
   self.db,self.c=db,c
-  self.timeline=[dict(r) for r in db.execute('SELECT * FROM samples ORDER BY sample_ms,ts')]
+  where=[];params=[]
+  r_start_ms=c.get('_range_start_ms');r_end_ms=c.get('_range_end_ms')
+  if r_start_ms is not None or r_end_ms is not None:
+   max_lb=max([7200.0]+[float(prof.get('stability_lookback_seconds',0) or 0)+600.0 for prof in c.get('profiles',())])
+   if r_start_ms is not None:
+    where.append('ts>=?');params.append(float(r_start_ms)/1000.0-max_lb-60.0)
+   if r_end_ms is not None:
+    where.append('ts<=?');params.append(float(r_end_ms)/1000.0+600.0)
+  sql='SELECT * FROM samples'+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY sample_ms,ts'
+  self.timeline=[dict(r) for r in db.execute(sql,params)]
   for r in self.timeline:r['_ms']=r.get('sample_ms') or r['ts']*1000;r['_imputed']=False
   self.timeline.sort(key=lambda r:r['_ms'])
   # Fill only tiny recorder holes in memory. This is causal last-observation
@@ -170,7 +179,11 @@ class History:
     sstamp=int(sstamp);sval=float(sval)
     if self.spot_times and sstamp==self.spot_times[-1]:self.spot_values[-1]=sval
     elif not self.spot_times or sstamp>self.spot_times[-1]:self.spot_times.append(sstamp);self.spot_values.append(sval)
+  self._ref_seg_starts=build_segment_starts(self.ref_times)
+  self._spot_seg_starts=build_segment_starts(self.spot_times)
   self._stat_cache={};self._round_history_cache={}
+  self._pv_cache={};self._sv_cache={};self._rv_cache={};self._bv_cache={}
+  self._spot_ctx_cache={};self._book_res_cache={};self._mkt_feat_cache={};self._book_levels_cache={};self._round_at_elapsed_cache={};self._blob_data_cache={}
   self.by_round={}
   for r in self.timeline:self.by_round.setdefault(r['round_id'],[]).append(r)
   self.conn=[tuple(r) for r in db.execute("SELECT recv_ms,connected FROM stream_events WHERE stream='prediction' ORDER BY recv_ms,id")]
@@ -218,6 +231,8 @@ class History:
 
  def load_round(self,r):
   self._stat_cache.clear();self._round_history_cache.clear()
+  self._pv_cache.clear();self._sv_cache.clear();self._rv_cache.clear();self._bv_cache.clear()
+  self._spot_ctx_cache.clear();self._book_res_cache.clear();self._mkt_feat_cache.clear();self._book_levels_cache.clear();self._round_at_elapsed_cache.clear();self._blob_data_cache.clear()
   mid=int(r['market_id']);start,end=r['start']*1000,r['end']*1000
   self.books=[];self._book_cache={};self._book_feature_cache={}
   before=self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',('predictOrderbook/'+str(mid),mid,start)).fetchone()
@@ -242,55 +257,121 @@ class History:
   self.current=r
 
  def price_view(self,ms):
-  return PriceSeriesView(self.ref_times,self.ref_values,ms)
+  pv=self._pv_cache.get(ms)
+  if pv is None:
+   pv=PriceSeriesView(self.ref_times,self.ref_values,ms,segment_starts=self._ref_seg_starts)
+   self._pv_cache[ms]=pv
+  return pv
 
  def spot_view(self,ms):
-  return PriceSeriesView(self.spot_times,self.spot_values,ms)
+  sv=self._sv_cache.get(ms)
+  if sv is None:
+   sv=PriceSeriesView(self.spot_times,self.spot_values,ms,segment_starts=self._spot_seg_starts)
+   self._sv_cache[ms]=sv
+  return sv
+
+ def round_view(self,ms):
+  rv=self._rv_cache.get(ms)
+  if rv is None:
+   rv=RoundHistoryView(self.price_view(ms),self.current['start'],cache=self._round_at_elapsed_cache)
+   self._rv_cache[ms]=rv
+  return rv
+
+ def book_view(self,ms):
+  bv=self._bv_cache.get(ms)
+  if bv is None:
+   bv=BookSeriesView(self.books,ms,self.book_payload_features,self.booktimes,self.price_view(ms).segment_id)
+   self._bv_cache[ms]=bv
+  return bv
+
+ def spot_context(self,ms,price):
+  key=(ms,price)
+  ctx=self._spot_ctx_cache.get(key)
+  if ctx is None:
+   ctx=build_spot_context(self.spot_view(ms),price)
+   self._spot_ctx_cache[key]=ctx
+  return ctx
+
+ def _decode_blob(self,blob):
+  key=id(blob)
+  if key not in self._blob_data_cache:
+   data=unpack(blob).get('data')
+   self._blob_data_cache[key]=data if isinstance(data,dict) else None
+  return self._blob_data_cache[key]
 
  def book_data(self,index):
   if index not in self._book_cache:
-   data=unpack(self.books[index][1]).get('data')
-   self._book_cache[index]=data if isinstance(data,dict) else None
+   self._book_cache[index]=self._decode_blob(self.books[index][1])
   return self._book_cache[index]
 
  def book_payload_features(self,blob):
   key=id(blob)
   if key not in self._book_feature_cache:
-   data=unpack(blob).get('data')
-   self._book_feature_cache[key]=market_features(self,data) if isinstance(data,dict) else None
+   data=self._decode_blob(blob)
+   self._book_feature_cache[key]=self.market_features_for(data) if data is not None else None
   return self._book_feature_cache[key]
 
+ def market_features_for(self,b):
+  if b is None:return {}
+  key=id(b)
+  res=self._mkt_feat_cache.get(key)
+  if res is None:
+   res=market_features(self,b)
+   self._mkt_feat_cache[key]=res
+  return res
+
  def book(self,ms):
+  cached=self._book_res_cache.get(ms)
+  if cached is not None:return cached
   r=self.current
-  if not r['start']*1000<=ms<r['end']*1000:return None,'outside_round'
-  # There must be a contemporaneous sampler row: no trading beyond recording end.
-  i=bisect.bisect_right(self.times,ms)-1
-  if i<0:return None,'missing_sample'
-  sample=self.timeline[i]
-  if ms-sample['_ms']>1500 or sample['round_id']!=r['id'] or not sample.get('book_connected'):
-   return None,'sample_or_connection_gap'
-  i=bisect.bisect_right(self.booktimes,ms)-1
-  if i<0:return None,'missing_book'
-  while i>=0 and self.book_data(i) is None:i-=1
-  if i<0:return None,'missing_book'
-  bt=self.books[i][0];b=self.book_data(i)
-  # Match the live paper engine: a connected websocket is not enough when the
-  # most recent order book itself has stopped updating.
-  if ms-bt>BOOK_MAX_AGE_MS:return None,'stale_book'
-  j=bisect.bisect_right(self.conn_times,ms)-1
-  if j<0 or not self.conn[j][1] or self.conn[j][0]>=bt:return None,'disconnected_or_stale_session'
-  for events in self.statuses:
-   k=bisect.bisect_right(events,(ms,chr(0x10ffff)))-1
-   if k>=0 and not market_status_allows_trading(events[k][1]):return None,'market_not_open'
-  return b,'ok'
+  if not r['start']*1000<=ms<r['end']*1000:
+   res=(None,'outside_round')
+  else:
+   # There must be a contemporaneous sampler row: no trading beyond recording end.
+   i=bisect.bisect_right(self.times,ms)-1
+   if i<0:
+    res=(None,'missing_sample')
+   else:
+    sample=self.timeline[i]
+    if ms-sample['_ms']>1500 or sample['round_id']!=r['id'] or not sample.get('book_connected'):
+     res=(None,'sample_or_connection_gap')
+    else:
+     i=bisect.bisect_right(self.booktimes,ms)-1
+     while i>=0 and self.book_data(i) is None:i-=1
+     if i<0:
+      res=(None,'missing_book')
+     else:
+      bt=self.books[i][0];b=self.book_data(i)
+      # Match the live paper engine: a connected websocket is not enough when the
+      # most recent order book itself has stopped updating.
+      if ms-bt>BOOK_MAX_AGE_MS:
+       res=(None,'stale_book')
+      else:
+       j=bisect.bisect_right(self.conn_times,ms)-1
+       if j<0 or not self.conn[j][1] or self.conn[j][0]>=bt:
+        res=(None,'disconnected_or_stale_session')
+       else:
+        blocked=False
+        for events in self.statuses:
+         k=bisect.bisect_right(events,(ms,chr(0x10ffff)))-1
+         if k>=0 and not market_status_allows_trading(events[k][1]):
+          blocked=True;break
+        res=(None,'market_not_open') if blocked else (b,'ok')
+  self._book_res_cache[ms]=res
+  return res
 
  def levels(self,b,side,buy):
-  yes=(side=='up')==self.yes_up;key='asks' if yes==buy else 'bids';out=[]
-  for x in b.get(key,[]):
+  key=(id(b),side,buy)
+  cached=self._book_levels_cache.get(key)
+  if cached is not None:return cached
+  yes=(side=='up')==self.yes_up;bkey='asks' if yes==buy else 'bids';out=[]
+  for x in b.get(bkey,[]):
    if len(x)<2 or not finite(x[0]) or not finite(x[1]):continue
    p,q=float(x[0]),float(x[1]);p=p if yes else round(1-p,self.precision)
    if 0<p<=1 and q>0:out.append((p,q))
-  return sorted(out,reverse=not buy,key=lambda x:x[0])
+  res=tuple(sorted(out,reverse=not buy,key=lambda x:x[0]))
+  self._book_levels_cache[key]=res
+  return res
 
 
 def buy(levels,budget,fee):
@@ -388,13 +469,13 @@ def market_features(h,book):
 
 
 def strategy_context(h,ms,p,info,market=None,state=None,position=None,account=None):
- anchor=h.current['start']*1000;price=info['reference'];price_view=h.price_view(ms);spot_view=h.spot_view(ms)
+ anchor=h.current['start']*1000;price=info['reference'];price_view=h.price_view(ms)
  at_open=price_view.value_at_ms(anchor);before_open=price_view.value_at_ms(anchor-p['trend_lookback']*1000)
  trend_start=price_view.value_at_ms(ms-p['trend_lookback']*1000);fee_rate=h.fee(int(h.current['market_id']),ms)
- round_view=RoundHistoryView(price_view,h.current['start'])
+ round_view=h.round_view(ms)
  strategy_state=state if state is not None else {'session':{},'round':{},'continuous':{}}
  prepare_strategy_state(strategy_state,price_view.segment_id)
- book_view=BookSeriesView(h.books,ms,h.book_payload_features,h.booktimes,price_view.segment_id)
+ book_view=h.book_view(ms)
  context=dict(info,api_version=API_VERSION,capabilities=CAPABILITIES,params=p,
   elapsed=(ms-anchor)/1000,remaining=(h.current['end']*1000-ms)/1000,
   prior_trend=at_open-before_open if at_open is not None and before_open is not None else None,
@@ -403,7 +484,7 @@ def strategy_context(h,ms,p,info,market=None,state=None,position=None,account=No
   rounds=round_view,fees=FeeView(fee_rate),data_quality=data_quality(price_view,round_view,p,(ms-anchor)/1000),
   state=strategy_state,round={'id':h.current['id'],'start':h.current['start'],'end':h.current['end'],'target':info['target']},
   position=position,account=account or build_account_context(0.0,0.0,0.0,h.c.get('_safety_limits')))
- context.update(build_spot_context(spot_view,price))
+ context.update(h.spot_context(ms,price))
  context.update(h.statistical_features(ms,price));context.update(market or {})
  if p.get('requires_round_history'):
   context['recent_rounds']=round_view.at_elapsed(context['elapsed'],p.get('stability_lookback_seconds',3600))
@@ -482,7 +563,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    decision_book,why=h.book(ms)
    if decision_book is None:result['reason']=why;continue
    acct=build_account_context(cash,(risk_state or {}).get('daily_realized_pnl',0.0),(risk_state or {}).get('total_realized_pnl',0.0),c.get('_safety_limits'))
-   entry_plan,info=signal(h,s,p,market_features(h,decision_book),strategy_state,account=acct)
+   entry_plan,info=signal(h,s,p,h.market_features_for(decision_book),strategy_state,account=acct)
    if entry_plan is None:
     if info and info.get('data_quality'):
      result['reason']='data_quality:'+','.join(info['data_quality']['reasons'])
@@ -520,7 +601,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   if entry_plan and entry_plan.get('hold_to_settlement'):
    mark,mark_reason=liquidate(ms)
    if mark is not None:
-    mark_pnl=proceeds+mark-cost;trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=mark,total_net_pnl=mark_pnl))
+    mark_pnl=proceeds+mark-cost
     forced=safety_exit(c,mark_pnl)
     if not forced:forced=manual_tp_sl_exit(mark_pnl,man_tp,man_sl)
     if forced:
@@ -537,7 +618,6 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    continue
   pnl=proceeds+value-cost
   peak_pnl=pnl if peak_pnl is None else max(peak_pnl,pnl)
-  trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=value,total_net_pnl=pnl))
   exit_plugin=STRATEGY_EXITS.get(p['name'])
   forced=safety_exit(c,pnl)
   man_exit=manual_tp_sl_exit(pnl,man_tp,man_sl)
@@ -547,7 +627,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    position_context={'side':next(iter(positions)) if positions else None,'cost':cost,'shares':sum(positions.values()),'entry_elapsed':entry_elapsed,'net_profit':pnl,'peak_net_profit':peak_pnl,'drawdown_from_peak':peak_pnl-pnl if peak_pnl is not None else 0.,'age_seconds':(ms-entry_ms)/1000,'hold_to_settlement':False,'metadata':(entry_plan or {}).get('metadata',{})}
    exit_reference=h.ref(ms);exit_distance=exit_reference-r['target'] if exit_reference is not None and r['target'] is not None else None
    exit_acct=build_account_context(cash+proceeds-cost,(risk_state or {}).get('daily_realized_pnl',0.0),(risk_state or {}).get('total_realized_pnl',0.0),c.get('_safety_limits'))
-   exit_context=strategy_context(h,ms,p,dict(reference=exit_reference,target=r['target'],distance=exit_distance,impulse=0.,speed=0.),market_features(h,h.book(ms)[0]),strategy_state,position_context,account=exit_acct)
+   exit_context=strategy_context(h,ms,p,dict(reference=exit_reference,target=r['target'],distance=exit_distance,impulse=0.,speed=0.),h.market_features_for(h.book(ms)[0]),strategy_state,position_context,account=exit_acct)
    exit_context.update(net_profit=pnl,peak_net_profit=peak_pnl,entry_elapsed=entry_elapsed,gross_cost=cost)
    trigger=normalize_exit_decision(exit_plugin(exit_context))
    if trigger is None and ms>=cutoff:trigger='time_exit'
@@ -743,7 +823,7 @@ def run_backtest(c,progress=lambda s:None,control=None):
  stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f');parent=path.resolve().parent/'simulation_results';parent.mkdir(parents=True,exist_ok=True)
  out=parent/('.partial_'+stamp);out.mkdir()
  if control is not None:control['partial']=str(out)
- summary=[];alltrades=[]
+ summary=[];alltrades=[];round_start_by_id={q['id']:int(q['start']) for q in rounds}
  for p in c['profiles']:
   checkpoint()
   xs=results[p['name']];valid=[r for r in xs if r['status'] in ('closed','closed_with_gap')];uncertain=[r for r in xs if r['status'] in ('unresolved','closed_with_gap')]
@@ -755,14 +835,18 @@ def run_backtest(c,progress=lambda s:None,control=None):
    average_pnl=sum(pnls)/len(pnls) if pnls else None,max_loss=min(pnls) if pnls else None,max_realized_drawdown=drawdown,
    uncertain_rounds=len(uncertain),uncertain_gross_cost=sum(t['cost'] for t in uncertain),no_entry_rounds=sum(t['status']=='no_entry' for t in xs),
    conservative_available_cash=cash[p['name']],complete_profit_available=bool(valid) and not uncertain))
+  strat_traces={}
   for r in xs:
    checkpoint()
    trace=r.pop('trace',[])
    if trace:
-    safe=''.join(ch for ch in p['name'] if ch.isalnum() or ch in '_-')
-    folder=out/'traces'/safe;folder.mkdir(parents=True,exist_ok=True)
-    (folder/(str(int(next(q['start'] for q in rounds if q['id']==r['round_id'])))+'.json')).write_text(json.dumps(trace,ensure_ascii=False,indent=2),encoding='utf-8')
+    st=round_start_by_id.get(r['round_id'])
+    if st is not None:strat_traces[str(st)]=trace
    alltrades.append(r)
+  if strat_traces:
+   safe=''.join(ch for ch in p['name'] if ch.isalnum() or ch in '_-')
+   tdir=out/'traces';tdir.mkdir(parents=True,exist_ok=True)
+   (tdir/(safe+'.json')).write_text(json.dumps(strat_traces,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
  checkpoint()
  write_csv(out/'summary.csv',summary,list(summary[0]))
  write_csv(out/'round_coverage.csv',coverage,['round_id','start','complete','strict_complete','window_complete','recorded_seconds','imputed_seconds','missing_seconds','reason'])
@@ -1871,14 +1955,20 @@ class DesktopApp:
   cache_key=(str(result['output']),self.strategy.get())
   if not hasattr(self,'_marks_cache'):self._marks_cache={}
   if cache_key in self._marks_cache:return self._marks_cache[cache_key]
-  marks=[]
+  marks=[];safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
+  bundle_path=result['output']/'traces'/(safe+'.json');bundle=None
+  if bundle_path.is_file():
+   try:bundle=json.loads(bundle_path.read_text(encoding='utf-8'))
+   except (OSError,ValueError):bundle={}
   for trade in result['trades']:
    r=self.dataset['rounds'].get(trade['round_id']);events=[]
    if r:
-    safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
-    path=result['output']/'traces'/safe/(str(int(r['start']))+'.json')
-    try:events=json.loads(path.read_text(encoding='utf-8'))
-    except (OSError,ValueError):events=[]
+    key=str(int(r['start']))
+    if bundle is not None:events=bundle.get(key,[])
+    else:
+     path=result['output']/'traces'/safe/(key+'.json')
+     try:events=json.loads(path.read_text(encoding='utf-8'))
+     except (OSError,ValueError):events=[]
    marks.extend(trade_event_marks(trade,events,self.strategy.get()))
   self._marks_cache[cache_key]=marks
   return marks
