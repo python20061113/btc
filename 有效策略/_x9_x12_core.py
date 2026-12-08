@@ -9,6 +9,7 @@ import datetime as _dt
 import json
 import math
 import statistics
+import time
 from pathlib import Path
 
 import numpy as np
@@ -71,9 +72,10 @@ CORE_MODEL_FEATURES = [
     "round_progress",
 ]
 
-_MODEL_CACHE = {"mtime": None, "model": None}
-_BELLMAN_CACHE = {"mtime": None, "tables": None}
+_MODEL_CACHE = {"mtime": None, "model": None, "checked_at": 0.0}
+_BELLMAN_CACHE = {"mtime": None, "tables": None, "checked_at": 0.0}
 _FEAT_CACHE = {}
+_FEAT_CACHE_ROUND = None
 
 
 def finite(v) -> bool:
@@ -279,6 +281,7 @@ def _basis_stats(spot_view, price_view, fallback_basis):
 
 def extract_features(context: dict, prior_df: float = 5.0):
     """Extract all Module-1 strictly causal dimensionless features from context."""
+    global _FEAT_CACHE_ROUND
     ref = context.get("reference")
     target = context.get("target")
     remaining = context.get("remaining")
@@ -292,6 +295,9 @@ def extract_features(context: dict, prior_df: float = 5.0):
     tau = max(1.0, float(remaining))
     now_ms = int(price_view.now_ms)
     rnd_id = (context.get("round") or {}).get("id")
+    if rnd_id is not None and rnd_id != _FEAT_CACHE_ROUND:
+        _FEAT_CACHE.clear()
+        _FEAT_CACHE_ROUND = rnd_id
     spot_px = context.get("spot_price")
     up_bid = context.get("up_bid")
     up_ask = context.get("up_ask")
@@ -414,7 +420,7 @@ def extract_features(context: dict, prior_df: float = 5.0):
         "spread": spread,
         "mom_3": mom_3,
     }
-    if len(_FEAT_CACHE) > 64:
+    if len(_FEAT_CACHE) > 1024:
         _FEAT_CACHE.clear()
     _FEAT_CACHE[f_key] = (price_view, spot_view, book_view, dict(feats), dict(bundle))
     return feats, bundle
@@ -529,6 +535,10 @@ class ResidualEnsembleModel:
 
 
 def get_ensemble_model() -> ResidualEnsembleModel:
+    now = time.monotonic()
+    if _MODEL_CACHE["model"] is not None and now - _MODEL_CACHE["checked_at"] < 2.0:
+        return _MODEL_CACHE["model"]
+    _MODEL_CACHE["checked_at"] = now
     if ENSEMBLE_PATH.is_file():
         mtime = ENSEMBLE_PATH.stat().st_mtime
         if _MODEL_CACHE["model"] is not None and _MODEL_CACHE["mtime"] == mtime:
@@ -661,6 +671,10 @@ def solve_bellman_tables(
 
 
 def get_bellman_tables() -> dict:
+    now = time.monotonic()
+    if _BELLMAN_CACHE["tables"] is not None and now - _BELLMAN_CACHE["checked_at"] < 2.0:
+        return _BELLMAN_CACHE["tables"]
+    _BELLMAN_CACHE["checked_at"] = now
     if BELLMAN_PATH.is_file():
         mtime = BELLMAN_PATH.stat().st_mtime
         if _BELLMAN_CACHE["tables"] is not None and _BELLMAN_CACHE["mtime"] == mtime:

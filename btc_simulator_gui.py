@@ -12,6 +12,7 @@ import hashlib
 import types
 import json
 import math
+import multiprocessing
 import os
 import queue
 import shutil
@@ -60,7 +61,7 @@ SAFETY_MODULE=None
 DEFAULTS={
  'database':str(default_data_root()/'BTC五分钟_当前长期数据.sqlite'),'output':'',
  'day':'','coverage_mode':'window','initial_cash':100.0,'latency_ms':1000,'signal_max_age_seconds':2,
- 'fee_bps_override':None,'beijing_hours':[],'tp_override':None,'stop_loss_override':None,
+ 'fee_bps_override':None,'beijing_hours':[],'tp_override':None,'stop_loss_override':None,'parallel_backtest':True,
  'profiles':[
   dict(name='01_开局情绪顺势',mode='open_bias',stake=2.0,entry_start=0,entry_end=20,
        lookback=30,min_speed=0.2,min_impulse=5,min_distance=0,trend_lookback=300,
@@ -184,14 +185,13 @@ class History:
   self._stat_cache={};self._round_history_cache={}
   self._pv_cache={};self._sv_cache={};self._rv_cache={};self._bv_cache={}
   self._spot_ctx_cache={};self._book_res_cache={};self._mkt_feat_cache={};self._book_levels_cache={};self._round_at_elapsed_cache={};self._blob_data_cache={}
+  self._ofi_prefix=None
   self.by_round={}
   for r in self.timeline:self.by_round.setdefault(r['round_id'],[]).append(r)
   self.conn=[tuple(r) for r in db.execute("SELECT recv_ms,connected FROM stream_events WHERE stream='prediction' ORDER BY recv_ms,id")]
   self.conn_times=[r[0] for r in self.conn]
   self.metadata={}
   self.fees={}
-  for r in db.execute('SELECT recv_ms,market_id,fee_bps FROM fee_history ORDER BY recv_ms,id'):
-   self.fees.setdefault(int(r[1]),[]).append((r[0],r[2]))
 
  def ref(self,ms):
   i=bisect.bisect_right(self.times,ms)-1
@@ -226,26 +226,35 @@ class History:
 
  def fee(self,mid,ms):
   if self.c['fee_bps_override'] is not None:return self.c['fee_bps_override']
-  xs=self.fees.get(mid,[]);i=bisect.bisect_right(xs,(ms,float('inf')))-1
+  xs=self.fees.get(mid)
+  if xs is None:
+   row=self.db.execute('SELECT recv_ms,fee_bps FROM fee_history WHERE market_id=? AND recv_ms<=? ORDER BY recv_ms DESC,id DESC LIMIT 1',(mid,ms)).fetchone()
+   return row[1] if row else None
+  i=bisect.bisect_right(xs,(ms,float('inf')))-1
   return xs[i][1] if i>=0 else None
 
  def load_round(self,r):
   self._stat_cache.clear();self._round_history_cache.clear()
   self._pv_cache.clear();self._sv_cache.clear();self._rv_cache.clear();self._bv_cache.clear()
   self._spot_ctx_cache.clear();self._book_res_cache.clear();self._mkt_feat_cache.clear();self._book_levels_cache.clear();self._round_at_elapsed_cache.clear();self._blob_data_cache.clear()
+  self._ofi_prefix=None
   mid=int(r['market_id']);start,end=r['start']*1000,r['end']*1000
   self.books=[];self._book_cache={};self._book_feature_cache={}
-  before=self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',('predictOrderbook/'+str(mid),mid,start)).fetchone()
-  xs=([before] if before else [])+list(self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms,id',('predictOrderbook/'+str(mid),mid,start,end)))
-  self.books=[(t,blob) for t,blob in xs]
+  ob_topic='predictOrderbook/'+str(mid);ts_topic='predictTradingStatus/'+str(mid);ms_topic='predictMarketStatus/'+str(mid)
+  before=self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(ob_topic,mid,start)).fetchone()
+  if before:self.books.append((before[0],before[1]))
+  ts_rows=list(self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(ts_topic,mid,start)))
+  ms_rows=list(self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(ms_topic,mid,start)))
+  for t,topic,blob in self.db.execute('SELECT recv_ms,topic,payload FROM frames WHERE market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms,id',(mid,start,end)):
+   if topic==ob_topic:self.books.append((t,blob))
+   elif topic==ts_topic:ts_rows.append((t,blob))
+   elif topic==ms_topic:ms_rows.append((t,blob))
   self.booktimes=[x[0] for x in self.books]
-  # Preserve status events before start, to invalidate paused/closed markets.
+  f_before=self.db.execute('SELECT recv_ms,fee_bps FROM fee_history WHERE market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(mid,start)).fetchone()
+  f_rows=([f_before] if f_before else [])+list(self.db.execute('SELECT recv_ms,fee_bps FROM fee_history WHERE market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms,id',(mid,start,end)))
+  self.fees[mid]=[(row[0],row[1]) for row in f_rows]
   self.statuses=[]
-  for topic in ('predictTradingStatus/'+str(mid),'predictMarketStatus/'+str(mid)):
-   # market_id is part of frame_market_time. Including it avoids four full scans
-   # of the ever-growing frames table per round; topic still enforces equivalence.
-   rows=list(self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(topic,mid,start)))
-   rows+=list(self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms,id',(topic,mid,start,end)))
+  for rows in (ts_rows,ms_rows):
    events=[]
    for t,blob in rows:
     d=unpack(blob).get('data');v=d.get('tradingStatus',d.get('status')) if isinstance(d,dict) else d
@@ -277,10 +286,51 @@ class History:
    self._rv_cache[ms]=rv
   return rv
 
+ def _ensure_ofi_prefix(self):
+  if self._ofi_prefix is not None:return self._ofi_prefix
+  pos=[];up_v=[];up_d=[];dn_v=[];dn_d=[]
+  uv=ud=dv=dd=0.0
+  prev=None
+  for idx,(_,blob) in enumerate(self.books):
+   feat=self.book_payload_features(blob)
+   if feat is None:continue
+   pos.append(idx)
+   if prev is not None:
+    b0=prev['up_bid'];b1=feat['up_bid'];a0=prev['up_ask'];a1=feat['up_ask']
+    if b0 is not None and b1 is not None and a0 is not None and a1 is not None:
+     qb0=prev['up_bid_size'] or 0.0;qb1=feat['up_bid_size'] or 0.0
+     qa0=prev['up_ask_size'] or 0.0;qa1=feat['up_ask_size'] or 0.0
+     uv+=(qb1 if b1>=b0 else 0.0)-(qb0 if b1<=b0 else 0.0)
+     uv-=(qa1 if a1<=a0 else 0.0)-(qa0 if a1>=a0 else 0.0)
+     ud+=(qb0+qb1+qa0+qa1)*0.25
+    b0=prev['down_bid'];b1=feat['down_bid'];a0=prev['down_ask'];a1=feat['down_ask']
+    if b0 is not None and b1 is not None and a0 is not None and a1 is not None:
+     qb0=prev['down_bid_size'] or 0.0;qb1=feat['down_bid_size'] or 0.0
+     qa0=prev['down_ask_size'] or 0.0;qa1=feat['down_ask_size'] or 0.0
+     dv+=(qb1 if b1>=b0 else 0.0)-(qb0 if b1<=b0 else 0.0)
+     dv-=(qa1 if a1<=a0 else 0.0)-(qa0 if a1>=a0 else 0.0)
+     dd+=(qb0+qb1+qa0+qa1)*0.25
+   up_v.append(uv);up_d.append(ud);dn_v.append(dv);dn_d.append(dd)
+   prev=feat
+  self._ofi_prefix=(pos,up_v,up_d,dn_v,dn_d)
+  return self._ofi_prefix
+
+ def _ofi_lookup(self,side,start,end,normalized):
+  pos,up_v,up_d,dn_v,dn_d=self._ensure_ofi_prefix()
+  lo=bisect.bisect_left(pos,start);hi=bisect.bisect_left(pos,end)
+  if hi-lo<2:return 0.0
+  if side=='up':
+   val=up_v[hi-1]-up_v[lo];dep=up_d[hi-1]-up_d[lo]
+  elif side=='down':
+   val=dn_v[hi-1]-dn_v[lo];dep=dn_d[hi-1]-dn_d[lo]
+  else:
+   return 0.0
+  return val/dep if normalized and dep>0 else val
+
  def book_view(self,ms):
   bv=self._bv_cache.get(ms)
   if bv is None:
-   bv=BookSeriesView(self.books,ms,self.book_payload_features,self.booktimes,self.price_view(ms).segment_id)
+   bv=BookSeriesView(self.books,ms,self.book_payload_features,self.booktimes,self.price_view(ms).segment_id,ofi_provider=self._ofi_lookup)
    self._bv_cache[ms]=bv
   return bv
 
@@ -447,19 +497,29 @@ def load_strategy_folder(folder,settings):
 
 
 def market_features(h,book):
- result={'order_count':book.get('orderCount') if isinstance(book,dict) else None}
+ if not isinstance(book,dict):
+  return {'order_count':None,'up_bid':None,'up_bid_size':None,'up_ask':None,'up_ask_size':None,'down_bid':None,'down_bid_size':None,'down_ask':None,'down_ask_size':None}
+ result={'order_count':book.get('orderCount')}
+ _isfinite=math.isfinite
  def best(key,want_max):
-  chosen=None
-  for x in book.get(key,[]) if isinstance(book,dict) else ():
-   if len(x)<2 or not finite(x[0]) or not finite(x[1]):continue
-   price,size=float(x[0]),float(x[1])
-   if not 0<price<=1 or size<=0:continue
-   if chosen is None or (price>chosen[0] if want_max else price<chosen[0]):chosen=(price,size)
-  return chosen
+  chosen_p=chosen_s=None
+  for x in book.get(key,()):
+   if len(x)<2:continue
+   raw_p,raw_s=x[0],x[1]
+   if type(raw_p) not in (int,float):
+    try:raw_p=float(raw_p)
+    except (TypeError,ValueError):continue
+   if type(raw_s) not in (int,float):
+    try:raw_s=float(raw_s)
+    except (TypeError,ValueError):continue
+   if not (_isfinite(raw_p) and _isfinite(raw_s)) or not 0<raw_p<=1 or raw_s<=0:continue
+   if chosen_p is None or (raw_p>chosen_p if want_max else raw_p<chosen_p):chosen_p,chosen_s=float(raw_p),float(raw_s)
+  return None if chosen_p is None else (chosen_p,chosen_s)
  raw_bid=best('bids',True);raw_ask=best('asks',False)
  yes={'bid':raw_bid[0] if raw_bid else None,'bid_size':raw_bid[1] if raw_bid else None,
       'ask':raw_ask[0] if raw_ask else None,'ask_size':raw_ask[1] if raw_ask else None}
- comp=lambda value:None if value is None else round(1-value,h.precision)
+ prec=h.precision
+ comp=lambda value:None if value is None else round(1-value,prec)
  no={'bid':comp(raw_ask[0]) if raw_ask else None,'bid_size':raw_ask[1] if raw_ask else None,
      'ask':comp(raw_bid[0]) if raw_bid else None,'ask_size':raw_bid[1] if raw_bid else None}
  up,down=(yes,no) if h.yes_up else (no,yes)
@@ -761,7 +821,131 @@ class BacktestCancelled(Exception):
  pass
 
 
-def run_backtest(c,progress=lambda s:None,control=None):
+def _build_live_rank_row(name,st,risk_ev,meta,done_rounds,total_rounds):
+ closed=st['closed']
+ return {
+  'strategy':name,
+  'series_short':meta.get('series_short','旧系列'),
+  'series_label':meta.get('series_label','旧系列'),
+  'category_short':meta.get('category_short','其他'),
+  'risk_status':'单日爆仓' if risk_ev else '正常',
+  'known_net_profit':st['net_pnl'] if st['has_eligible'] else None,
+  'closed_rounds':closed,
+  'winning_rounds':st['wins'],
+  'losing_rounds':st['losses'],
+  'win_rate':(st['wins']/closed) if closed>0 else None,
+  'max_realized_drawdown':st['max_dd'],
+  'done_rounds':done_rounds,
+  'total_rounds':total_rounds,
+ }
+
+
+def _partition_profile_names(profiles,n_workers):
+ shards=[[] for _ in range(n_workers)]
+ lgbm=[p['name'] for p in profiles if str(p['name']).upper().startswith('LGBM')]
+ others=[p['name'] for p in profiles if not str(p['name']).upper().startswith('LGBM')]
+ if lgbm and len(others)>=max(1,n_workers-1):
+  shards[0].extend(lgbm)
+  ordered=others
+ else:
+  ordered=[p['name'] for p in profiles]
+ for name in ordered:
+  idx=min(range(n_workers),key=lambda i:len(shards[i]))
+  shards[idx].append(name)
+ return [s for s in shards if s]
+
+
+def _simulate_round_loop(h,rounds,c,profiles,checkpoint,on_progress,on_live):
+ import time
+ coverage=[]
+ results={p['name']:[] for p in profiles};cash={p['name']:c['initial_cash'] for p in profiles}
+ strategy_states={p['name']:{'session':{},'round':{},'continuous':{}} for p in profiles}
+ daily_pnl={};total_pnl={p['name']:0. for p in profiles}
+ risk_events={p['name']:None for p in profiles};daily_limit=(c.get('_safety_limits') or {}).get('max_daily_loss_usdt')
+ live_stats={p['name']:{'closed':0,'wins':0,'losses':0,'net_pnl':0.0,'equity':float(c['initial_cash']),'peak':float(c['initial_cash']),'max_dd':0.0,'has_eligible':False} for p in profiles}
+ meta_by_name={p['name']:classify_strategy(p) for p in profiles}
+ last_prog=0.0;last_live=0.0;total_rounds=len(rounds)
+ for n,r in enumerate(rounds):
+  checkpoint()
+  h.load_round(r)
+  check=complete_round(h,r);coverage.append(check)
+  if not check['complete']:
+   now_t=time.monotonic()
+   if on_progress and (n==0 or n+1==total_rounds or now_t-last_prog>=0.1):
+    last_prog=now_t;on_progress(n+1,total_rounds,True)
+   if on_live and (n+1==total_rounds or now_t-last_live>=0.8):
+    last_live=now_t
+    on_live([_build_live_rank_row(p['name'],live_stats[p['name']],risk_events[p['name']],meta_by_name[p['name']],n+1,total_rounds) for p in profiles],n+1,total_rounds)
+   continue
+  r['_coverage_gap']=bool(check['missing_seconds'] or check.get('imputed_seconds') or not check['strict_complete'])
+  for p in profiles:
+   checkpoint()
+   pname=p['name']
+   live_stats[pname]['has_eligible']=True
+   day=local(r['start'])[:10];daykey=(pname,day)
+   risk_state=dict(daily_realized_pnl=daily_pnl.get(daykey,0.),total_realized_pnl=total_pnl[pname])
+   trade=simulate_round(h,r,p,c,cash[pname],risk_state,strategy_states[pname],checkpoint);results[pname].append(trade)
+   if trade['status'] in ('closed','closed_with_gap'):
+    # A gap makes the decision path uncertain, but a recorded exit still releases
+    # capital and its realized result must count toward the daily safety stop.
+    pnl_v=float(trade['pnl'] or 0.0)
+    cash[pname]+=pnl_v;daily_pnl[daykey]=daily_pnl.get(daykey,0.)+pnl_v;total_pnl[pname]+=pnl_v
+    st=live_stats[pname];st['closed']+=1;st['net_pnl']+=pnl_v;st['equity']+=pnl_v
+    if pnl_v>0:st['wins']+=1
+    elif pnl_v<0:st['losses']+=1
+    if st['equity']>st['peak']:st['peak']=st['equity']
+    dd=st['peak']-st['equity']
+    if dd>st['max_dd']:st['max_dd']=dd
+   elif trade['status']=='unresolved':
+    # No reliable exit exists, so reserve the gross outlay rather than free funds.
+    cash[pname]-=max(0,trade['cost'])
+   daily_loss=max(0.,-daily_pnl.get(daykey,0.))
+   if daily_limit is not None and daily_loss>=daily_limit-1e-9 and risk_events[pname] is None:
+    risk_events[pname]=dict(time=trade.get('exit_time') or local(r['end']),day=day,round_id=r['id'],loss=daily_loss)
+  now_t=time.monotonic()
+  if on_progress and (n==0 or n+1==total_rounds or now_t-last_prog>=0.1):
+   last_prog=now_t;on_progress(n+1,total_rounds,False)
+  if on_live and (n+1==total_rounds or now_t-last_live>=0.8):
+   last_live=now_t
+   on_live([_build_live_rank_row(p['name'],live_stats[p['name']],risk_events[p['name']],meta_by_name[p['name']],n+1,total_rounds) for p in profiles],n+1,total_rounds)
+ return coverage,results,cash,risk_events
+
+
+def _backtest_worker_shard(task):
+ import time
+ sid=int(task['shard_id']);cfg=copy.deepcopy(task['config'])
+ folder=task['strategy_folder']
+ load_safety(folder,cfg)
+ loaded=load_strategy_folder(folder,cfg)
+ wanted=set(task['profile_names'])
+ tp_ov=cfg.get('tp_override');sl_ov=cfg.get('stop_loss_override')
+ profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in loaded if p['name'] in wanted]
+ cfg['profiles']=profiles;cfg['parallel_backtest']=False
+ cancel_ev=task['cancel_ev'];pause_ev=task['pause_ev'];prog_q=task['progress_q']
+ def checkpoint():
+  if cancel_ev.is_set():raise BacktestCancelled()
+  while pause_ev.is_set():
+   if cancel_ev.is_set():raise BacktestCancelled()
+   time.sleep(0.05)
+ db=sqlite3.connect(Path(cfg['database']).resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row
+ try:
+  db.execute('BEGIN')
+  h=History(db,cfg)
+  rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
+  rounds=[r for r in rounds if r['start']*1000>=cfg.get('_range_start_ms',float('-inf')) and r['end']*1000<=cfg.get('_range_end_ms',float('inf'))]
+  rounds=[r for r in rounds if r['id'] in h.by_round and (not cfg['day'] or local(r['start'])[:10]==cfg['day']) and (not cfg['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in cfg['beijing_hours'])]
+  def on_prog(done_n,tot_n,inc):
+   if sid==0:prog_q.put(('prog',sid,done_n,tot_n,inc))
+  def on_live(rows,done_n,tot_n):
+   prog_q.put(('live',sid,done_n,tot_n,rows))
+  coverage,results,cash,risk_events=_simulate_round_loop(h,rounds,cfg,profiles,checkpoint,on_prog,on_live)
+  rounds_meta=[{'id':q['id'],'start':q['start']} for q in rounds] if sid==0 else None
+  return sid,results,cash,risk_events,coverage if sid==0 else None,rounds_meta
+ finally:
+  db.close()
+
+
+def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
  def checkpoint():
   if control is None:return
   cancel,pause=control['cancel'],control['pause']
@@ -776,48 +960,101 @@ def run_backtest(c,progress=lambda s:None,control=None):
  db.execute('BEGIN')
  required={'samples','rounds','frames','stream_events','fee_history'}
  actual={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
- if not required<=actual:raise ValueError('数据库缺少v2完整盘口表：'+str(required-actual))
- h=History(db,c);rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
- rounds=[r for r in rounds if r['start']*1000>=c.get('_range_start_ms',float('-inf')) and r['end']*1000<=c.get('_range_end_ms',float('inf'))]
- rounds=[r for r in rounds if r['id'] in h.by_round and (not c['day'] or local(r['start'])[:10]==c['day']) and (not c['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in c['beijing_hours'])]
- if not rounds:
-  db.close();raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
- coverage=[]
- results={p['name']:[] for p in c['profiles']};cash={p['name']:c['initial_cash'] for p in c['profiles']}
- strategy_states={p['name']:{'session':{},'round':{},'continuous':{}} for p in c['profiles']}
- daily_pnl={};total_pnl={p['name']:0. for p in c['profiles']}
- risk_events={p['name']:None for p in c['profiles']};daily_limit=(c.get('_safety_limits') or {}).get('max_daily_loss_usdt')
- import time
- last_prog=0.0;total_rounds=len(rounds)
- for n,r in enumerate(rounds):
-  checkpoint()
-  h.load_round(r)
-  check=complete_round(h,r);coverage.append(check)
-  if not check['complete']:
-   now_t=time.monotonic()
-   if n==0 or n+1==total_rounds or now_t-last_prog>=0.1:
-    last_prog=now_t;progress('回测进度 %s / %s 局（跳过不完整局）'%(n+1,total_rounds))
-   continue
-  r['_coverage_gap']=bool(check['missing_seconds'] or check.get('imputed_seconds') or not check['strict_complete'])
-  for p in c['profiles']:
-   checkpoint()
-   day=local(r['start'])[:10];daykey=(p['name'],day)
-   risk_state=dict(daily_realized_pnl=daily_pnl.get(daykey,0.),total_realized_pnl=total_pnl[p['name']])
-   trade=simulate_round(h,r,p,c,cash[p['name']],risk_state,strategy_states[p['name']],checkpoint);results[p['name']].append(trade)
-   if trade['status'] in ('closed','closed_with_gap'):
-    # A gap makes the decision path uncertain, but a recorded exit still releases
-    # capital and its realized result must count toward the daily safety stop.
-    cash[p['name']]+=trade['pnl'];daily_pnl[daykey]=daily_pnl.get(daykey,0.)+trade['pnl'];total_pnl[p['name']]+=trade['pnl']
-   elif trade['status']=='unresolved':
-    # No reliable exit exists, so reserve the gross outlay rather than free funds.
-    cash[p['name']]-=max(0,trade['cost'])
-   daily_loss=max(0.,-daily_pnl.get(daykey,0.))
-   if daily_limit is not None and daily_loss>=daily_limit-1e-9 and risk_events[p['name']] is None:
-    risk_events[p['name']]=dict(time=trade.get('exit_time') or local(r['end']),day=day,round_id=r['id'],loss=daily_loss)
-  now_t=time.monotonic()
-  if n==0 or n+1==total_rounds or now_t-last_prog>=0.1:
-   last_prog=now_t;progress('已分析 %s / %s 局'%(n+1,total_rounds))
- db.close()
+ if not required<=actual:
+  db.close();raise ValueError('数据库缺少v2完整盘口表：'+str(required-actual))
+ use_parallel=bool(c.get('parallel_backtest',True)) and len(c['profiles'])>=2 and bool(c.get('strategy_folder')) and all(p.get('_source_file') for p in c['profiles'])
+ if use_parallel:
+  rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
+  rounds=[r for r in rounds if r['start']*1000>=c.get('_range_start_ms',float('-inf')) and r['end']*1000<=c.get('_range_end_ms',float('inf'))]
+  rounds=[r for r in rounds if (not c['day'] or local(r['start'])[:10]==c['day']) and (not c['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in c['beijing_hours'])]
+  db.close()
+  if len(rounds)<6:use_parallel=False
+ if use_parallel:
+  req_w=int(c.get('parallel_workers') or 0)
+  n_workers=req_w if req_w>0 else min(len(c['profiles']),max(2,min(6,(os.cpu_count() or 4)-1)))
+  shards=_partition_profile_names(c['profiles'],n_workers)
+  n_workers=len(shards)
+  if n_workers<2:use_parallel=False
+ if use_parallel:
+  import concurrent.futures
+  mp_ctx=multiprocessing.get_context('spawn')
+  total_est=len(rounds)
+  shard_live={};shard_done={i:0 for i in range(n_workers)}
+  worker_cfg=copy.deepcopy(c);worker_cfg['profiles']=[]
+  coverage=[];results={};cash={};risk_events={};rounds_meta=[]
+  progress('正在启动 %d 核并行回测 %d 个策略（%d 局）…'%(n_workers,len(c['profiles']),total_est))
+  with mp_ctx.Manager() as mgr:
+   prog_q=mgr.Queue();cancel_ev=mgr.Event();pause_ev=mgr.Event()
+   tasks=[{'shard_id':sid,'config':worker_cfg,'strategy_folder':str(c['strategy_folder']),'profile_names':s_names,
+           'progress_q':prog_q,'cancel_ev':cancel_ev,'pause_ev':pause_ev} for sid,s_names in enumerate(shards)]
+   with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers,mp_context=mp_ctx) as pool:
+    futs=[pool.submit(_backtest_worker_shard,t) for t in tasks]
+    last_emit=0.0
+    def _drain_q():
+     nonlocal last_emit
+     while True:
+      try:msg=prog_q.get_nowait()
+      except queue.Empty:break
+      kind=msg[0]
+      if kind=='prog':
+       _,sid,dn,tn,inc=msg
+       shard_done[sid]=dn
+       if on_live_update is None:
+        progress('并行(%d核) 已分析 %s / %s 局%s'%(n_workers,dn,tn,'（跳过不完整局）' if inc else ''))
+      elif kind=='live':
+       _,sid,dn,tn,rows=msg
+       shard_done[sid]=dn
+       for row in rows:shard_live[row['strategy']]=row
+     import time as _t
+     now_t=_t.monotonic()
+     if shard_live and (now_t-last_emit>=0.25):
+      last_emit=now_t
+      min_dn=min(shard_done.values()) if shard_done else 0
+      progress('并行(%d核) 已分析 %s / %s 局'%(n_workers,min_dn,total_est))
+      if on_live_update:
+       on_live_update(list(shard_live.values()),min_dn,total_est,n_workers)
+    while not all(f.done() for f in futs):
+     if control is not None:
+      if control['cancel'].is_set():cancel_ev.set()
+      if control['pause'].is_set():pause_ev.set()
+      else:pause_ev.clear()
+     _drain_q()
+     try:
+      msg=prog_q.get(timeout=0.08)
+      kind=msg[0]
+      if kind=='prog':
+       _,sid,dn,tn,inc=msg;shard_done[sid]=dn
+       if on_live_update is None:progress('并行(%d核) 已分析 %s / %s 局%s'%(n_workers,dn,tn,'（跳过不完整局）' if inc else ''))
+      elif kind=='live':
+       _,sid,dn,tn,rows=msg;shard_done[sid]=dn
+       for row in rows:shard_live[row['strategy']]=row
+      _drain_q()
+     except queue.Empty:pass
+    _drain_q()
+    for fut in futs:
+     sid,res_s,cash_s,risk_s,cov_s,rmeta=fut.result()
+     results.update(res_s);cash.update(cash_s);risk_events.update(risk_s)
+     if cov_s is not None:coverage=cov_s
+     if rmeta is not None:rounds_meta=rmeta
+  if not rounds_meta:raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
+  rounds=rounds_meta
+  if on_live_update and shard_live:on_live_update(list(shard_live.values()),len(rounds),len(rounds),n_workers)
+ else:
+  try:db.execute('SELECT 1')
+  except sqlite3.ProgrammingError:
+   db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row
+   db.execute('BEGIN')
+  h=History(db,c);rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
+  rounds=[r for r in rounds if r['start']*1000>=c.get('_range_start_ms',float('-inf')) and r['end']*1000<=c.get('_range_end_ms',float('inf'))]
+  rounds=[r for r in rounds if r['id'] in h.by_round and (not c['day'] or local(r['start'])[:10]==c['day']) and (not c['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in c['beijing_hours'])]
+  if not rounds:
+   db.close();raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
+  def _ser_prog(done_n,tot_n,inc):
+   progress(('回测进度 %s / %s 局（跳过不完整局）' if inc else '已分析 %s / %s 局')%(done_n,tot_n))
+  def _ser_live(rows,done_n,tot_n):
+   if on_live_update:on_live_update(rows,done_n,tot_n,1)
+  coverage,results,cash,risk_events=_simulate_round_loop(h,rounds,c,c['profiles'],checkpoint,_ser_prog,_ser_live)
+  db.close()
  checkpoint()
  # Results follow the selected database, never the program's location.
  stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f');parent=path.resolve().parent/'simulation_results';parent.mkdir(parents=True,exist_ok=True)
@@ -875,7 +1112,7 @@ def run_backtest(c,progress=lambda s:None,control=None):
 def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
  settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
- settings.setdefault('tp_override',None);settings.setdefault('stop_loss_override',None);return settings
+ settings.setdefault('tp_override',None);settings.setdefault('stop_loss_override',None);settings.setdefault('parallel_backtest',True);return settings
 
 
 def selftest():
@@ -968,7 +1205,7 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--tp');p.add_argument('--stop-loss');p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--tp');p.add_argument('--stop-loss');p.add_argument('--serial',action='store_true');p.add_argument('--workers',type=int,default=0);p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
  if a.real_package_selftest_output:
   result={'ok':False}
   try:
@@ -994,6 +1231,8 @@ def main():
  if a.db:c['database']=a.db
  if a.output:c['output']=a.output
  if a.day:c['day']=a.day
+ if a.serial:c['parallel_backtest']=False
+ if a.workers>0:c['parallel_workers']=a.workers
  if a.tp is not None:c['tp_override']=parse_optional_positive_float(a.tp,'自定义止盈')
  if a.stop_loss is not None:c['stop_loss_override']=parse_optional_positive_float(a.stop_loss,'自定义止损')
  if c.get('tp_override') is not None or c.get('stop_loss_override') is not None:
@@ -1069,6 +1308,7 @@ class DesktopApp:
   if not saved_folder or not Path(saved_folder).expanduser().is_dir():
    saved_folder=default_strategy_folder()
   self.strategy_folder=tk.StringVar(value=saved_folder)
+  self.parallel_backtest_var=tk.BooleanVar(value=bool(self.settings.get('parallel_backtest',True)))
   self.tp_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('tp_override')))
   self.sl_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('stop_loss_override')))
   self.backtest_range_start=tk.StringVar(value=self.settings.get('backtest_range_start',''))
@@ -1163,6 +1403,8 @@ class DesktopApp:
   ttk.Button(strategies,text='全选策略',command=lambda:self.set_all_backtest_strategies(True)).pack(side='left',padx=3)
   ttk.Button(strategies,text='▶ 回测所选策略',style='Accent.TButton',command=self.backtest).pack(side='left',padx=6)
   self.pause_backtest_button=ttk.Button(strategies,text='暂停回测',command=self.toggle_backtest_pause,state='disabled');self.pause_backtest_button.pack(side='left',padx=3)
+  ttk.Checkbutton(strategies,text='多核并行',variable=self.parallel_backtest_var).pack(side='left',padx=(8,4))
+  ttk.Button(strategies,text='📊 实时看盘',command=lambda:self.notebook.select(self.live_rank_tab)).pack(side='left',padx=3)
   ttk.Button(strategies,text='说明',command=self.help).pack(side='right')
   folder_bar=ttk.Frame(card2_wrap,style='Card.TFrame');folder_bar.pack(fill='x')
   ttk.Label(folder_bar,text='策略目录',style='Muted.TLabel').pack(side='left');ttk.Label(folder_bar,textvariable=self.strategy_folder,style='Card.TLabel').pack(side='left',padx=8)
@@ -1846,19 +2088,21 @@ class DesktopApp:
    sl_ov=parse_optional_positive_float(self.sl_override_var.get(),'自定义止损')
   except ValueError as error:messagebox.showerror('止盈止损无效',str(error));return
   self.settings['tp_override']=tp_ov;self.settings['stop_loss_override']=sl_ov
+  self.settings['parallel_backtest']=bool(self.parallel_backtest_var.get()) if hasattr(self,'parallel_backtest_var') else True
   self.settings['backtest_range_start']=self.backtest_range_start.get().strip();self.settings['backtest_range_end']=self.backtest_range_end.get().strip();self.save_settings()
   if not self.reload_strategies():return
   selected=set(self.selected_backtest_names())
   if not selected:messagebox.showinfo('未选择策略','请先在“策略”窗口中至少勾选一个策略。');return
   c=copy.deepcopy(self.settings);profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in c['profiles'] if p['name'] in selected];c['profiles']=profiles
-  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov
+  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov;c['parallel_backtest']=bool(self.parallel_backtest_var.get()) if hasattr(self,'parallel_backtest_var') else True
   c.update(database=self.dataset['path'],output=str(Path(self.dataset['path']).parent/'simulation_results'),day='',beijing_hours=[],coverage_mode='window')
   if range_start is None:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
   else:
    c['_range_start_ms']=int(range_start*1000);c['_range_end_ms']=int(range_end*1000)
-  self.cache={};self.refresh_inapp()
+  self.cache={};self._live_rank_rows=[];self._live_rank_meta=(0,0,1);self.refresh_inapp();self.update_live_rank_view()
   key_by_name={p['name']:self.key(p) for p in profiles};self.busy=True
+  if len(profiles)>=2 and hasattr(self,'live_rank_tab'):self.notebook.select(self.live_rank_tab)
   self.backtest_generation+=1;task_id=self.backtest_generation
   cancel_event=threading.Event();pause_event=threading.Event();control={'cancel':cancel_event,'pause':pause_event,'partial':None}
   self.backtest_cancel_event=cancel_event;self.backtest_pause_event=pause_event
@@ -1871,7 +2115,12 @@ class DesktopApp:
   self.set_progress('determinate','正在回测 %s 个策略｜%s%s｜仅纳入完整五分钟局…'%(len(profiles),range_label,tpsl_tag),2)
   def worker():
    try:
-    summary,out=run_backtest(c,lambda msg:self.events.put(('backtest_progress',(task_id,msg))),control)
+    summary,out=run_backtest(
+     c,
+     lambda msg:self.events.put(('backtest_progress',(task_id,msg))),
+     control,
+     on_live_update=lambda rows,done,tot,nw:self.events.put(('backtest_live_rank',(task_id,rows,done,tot,nw))),
+    )
     with (out/'trades.csv').open(encoding='utf-8-sig',newline='') as f:trades=list(csv.DictReader(f))
     self.events.put(('backtested_multi',(task_id,summary,out,trades,key_by_name,profiles)))
    except BacktestCancelled:
@@ -2012,6 +2261,25 @@ class DesktopApp:
 
  def build_inapp_tabs(self):
   tk,ttk=self.tk,self.ttk
+  self.live_rank_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.live_rank_tab,text='实时排名/看盘')
+  lr_bar=ttk.Frame(self.live_rank_tab);lr_bar.pack(fill='x',pady=(0,7))
+  ttk.Label(lr_bar,text='系列筛选').pack(side='left')
+  self.live_rank_series_var=tk.StringVar(value='全部系列')
+  lr_sbox=ttk.Combobox(lr_bar,textvariable=self.live_rank_series_var,values=['全部系列']+[SERIES_LABELS[c] for c in SERIES_ORDER],state='readonly',width=20)
+  lr_sbox.pack(side='left',padx=(4,10));lr_sbox.bind('<<ComboboxSelected>>',lambda _e:self.update_live_rank_view())
+  ttk.Label(lr_bar,text='排序方式').pack(side='left')
+  self.live_rank_sort_var=tk.StringVar(value='按净收益')
+  lr_sort=ttk.Combobox(lr_bar,textvariable=self.live_rank_sort_var,values=['按净收益','按胜率','按回撤'],state='readonly',width=10)
+  lr_sort.pack(side='left',padx=(4,12));lr_sort.bind('<<ComboboxSelected>>',lambda _e:self.update_live_rank_view())
+  self.live_rank_info=tk.StringVar(value='点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
+  ttk.Label(lr_bar,textvariable=self.live_rank_info,wraplength=760).pack(side='left',fill='x',expand=True)
+  lr_cols=('rank','series','strategy','risk','pnl','win_rate','wl','drawdown','progress')
+  self.live_rank_tree=self.make_tree(self.live_rank_tab,lr_cols,['排名','系列','策略名称','风控','当前净收益(U)','胜率','平仓(胜/负)','最大回撤(U)','回测进度'],[55,95,240,85,115,80,105,110,95])
+  self.live_rank_tree.tag_configure('pos',foreground='#059669')
+  self.live_rank_tree.tag_configure('neg',foreground='#e11d48')
+  self.live_rank_tree.tag_configure('liquidated',foreground='#c62828')
+  self.live_rank_tree.bind('<Double-1>',self.live_rank_selected)
+  self._live_rank_rows=[];self._live_rank_meta=(0,0,1)
   self.summary_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.summary_tab,text='收益汇总')
   summary_bar=ttk.Frame(self.summary_tab);summary_bar.pack(fill='x',pady=(0,7))
   ttk.Label(summary_bar,text='汇总日期').pack(side='left')
@@ -2058,6 +2326,49 @@ class DesktopApp:
   if value in (None,'','None'):return '—'
   try:return '%.4f'%float(value)
   except (ValueError,TypeError):return str(value)
+
+ def live_rank_selected(self,event=None):
+  if not hasattr(self,'live_rank_tree'):return
+  sel=self.live_rank_tree.selection()
+  if not sel:return
+  vals=self.live_rank_tree.item(sel[0],'values')
+  if not vals or len(vals)<3:return
+  name=str(vals[2])
+  if any(p['name']==name for p in self.settings.get('profiles',[])):
+   self.strategy.set(name);self.show_result();self.notebook.select(self.chart_tab)
+
+ def update_live_rank_view(self):
+  if not hasattr(self,'live_rank_tree'):return
+  self.live_rank_tree.delete(*self.live_rank_tree.get_children())
+  raw_rows=list(getattr(self,'_live_rank_rows',[]) or [])
+  sf=self.live_rank_series_var.get() if hasattr(self,'live_rank_series_var') else '全部系列'
+  if sf and sf!='全部系列':
+   rows=[r for r in raw_rows if r.get('series_short')==sf or r.get('series_label')==sf]
+  else:
+   rows=raw_rows
+  smode=self.live_rank_sort_var.get() if hasattr(self,'live_rank_sort_var') else '按净收益'
+  if smode=='按胜率':
+   rows.sort(key=lambda r:(r['win_rate'] if r['win_rate'] is not None else -1.0,r['known_net_profit'] if r['known_net_profit'] is not None else -1e9),reverse=True)
+  elif smode=='按回撤':
+   rows.sort(key=lambda r:(float(r.get('max_realized_drawdown') or 0.0),-(r['known_net_profit'] if r['known_net_profit'] is not None else -1e9)))
+  else:
+   rows.sort(key=lambda r:(r['known_net_profit'] if r['known_net_profit'] is not None else -1e9,r['win_rate'] if r['win_rate'] is not None else -1.0),reverse=True)
+  done,tot,nw=getattr(self,'_live_rank_meta',(0,0,1))
+  if not raw_rows:
+   self.live_rank_info.set('点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
+   return
+  mode_txt=('%d核并行'%nw) if nw>1 else '单核串行'
+  leader=rows[0] if rows else None
+  lead_txt=('｜领跑 #%d：%s (%s U)'%(1,leader['strategy'],self.display_num(leader['known_net_profit']))) if leader else ''
+  self.live_rank_info.set('实时看盘｜%s｜进度 %d / %d 局｜显示 %d/%d 个模型%s'%(mode_txt,done,tot,len(rows),len(raw_rows),lead_txt))
+  for idx,r in enumerate(rows,1):
+   pnl=r['known_net_profit']
+   wr='—' if r['win_rate'] is None else ('%.1f%%'%(r['win_rate']*100.0))
+   wl='%d (%d/%d)'%(r['closed_rounds'],r['winning_rounds'],r['losing_rounds'])
+   prog='%d/%d'%(r['done_rounds'],r['total_rounds']) if r['total_rounds'] else '—'
+   tag=('liquidated',) if r['risk_status']=='单日爆仓' else ('pos',) if (pnl is not None and pnl>1e-9) else ('neg',) if (pnl is not None and pnl<-1e-9) else ()
+   pnl_s=('+' if pnl is not None and pnl>0 else '')+self.display_num(pnl)
+   self.live_rank_tree.insert('','end',values=['#%d'%idx,r['series_short'],r['strategy'],r['risk_status'],pnl_s,wr,wl,self.display_num(r['max_realized_drawdown']),prog],tags=tag)
 
  def refresh_inapp(self):
   if not hasattr(self,'summary_tree'):return
@@ -2129,10 +2440,14 @@ _original_poll=DesktopApp.poll
 def _poll(self):
  # Convert specialized events, then delegate to one normal main-thread event loop.
  pending=[]
+ latest_live_rank=None
  try:
   while True:
    action,data=self.events.get_nowait()
    if action=='drop':self.load(data)
+   elif action=='backtest_live_rank':
+    task_id,rows,done,tot,nw=data
+    if task_id==self.backtest_generation:latest_live_rank=(rows,done,tot,nw)
    elif action=='backtest_progress':
     task_id,message=data
     if task_id==self.backtest_generation:
@@ -2150,6 +2465,24 @@ def _poll(self):
     self.pause_backtest_button.configure(state='disabled',text='暂停回测')
     for p in profiles:
      self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']])
+    meta_by={p['name']:classify_strategy(p) for p in profiles}
+    final_rows=[]
+    for s in summary:
+     m=meta_by.get(s['strategy'],{})
+     tot_r=int((s.get('eligible_complete_rounds') or 0)+(s.get('excluded_incomplete_rounds') or 0))
+     final_rows.append({
+      'strategy':s['strategy'],'series_short':m.get('series_short','旧系列'),'series_label':m.get('series_label','旧系列'),
+      'category_short':m.get('category_short','其他'),'risk_status':s.get('risk_status','正常'),
+      'known_net_profit':s.get('known_net_profit'),'closed_rounds':int(s.get('closed_rounds') or 0),
+      'winning_rounds':int(s.get('winning_rounds') or 0),'losing_rounds':int(s.get('losing_rounds') or 0),
+      'win_rate':s.get('win_rate'),'max_realized_drawdown':float(s.get('max_realized_drawdown') or 0.0),
+      'done_rounds':tot_r,'total_rounds':tot_r,
+     })
+    nw_last=(self._live_rank_meta[2] if hasattr(self,'_live_rank_meta') else 1)
+    tot_last=final_rows[0]['total_rounds'] if final_rows else 0
+    self._live_rank_rows=final_rows;self._live_rank_meta=(tot_last,tot_last,nw_last)
+    latest_live_rank=None
+    self.update_live_rank_view()
     self.show_result();self.notebook.select(self.summary_tab);self.set_progress('done','✓ 回测完成，结果已显示在软件内。')
     liquidated=[s for s in summary if s.get('risk_status')=='单日爆仓']
     if liquidated:
@@ -2175,6 +2508,10 @@ def _poll(self):
     self.status.set('导出失败：'+data);messagebox.showerror('导出失败',data)
    else:pending.append((action,data))
  except queue.Empty:pass
+ if latest_live_rank is not None:
+  rows,done,tot,nw=latest_live_rank
+  self._live_rank_rows=rows;self._live_rank_meta=(done,tot,nw)
+  self.update_live_rank_view()
  for item in pending:self.events.put(item)
  _original_poll(self)
 DesktopApp.poll=_poll
@@ -2184,4 +2521,6 @@ def gui():
  import tkinter as tk
  root=tk.Tk();DesktopApp(root);root.mainloop()
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+ multiprocessing.freeze_support()
+ main()

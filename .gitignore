@@ -16,5 +16,9 @@ config.py
 # Large binary (distributed via GitHub Releases)
 *.exe
 
-# High-frequency raw arena dumps
+# High-frequency raw arena dumps & local reports/tools
 arena_runs/
+*.pdf
+generate_report_pdf.py
+live_arena_runner.py
+simulation_results/

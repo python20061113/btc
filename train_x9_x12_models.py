@@ -32,7 +32,7 @@ if str(REPO_DIR) not in sys.path:
     sys.path.insert(0, str(REPO_DIR))
 
 from execution_model import buy_fok, sell_fok  # noqa: E402
-from strategy_runtime import BookSeriesView, FeeView, PriceSeriesView  # noqa: E402
+from strategy_runtime import BookSeriesView, FeeView, PriceSeriesView, build_segment_starts  # noqa: E402
 
 _SPEC = importlib.util.spec_from_file_location("_x9_x12_core", str(STRATEGY_DIR / "_x9_x12_core.py"))
 _CORE = importlib.util.module_from_spec(_SPEC)
@@ -131,20 +131,28 @@ def _load_arena_dataset(arena_dir: Path, step_seconds: int = 4):
 
 
 def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
-    """Load causal samples from a local BTCReplay SQLite database (memory-safe per-round queries)."""
+    """Load causal samples from a local BTCReplay SQLite database (memory-safe fast path via samples)."""
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
     try:
         rounds = [dict(r) for r in db.execute(
             "SELECT id,start,end,market_id,target,final,yes_name FROM rounds WHERE target IS NOT NULL AND final IS NOT NULL AND final!=target ORDER BY start"
         ).fetchall()]
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        has_fees = "fee_history" in tables
         sample_cols = {r[1] for r in db.execute("PRAGMA table_info(samples)").fetchall()}
+        has_sample_quotes = {"up_bid", "up_ask", "up_bid_size", "up_ask_size"}.issubset(sample_cols)
         spot_expr = "spot_price" if "spot_price" in sample_cols else "NULL AS spot_price"
+        extra_cols = []
+        for col in ("up_bid", "up_ask", "down_bid", "down_ask", "up_bid_size", "up_ask_size", "down_bid_size", "down_ask_size", "book_order_count", "book_connected"):
+            extra_cols.append(col if col in sample_cols else f"NULL AS {col}")
+        select_extra = (", " + ", ".join(extra_cols)) if has_sample_quotes else ""
         s_rows = db.execute(
-            f"SELECT COALESCE(sample_ms, ts*1000) AS ms, round_id, reference_price, {spot_expr} FROM samples WHERE reference_price IS NOT NULL ORDER BY ms"
+            f"SELECT COALESCE(sample_ms, ts*1000) AS ms, round_id, reference_price, {spot_expr}{select_extra} FROM samples WHERE reference_price IS NOT NULL ORDER BY ms"
         ).fetchall()
 
         ref_times, ref_vals, spot_times, spot_vals = [], [], [], []
+        sample_quotes_by_rid: dict[str, list[tuple[int, dict]]] = {}
         for r in s_rows:
             ms = int(r["ms"])
             if not ref_times or ms > ref_times[-1]:
@@ -153,6 +161,40 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
             if r["spot_price"] is not None and (not spot_times or ms > spot_times[-1]):
                 spot_times.append(ms)
                 spot_vals.append(float(r["spot_price"]))
+            if has_sample_quotes:
+                ub = r["up_bid"]
+                ua = r["up_ask"]
+                bc = r["book_connected"]
+                if ub is not None and ua is not None and (bc is None or int(bc) != 0):
+                    ub_f = float(ub)
+                    ua_f = float(ua)
+                    ubs_f = float(r["up_bid_size"] or 0.0)
+                    uas_f = float(r["up_ask_size"] or 0.0)
+                    db_f = float(r["down_bid"]) if r["down_bid"] is not None else round(1.0 - ua_f, 4)
+                    da_f = float(r["down_ask"]) if r["down_ask"] is not None else round(1.0 - ub_f, 4)
+                    dbs_f = float(r["down_bid_size"]) if r["down_bid_size"] is not None else uas_f
+                    das_f = float(r["down_ask_size"]) if r["down_ask_size"] is not None else ubs_f
+                    feat = {
+                        "up_bid": ub_f,
+                        "up_ask": ua_f,
+                        "up_bid_size": ubs_f,
+                        "up_ask_size": uas_f,
+                        "down_bid": db_f,
+                        "down_ask": da_f,
+                        "down_bid_size": dbs_f,
+                        "down_ask_size": das_f,
+                    }
+                    if r["book_order_count"] is not None:
+                        feat["book_order_count"] = int(r["book_order_count"])
+                    rid_str = str(r["round_id"])
+                    lst = sample_quotes_by_rid.get(rid_str)
+                    if lst is None:
+                        sample_quotes_by_rid[rid_str] = [(ms, feat)]
+                    elif ms > lst[-1][0]:
+                        lst.append((ms, feat))
+
+        ref_seg_starts = build_segment_starts(ref_times)
+        spot_seg_starts = build_segment_starts(spot_times)
 
         import bisect
         samples = []
@@ -162,70 +204,86 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
             yes_up = str(r_info.get("yes_name") or "Up").strip().lower() in ("up", "涨", "上涨")
             y_label = 1 if float(r_info["final"]) > float(r_info["target"]) else 0
             day_str = datetime.fromtimestamp(float(r_info["start"]), TZ).strftime("%Y-%m-%d")
-
-            topic = f"predictOrderbook/{mkt}"
             start_ms = int(float(r_info["start"]) * 1000)
             end_ms = int(float(r_info["end"]) * 1000)
-            before = db.execute(
-                "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC, id DESC LIMIT 1",
-                (topic, mkt, start_ms),
-            ).fetchone()
-            f_rows = ([before] if before else []) + db.execute(
-                "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms, id",
-                (topic, mkt, start_ms, end_ms),
-            ).fetchall()
-            if not f_rows:
-                continue
 
-            mkt_books = []
-            for fr in f_rows:
-                try:
-                    obj = json.loads(zlib.decompress(fr["payload"]).decode("utf-8"))
-                    d = obj.get("data") or {}
-                    asks = [(float(p), float(q)) for p, q in d.get("asks", []) if float(q) > 0]
-                    bids = [(float(p), float(q)) for p, q in d.get("bids", []) if float(q) > 0]
-                    if not asks or not bids:
-                        continue
-                    ba = min(asks, key=lambda x: x[0])
-                    bb = max(bids, key=lambda x: x[0])
-                    mkt_books.append((int(fr["recv_ms"]), ba[0], ba[1], bb[0], bb[1]))
-                except Exception:
+            fee_bps = 200.0
+            if has_fees:
+                f_row = db.execute(
+                    "SELECT fee_bps FROM fee_history WHERE market_id=? AND recv_ms<=? ORDER BY recv_ms DESC, id DESC LIMIT 1",
+                    (mkt, start_ms),
+                ).fetchone()
+                if f_row is not None and f_row[0] is not None:
+                    fee_bps = float(f_row[0])
+
+            if has_sample_quotes:
+                book_records = sample_quotes_by_rid.get(str(rid), [])
+                if not book_records:
+                    continue
+                mkt_bt = [b[0] for b in book_records]
+            else:
+                topic = f"predictOrderbook/{mkt}"
+                before = db.execute(
+                    "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC, id DESC LIMIT 1",
+                    (topic, mkt, start_ms),
+                ).fetchone()
+                f_rows = ([before] if before else []) + db.execute(
+                    "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms, id",
+                    (topic, mkt, start_ms, end_ms),
+                ).fetchall()
+                if not f_rows:
                     continue
 
-            if not mkt_books:
-                continue
-            mkt_bt = [b[0] for b in mkt_books]
-            book_records = []
-            for b in mkt_books:
-                _, ya, yas, yb, ybs = b
-                feat = (
-                    {"up_ask": ya, "up_ask_size": yas, "up_bid": yb, "up_bid_size": ybs,
-                     "down_ask": round(1.0 - yb, 4), "down_ask_size": ybs, "down_bid": round(1.0 - ya, 4), "down_bid_size": yas}
-                    if yes_up else
-                    {"up_ask": round(1.0 - yb, 4), "up_ask_size": ybs, "up_bid": round(1.0 - ya, 4), "up_bid_size": yas,
-                     "down_ask": ya, "down_ask_size": yas, "down_bid": yb, "down_bid_size": ybs}
-                )
-                book_records.append((b[0], feat))
+                mkt_books = []
+                for fr in f_rows:
+                    try:
+                        obj = json.loads(zlib.decompress(fr["payload"]).decode("utf-8"))
+                        d = obj.get("data") or {}
+                        asks = [(float(p), float(q)) for p, q in d.get("asks", []) if float(q) > 0]
+                        bids = [(float(p), float(q)) for p, q in d.get("bids", []) if float(q) > 0]
+                        if not asks or not bids:
+                            continue
+                        ba = min(asks, key=lambda x: x[0])
+                        bb = max(bids, key=lambda x: x[0])
+                        mkt_books.append((int(fr["recv_ms"]), ba[0], ba[1], bb[0], bb[1]))
+                    except Exception:
+                        continue
+
+                if not mkt_books:
+                    continue
+                mkt_bt = [b[0] for b in mkt_books]
+                book_records = []
+                for b in mkt_books:
+                    _, ya, yas, yb, ybs = b
+                    feat = (
+                        {"up_ask": ya, "up_ask_size": yas, "up_bid": yb, "up_bid_size": ybs,
+                         "down_ask": round(1.0 - yb, 4), "down_ask_size": ybs, "down_bid": round(1.0 - ya, 4), "down_bid_size": yas}
+                        if yes_up else
+                        {"up_ask": round(1.0 - yb, 4), "up_ask_size": ybs, "up_bid": round(1.0 - ya, 4), "up_bid_size": yas,
+                         "down_ask": ya, "down_ask_size": yas, "down_bid": yb, "down_bid_size": ybs}
+                    )
+                    book_records.append((b[0], feat))
 
             for sec in range(12, 292, step_seconds):
                 ts_ms = int((float(r_info["start"]) + sec) * 1000 + 500)
                 bi = bisect.bisect_right(mkt_bt, ts_ms) - 1
                 if bi < 0 or ts_ms - mkt_bt[bi] > 1500:
                     continue
-                pv = PriceSeriesView(ref_times, ref_vals, ts_ms)
-                sv = PriceSeriesView(spot_times, spot_vals, ts_ms)
+                pv = PriceSeriesView(ref_times, ref_vals, ts_ms, segment_starts=ref_seg_starts)
+                sv = PriceSeriesView(spot_times, spot_vals, ts_ms, segment_starts=spot_seg_starts)
                 if pv.current is None:
                     continue
                 bv = BookSeriesView(book_records, ts_ms, times=mkt_bt, segment_start_ms=pv.segment_id)
                 qf = book_records[bi][1]
                 ctx = {
+                    "round_id": rid,
                     "reference": pv.current,
                     "target": float(r_info["target"]),
                     "remaining": float(r_info["end"]) - ts_ms / 1000.0,
                     "elapsed": float(sec) + 0.5,
                     "spot_price": sv.current,
                     "spot_basis": (sv.current - pv.current) if sv.current is not None else None,
-                    "fee_rate_bps": 200.0,
+                    "fee_rate_bps": fee_bps,
                     "price": pv,
                     "spot": sv,
                     "book": bv,
@@ -246,7 +304,7 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
                     "up_ask": float(qf["up_ask"]),
                     "down_bid": float(qf["down_bid"]),
                     "down_ask": float(qf["down_ask"]),
-                    "fee_bps": 200.0,
+                    "fee_bps": fee_bps,
                     "feats": feats,
                     "y": y_label,
                 })

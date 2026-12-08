@@ -253,7 +253,7 @@ class RoundHistoryView:
 
 class BookSeriesView:
     """Current and recent top-of-book features for Up and Down."""
-    def __init__(self, records, now_ms, converter=None, times=None, segment_start_ms=None):
+    def __init__(self, records, now_ms, converter=None, times=None, segment_start_ms=None, ofi_provider=None):
         self.now_ms = int(now_ms)
         self._records = records
         self._times = times if times is not None else [int(t) for t, _ in records]
@@ -262,6 +262,9 @@ class BookSeriesView:
         self._segment_start = bisect.bisect_left(
             self._times, int(segment_start_ms), 0, self._end
         ) if segment_start_ms is not None else 0
+        self._ofi_provider = ofi_provider
+        self._ofi_cache = {}
+        self._snap_cache = {}
 
     @property
     def records(self):
@@ -281,14 +284,19 @@ class BookSeriesView:
         return {}
 
     def snapshots(self, window_seconds=60):
-        cutoff = self.now_ms - float(window_seconds) * 1000
+        win = float(window_seconds)
+        cached = self._snap_cache.get(win)
+        if cached is not None:
+            return list(cached)
+        cutoff = self.now_ms - win * 1000
         start = bisect.bisect_left(self._times, cutoff, self._segment_start, self._end)
         out = []
         for i in range(start, self._end):
             value = self._converter(self._records[i][1])
             if value is not None:
                 out.append((int(self._records[i][0]), value))
-        return out
+        self._snap_cache[win] = out
+        return list(out)
 
     def spread(self, side):
         ask, bid = self.current.get(side + "_ask"), self.current.get(side + "_bid")
@@ -301,6 +309,16 @@ class BookSeriesView:
         return 0.0 if total <= 0 else (bid - ask) / total
 
     def order_flow_imbalance(self, side, window_seconds=10, normalized=True):
+        key = (side, float(window_seconds), bool(normalized))
+        cached = self._ofi_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._ofi_provider is not None:
+            cutoff = self.now_ms - float(window_seconds) * 1000
+            start = bisect.bisect_left(self._times, cutoff, self._segment_start, self._end)
+            res = self._ofi_provider(side, start, self._end, normalized)
+            self._ofi_cache[key] = res
+            return res
         rows = self.snapshots(window_seconds)
         value = depth = 0.0
         for (_, old), (_, new) in zip(rows, rows[1:]):
@@ -313,7 +331,9 @@ class BookSeriesView:
             value += (qb1 if b1 >= b0 else 0.0) - (qb0 if b1 <= b0 else 0.0)
             value -= (qa1 if a1 <= a0 else 0.0) - (qa0 if a1 >= a0 else 0.0)
             depth += (qb0 + qb1 + qa0 + qa1) / 4.0
-        return value / depth if normalized and depth > 0 else value
+        res = value / depth if normalized and depth > 0 else value
+        self._ofi_cache[key] = res
+        return res
 
 
 class FeeView:
@@ -579,7 +599,7 @@ def classify_strategy(profile):
             category = "盘口微观结构与剥头皮"
         elif any(k in text for k in ("稳态", "稳定", "尾盘", "凸性", "倒计时")):
             category = "稳态路径与尾盘凸性锁胜"
-        elif any(k in text for k in ("定价", "期权", "波动率", "时滞", "概率", "穿线", "领跑")):
+        elif any(k in text for k in ("定价", "期权", "波动率", "时滞", "概率", "穿线", "领跑", "lgbm", "bellman", "残差", "先验")):
             category = "现货领跑与期权定价套利"
         elif any(k in text for k in ("趋势", "突破", "体制", "接力", "扩张", "跳跃")):
             category = "趋势突破与体制自适应"
