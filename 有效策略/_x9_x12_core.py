@@ -12,7 +12,14 @@ import statistics
 from pathlib import Path
 
 import numpy as np
-from scipy import special as _sp
+try:
+    from scipy import special as _sp
+except Exception:
+    _sp = None
+try:
+    from scipy import stats as _scipy_stats
+except Exception:
+    _scipy_stats = None
 
 ARTIFACT_DIR = Path(__file__).resolve().with_name("_x9_x12_artifacts")
 ENSEMBLE_PATH = ARTIFACT_DIR / "lgbm_ensemble.json"
@@ -76,11 +83,75 @@ def sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-x))
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Modified Lentz continued fraction for regularized incomplete beta."""
+    maxit = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, maxit + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _betainc_reg(a: float, b: float, x: float) -> float:
+    """Pure-math regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+        + a * math.log(x) + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
 def student_t_cdf(z: float, df: float = 5.0) -> float:
-    """Unit-variance scaled Student-t CDF using fast scipy.special.stdtr."""
+    """Unit-variance scaled Student-t CDF with scipy fallback and pure-math backup."""
     df = max(2.5, float(df))
     scale = math.sqrt(df / (df - 2.0))
-    return float(_sp.stdtr(df, float(z) * scale))
+    t_val = float(z) * scale
+    if _sp is not None:
+        return float(_sp.stdtr(df, t_val))
+    if _scipy_stats is not None:
+        return float(_scipy_stats.t.cdf(t_val, df))
+    if t_val == 0.0:
+        return 0.5
+    x = df / (df + t_val * t_val)
+    ib = _betainc_reg(0.5 * df, 0.5, x)
+    return (1.0 - 0.5 * ib) if t_val > 0.0 else (0.5 * ib)
 
 
 def _resample_1hz(points, window_seconds: int, now_ms: int):

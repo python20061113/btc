@@ -23,7 +23,10 @@ from pathlib import Path
 
 import numpy as np
 from scipy import optimize
-from sklearn.isotonic import IsotonicRegression
+try:
+    from sklearn.isotonic import IsotonicRegression
+except Exception:
+    IsotonicRegression = None
 
 REPO_DIR = Path(__file__).resolve().parent
 STRATEGY_DIR = REPO_DIR / "有效策略"
@@ -38,7 +41,11 @@ from strategy_runtime import BookSeriesView, FeeView, PriceSeriesView  # noqa: E
 _SPEC = importlib.util.spec_from_file_location("_x9_x12_core", str(STRATEGY_DIR / "_x9_x12_core.py"))
 _CORE = importlib.util.module_from_spec(_SPEC)
 sys.modules["_x9_x12_core"] = _CORE
-_SPEC.loader.exec_module(_CORE)
+try:
+    _SPEC.loader.exec_module(_CORE)
+except Exception:
+    sys.modules.pop("_x9_x12_core", None)
+    raise
 
 
 def _load_arena_dataset(arena_dir: Path, step_seconds: int = 4):
@@ -128,114 +135,128 @@ def _load_arena_dataset(arena_dir: Path, step_seconds: int = 4):
 
 
 def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
-    """Load causal samples from a local BTCReplay SQLite database."""
+    """Load causal samples from a local BTCReplay SQLite database (memory-safe per-round queries)."""
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
     db.row_factory = sqlite3.Row
-    rounds = [dict(r) for r in db.execute(
-        "SELECT id,start,end,market_id,target,final,yes_name FROM rounds WHERE target IS NOT NULL AND final IS NOT NULL AND final!=target ORDER BY start"
-    ).fetchall()]
-    s_rows = db.execute(
-        "SELECT COALESCE(sample_ms, ts*1000) AS ms, round_id, reference_price, spot_price FROM samples WHERE reference_price IS NOT NULL ORDER BY ms"
-    ).fetchall()
-    f_rows = db.execute(
-        "SELECT recv_ms, market_id, payload FROM frames WHERE topic LIKE 'predictOrderbook/%' ORDER BY recv_ms"
-    ).fetchall()
-    db.close()
+    try:
+        rounds = [dict(r) for r in db.execute(
+            "SELECT id,start,end,market_id,target,final,yes_name FROM rounds WHERE target IS NOT NULL AND final IS NOT NULL AND final!=target ORDER BY start"
+        ).fetchall()]
+        sample_cols = {r[1] for r in db.execute("PRAGMA table_info(samples)").fetchall()}
+        spot_expr = "spot_price" if "spot_price" in sample_cols else "NULL AS spot_price"
+        s_rows = db.execute(
+            f"SELECT COALESCE(sample_ms, ts*1000) AS ms, round_id, reference_price, {spot_expr} FROM samples WHERE reference_price IS NOT NULL ORDER BY ms"
+        ).fetchall()
 
-    ref_times, ref_vals, spot_times, spot_vals = [], [], [], []
-    for r in s_rows:
-        ms = int(r["ms"])
-        if not ref_times or ms > ref_times[-1]:
-            ref_times.append(ms)
-            ref_vals.append(float(r["reference_price"]))
-        if r["spot_price"] is not None and (not spot_times or ms > spot_times[-1]):
-            spot_times.append(ms)
-            spot_vals.append(float(r["spot_price"]))
+        ref_times, ref_vals, spot_times, spot_vals = [], [], [], []
+        for r in s_rows:
+            ms = int(r["ms"])
+            if not ref_times or ms > ref_times[-1]:
+                ref_times.append(ms)
+                ref_vals.append(float(r["reference_price"]))
+            if r["spot_price"] is not None and (not spot_times or ms > spot_times[-1]):
+                spot_times.append(ms)
+                spot_vals.append(float(r["spot_price"]))
 
-    books_by_mkt = defaultdict(list)
-    for fr in f_rows:
-        try:
-            obj = json.loads(zlib.decompress(fr["payload"]).decode("utf-8"))
-            d = obj.get("data") or {}
-            asks = [(float(p), float(q)) for p, q in d.get("asks", []) if float(q) > 0]
-            bids = [(float(p), float(q)) for p, q in d.get("bids", []) if float(q) > 0]
-            if not asks or not bids:
+        import bisect
+        samples = []
+        for r_info in rounds:
+            rid = r_info["id"]
+            mkt = int(r_info["market_id"])
+            yes_up = str(r_info.get("yes_name") or "Up").strip().lower() in ("up", "涨", "上涨")
+            y_label = 1 if float(r_info["final"]) > float(r_info["target"]) else 0
+            day_str = datetime.fromtimestamp(float(r_info["start"]), TZ).strftime("%Y-%m-%d")
+
+            topic = f"predictOrderbook/{mkt}"
+            start_ms = int(float(r_info["start"]) * 1000)
+            end_ms = int(float(r_info["end"]) * 1000)
+            before = db.execute(
+                "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC, id DESC LIMIT 1",
+                (topic, mkt, start_ms),
+            ).fetchone()
+            f_rows = ([before] if before else []) + db.execute(
+                "SELECT recv_ms, payload FROM frames WHERE topic=? AND market_id=? AND recv_ms>=? AND recv_ms<? ORDER BY recv_ms, id",
+                (topic, mkt, start_ms, end_ms),
+            ).fetchall()
+            if not f_rows:
                 continue
-            ba = min(asks, key=lambda x: x[0])
-            bb = max(bids, key=lambda x: x[0])
-            books_by_mkt[int(fr["market_id"])].append((int(fr["recv_ms"]), ba[0], ba[1], bb[0], bb[1]))
-        except Exception:
-            continue
 
-    import bisect
-    samples = []
-    for r_info in rounds:
-        rid = r_info["id"]
-        mkt = int(r_info["market_id"])
-        yes_up = str(r_info.get("yes_name") or "Up").strip().lower() in ("up", "涨", "上涨")
-        y_label = 1 if float(r_info["final"]) > float(r_info["target"]) else 0
-        day_str = datetime.fromtimestamp(float(r_info["start"]), TZ).strftime("%Y-%m-%d")
-        mkt_books = books_by_mkt.get(mkt, [])
-        mkt_bt = [b[0] for b in mkt_books]
-        if not mkt_books:
-            continue
+            mkt_books = []
+            for fr in f_rows:
+                try:
+                    obj = json.loads(zlib.decompress(fr["payload"]).decode("utf-8"))
+                    d = obj.get("data") or {}
+                    asks = [(float(p), float(q)) for p, q in d.get("asks", []) if float(q) > 0]
+                    bids = [(float(p), float(q)) for p, q in d.get("bids", []) if float(q) > 0]
+                    if not asks or not bids:
+                        continue
+                    ba = min(asks, key=lambda x: x[0])
+                    bb = max(bids, key=lambda x: x[0])
+                    mkt_books.append((int(fr["recv_ms"]), ba[0], ba[1], bb[0], bb[1]))
+                except Exception:
+                    continue
 
-        book_records = []
-        for b in mkt_books:
-            _, ya, yas, yb, ybs = b
-            feat = (
-                {"up_ask": ya, "up_ask_size": yas, "up_bid": yb, "up_bid_size": ybs,
-                 "down_ask": round(1.0 - yb, 4), "down_ask_size": ybs, "down_bid": round(1.0 - ya, 4), "down_bid_size": yas}
-                if yes_up else
-                {"up_ask": round(1.0 - yb, 4), "up_ask_size": ybs, "up_bid": round(1.0 - ya, 4), "up_bid_size": yas,
-                 "down_ask": ya, "down_ask_size": yas, "down_bid": yb, "down_bid_size": ybs}
-            )
-            book_records.append((b[0], feat))
+            if not mkt_books:
+                continue
+            mkt_bt = [b[0] for b in mkt_books]
+            book_records = []
+            for b in mkt_books:
+                _, ya, yas, yb, ybs = b
+                feat = (
+                    {"up_ask": ya, "up_ask_size": yas, "up_bid": yb, "up_bid_size": ybs,
+                     "down_ask": round(1.0 - yb, 4), "down_ask_size": ybs, "down_bid": round(1.0 - ya, 4), "down_bid_size": yas}
+                    if yes_up else
+                    {"up_ask": round(1.0 - yb, 4), "up_ask_size": ybs, "up_bid": round(1.0 - ya, 4), "up_bid_size": yas,
+                     "down_ask": ya, "down_ask_size": yas, "down_bid": yb, "down_bid_size": ybs}
+                )
+                book_records.append((b[0], feat))
 
-        for sec in range(12, 292, step_seconds):
-            ts_ms = int((float(r_info["start"]) + sec) * 1000 + 500)
-            bi = bisect.bisect_right(mkt_bt, ts_ms) - 1
-            if bi < 0 or ts_ms - mkt_bt[bi] > 1500:
-                continue
-            pv = PriceSeriesView(ref_times, ref_vals, ts_ms)
-            sv = PriceSeriesView(spot_times, spot_vals, ts_ms)
-            if pv.current is None:
-                continue
-            bv = BookSeriesView(book_records, ts_ms, times=mkt_bt, segment_start_ms=pv.segment_id)
-            qf = book_records[bi][1]
-            ctx = {
-                "reference": pv.current,
-                "target": float(r_info["target"]),
-                "remaining": float(r_info["end"]) - ts_ms / 1000.0,
-                "elapsed": float(sec) + 0.5,
-                "spot_price": sv.current,
-                "spot_basis": (sv.current - pv.current) if sv.current is not None else None,
-                "fee_rate_bps": 200.0,
-                "price": pv,
-                "spot": sv,
-                "book": bv,
-                **qf,
-            }
-            feats, bundle = _CORE.extract_features(ctx, prior_df=5.0)
-            if feats is None:
-                continue
-            samples.append({
-                "round_id": rid,
-                "round_start": float(r_info["start"]),
-                "day": day_str,
-                "ts_ms": ts_ms,
-                "tau": bundle["tau"],
-                "z_spot": feats["z_spot"],
-                "p_mid": bundle["p_mid"],
-                "up_bid": float(qf["up_bid"]),
-                "up_ask": float(qf["up_ask"]),
-                "down_bid": float(qf["down_bid"]),
-                "down_ask": float(qf["down_ask"]),
-                "fee_bps": 200.0,
-                "feats": feats,
-                "y": y_label,
-            })
-    return samples
+            for sec in range(12, 292, step_seconds):
+                ts_ms = int((float(r_info["start"]) + sec) * 1000 + 500)
+                bi = bisect.bisect_right(mkt_bt, ts_ms) - 1
+                if bi < 0 or ts_ms - mkt_bt[bi] > 1500:
+                    continue
+                pv = PriceSeriesView(ref_times, ref_vals, ts_ms)
+                sv = PriceSeriesView(spot_times, spot_vals, ts_ms)
+                if pv.current is None:
+                    continue
+                bv = BookSeriesView(book_records, ts_ms, times=mkt_bt, segment_start_ms=pv.segment_id)
+                qf = book_records[bi][1]
+                ctx = {
+                    "reference": pv.current,
+                    "target": float(r_info["target"]),
+                    "remaining": float(r_info["end"]) - ts_ms / 1000.0,
+                    "elapsed": float(sec) + 0.5,
+                    "spot_price": sv.current,
+                    "spot_basis": (sv.current - pv.current) if sv.current is not None else None,
+                    "fee_rate_bps": 200.0,
+                    "price": pv,
+                    "spot": sv,
+                    "book": bv,
+                    **qf,
+                }
+                feats, bundle = _CORE.extract_features(ctx, prior_df=5.0)
+                if feats is None:
+                    continue
+                samples.append({
+                    "round_id": rid,
+                    "round_start": float(r_info["start"]),
+                    "day": day_str,
+                    "ts_ms": ts_ms,
+                    "tau": bundle["tau"],
+                    "z_spot": feats["z_spot"],
+                    "p_mid": bundle["p_mid"],
+                    "up_bid": float(qf["up_bid"]),
+                    "up_ask": float(qf["up_ask"]),
+                    "down_bid": float(qf["down_bid"]),
+                    "down_ask": float(qf["down_ask"]),
+                    "fee_bps": 200.0,
+                    "feats": feats,
+                    "y": y_label,
+                })
+        return samples
+    finally:
+        db.close()
 
 
 def _purged_split(samples: list[dict], purge_rounds: int = 1):
@@ -375,7 +396,8 @@ def _convert_lgb_tree(lgb_node: dict, feat_map: dict, nodes: list):
     if "leaf_value" in lgb_node:
         nodes[node_id]["v"] = round(float(lgb_node["leaf_value"]), 6)
         return node_id
-    fi = feat_map[lgb_node["split_feature"]]
+    sf = lgb_node["split_feature"]
+    fi = int(sf) if isinstance(sf, int) else feat_map[sf]
     thr = round(float(lgb_node["threshold"]), 6)
     l_id = _convert_lgb_tree(lgb_node["left_child"], feat_map, nodes)
     r_id = _convert_lgb_tree(lgb_node["right_child"], feat_map, nodes)
@@ -446,6 +468,35 @@ def _train_ensemble(train_samples: list[dict], prior_df: float, n_models: int = 
     return models, ("lightgbm" if use_lgb else "numpy_newton_gbdt")
 
 
+def _fit_isotonic_pav(px: list[float], py: list[float], grid_x: np.ndarray, y_min: float = 0.005, y_max: float = 0.995) -> np.ndarray:
+    """Pure-NumPy Pool Adjacent Violators isotonic regression fallback."""
+    order = np.argsort(np.asarray(px, dtype=float))
+    x_sorted = np.asarray(px, dtype=float)[order]
+    y_sorted = np.asarray(py, dtype=float)[order]
+    # Collapse duplicate x entries so tied probabilities get a uniform block mean
+    uniq_x, inv = np.unique(x_sorted, return_inverse=True)
+    sum_y = np.bincount(inv, weights=y_sorted)
+    cnt = np.bincount(inv).astype(float)
+    blocks = []  # [sum_y, count, x_idx_lo, x_idx_hi]
+    for i in range(len(uniq_x)):
+        blocks.append([float(sum_y[i]), float(cnt[i]), i, i])
+        while len(blocks) >= 2:
+            m1 = blocks[-2][0] / blocks[-2][1]
+            m2 = blocks[-1][0] / blocks[-1][1]
+            if m1 >= m2:
+                b2 = blocks.pop()
+                blocks[-1][0] += b2[0]
+                blocks[-1][1] += b2[1]
+                blocks[-1][3] = b2[3]
+            else:
+                break
+    y_iso = np.empty(len(uniq_x), dtype=float)
+    for sy, c, i_lo, i_hi in blocks:
+        val = min(y_max, max(y_min, sy / c))
+        y_iso[i_lo:i_hi + 1] = val
+    return np.interp(grid_x, uniq_x, y_iso)
+
+
 def _fit_calibrators(cal_samples: list[dict], models: list, prior_df: float) -> dict:
     ens = _CORE.ResidualEnsembleModel({"prior_df": prior_df, "feature_names": _CORE.FEATURE_NAMES, "models": models, "calibrators": {}})
     buckets = {"early": ([], []), "mid": ([], []), "late": ([], []), "global": ([], [])}
@@ -462,10 +513,13 @@ def _fit_calibrators(cal_samples: list[dict], models: list, prior_df: float) -> 
     for bname, (px, py) in buckets.items():
         if len(px) < 40 or len(set(py)) < 2:
             continue
-        iso = IsotonicRegression(y_min=0.005, y_max=0.995, out_of_bounds="clip")
-        iso.fit(px, py)
         grid_x = np.linspace(0.01, 0.99, 33)
-        grid_y = iso.predict(grid_x)
+        if IsotonicRegression is not None:
+            iso = IsotonicRegression(y_min=0.005, y_max=0.995, out_of_bounds="clip")
+            iso.fit(px, py)
+            grid_y = iso.predict(grid_x)
+        else:
+            grid_y = _fit_isotonic_pav(px, py, grid_x, y_min=0.005, y_max=0.995)
         calibrators[bname] = {
             "x": [round(float(v), 5) for v in grid_x],
             "y": [round(float(v), 5) for v in grid_y],
