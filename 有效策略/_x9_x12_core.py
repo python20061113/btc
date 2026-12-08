@@ -1,0 +1,756 @@
+# -*- coding: utf-8 -*-
+"""Shared causal runtime for X9~X12 ablation strategies (LGBM Residual Pricing + Bellman Optimal Stopping).
+
+文件名以下划线开头，不会被策略加载器直接作为策略加载；X9~X12 通过 importlib 共享本模块与离线产物。
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import math
+import statistics
+from pathlib import Path
+
+import numpy as np
+from scipy import special as _sp
+
+ARTIFACT_DIR = Path(__file__).resolve().with_name("_x9_x12_artifacts")
+ENSEMBLE_PATH = ARTIFACT_DIR / "lgbm_ensemble.json"
+BELLMAN_PATH = ARTIFACT_DIR / "bellman_v_table.npz"
+
+FEATURE_NAMES = [
+    "z_spot",
+    "z_ref",
+    "sigma_30",
+    "sigma_120",
+    "sigma_600",
+    "sigma_eff",
+    "jump_share",
+    "basis_z",
+    "basis_chg_3",
+    "basis_chg_10",
+    "sec_since_ref_move",
+    "last_ref_jump_z",
+    "split_sign",
+    "p_mid",
+    "spread",
+    "microprice_dev",
+    "obi",
+    "ofi_10",
+    "ofi_30",
+    "prior_minus_mid",
+    "prior_minus_ask_up",
+    "prior_minus_ask_down",
+    "mom_3",
+    "mom_10",
+    "mom_30",
+    "vr_5",
+    "er_120",
+    "sin_utc",
+    "cos_utc",
+    "round_progress",
+]
+
+_MODEL_CACHE = {"mtime": None, "model": None}
+_BELLMAN_CACHE = {"mtime": None, "tables": None}
+
+
+def finite(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def clamp(v: float, lo: float, hi: float) -> float:
+    return lo if v < lo else hi if v > hi else v
+
+
+def logit(p: float) -> float:
+    p = clamp(float(p), 1e-4, 1.0 - 1e-4)
+    return math.log(p / (1.0 - p))
+
+
+def sigmoid(x: float) -> float:
+    if x >= 35.0:
+        return 1.0
+    if x <= -35.0:
+        return 0.0
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def student_t_cdf(z: float, df: float = 5.0) -> float:
+    """Unit-variance scaled Student-t CDF using fast scipy.special.stdtr."""
+    df = max(2.5, float(df))
+    scale = math.sqrt(df / (df - 2.0))
+    return float(_sp.stdtr(df, float(z) * scale))
+
+
+def _resample_1hz(points, window_seconds: int, now_ms: int):
+    """Downsample irregular (ts_ms, price) ticks to an ordered 1-second grid."""
+    if not points:
+        return [], []
+    cutoff = int(now_ms) - int(window_seconds) * 1000
+    sec_map = {}
+    for ts, px in points:
+        if ts < cutoff or not finite(px) or float(px) <= 0:
+            continue
+        sec_map[int(ts) // 1000] = float(px)
+    if len(sec_map) < 2:
+        return [], []
+    secs = sorted(sec_map)
+    vals = [sec_map[s] for s in secs]
+    return secs, vals
+
+
+def _ewma_vol_usd(secs, vals, halflife_s: float, min_samples: int = 8):
+    if len(vals) < min_samples:
+        return None
+    alpha = 1.0 - math.exp(-math.log(2.0) / max(1.0, float(halflife_s)))
+    ewma_var = None
+    for i in range(1, len(vals)):
+        dt = secs[i] - secs[i - 1]
+        if 0 < dt <= 5:
+            diff = vals[i] - vals[i - 1]
+            per_s_sq = (diff * diff) / float(dt)
+            ewma_var = per_s_sq if ewma_var is None else (alpha * per_s_sq + (1.0 - alpha) * ewma_var)
+    if ewma_var is None or ewma_var <= 0:
+        return None
+    return math.sqrt(ewma_var)
+
+
+def _bipower_jump_share(secs, vals):
+    """Barndorff-Nielsen-Shephard bipower variation jump ratio on 1s increments."""
+    diffs = []
+    for i in range(1, len(vals)):
+        dt = secs[i] - secs[i - 1]
+        if 0 < dt <= 3:
+            diffs.append((vals[i] - vals[i - 1]) / math.sqrt(float(dt)))
+    if len(diffs) < 12:
+        return 0.0
+    rv = sum(d * d for d in diffs) / len(diffs)
+    bv = (math.pi / 2.0) * sum(abs(diffs[i]) * abs(diffs[i - 1]) for i in range(1, len(diffs))) / (len(diffs) - 1)
+    if rv <= 1e-12:
+        return 0.0
+    return clamp(1.0 - bv / rv, 0.0, 1.0)
+
+
+def _variance_ratio_and_er(secs, vals, window_s: int = 120):
+    if len(vals) < 15:
+        return 1.0, 0.0
+    cutoff = secs[-1] - int(window_s)
+    sub = [(s, v) for s, v in zip(secs, vals) if s >= cutoff]
+    if len(sub) < 12:
+        return 1.0, 0.0
+    r1 = [(sub[i][1] - sub[i - 1][1]) / math.sqrt(float(sub[i][0] - sub[i - 1][0]))
+          for i in range(1, len(sub)) if 0 < (sub[i][0] - sub[i - 1][0]) <= 5]
+    r5 = []
+    for i in range(5, len(sub)):
+        dt = sub[i][0] - sub[i - 5][0]
+        if 3 <= dt <= 10:
+            r5.append((sub[i][1] - sub[i - 5][1]) / math.sqrt(float(dt)))
+    vr = 1.0
+    if len(r1) >= 8 and len(r5) >= 4:
+        v1 = sum(x * x for x in r1) / len(r1)
+        v5 = sum(x * x for x in r5) / len(r5)
+        if v1 > 1e-12:
+            vr = clamp(v5 / v1, 0.1, 4.0)
+    tot_abs = sum(abs(sub[i][1] - sub[i - 1][1]) for i in range(1, len(sub)))
+    er = abs(sub[-1][1] - sub[0][1]) / tot_abs if tot_abs > 1e-9 else 0.0
+    return vr, clamp(er, 0.0, 1.0)
+
+
+def _oracle_staleness(price_view, now_ms: int, sigma_eff: float):
+    pts = price_view.points(120) if price_view is not None else []
+    if len(pts) < 2:
+        return 0.0, 0.0
+    last_px = float(pts[-1][1])
+    for i in range(len(pts) - 2, -1, -1):
+        px = float(pts[i][1])
+        if abs(last_px - px) > 1e-6:
+            sec_since = max(0.0, (int(now_ms) - int(pts[i + 1][0])) / 1000.0)
+            jump_z = (last_px - px) / max(0.05, sigma_eff)
+            return sec_since, jump_z
+    return max(0.0, (int(now_ms) - int(pts[0][0])) / 1000.0), 0.0
+
+
+def _basis_stats(spot_view, price_view, fallback_basis):
+    if spot_view is None or price_view is None:
+        return (float(fallback_basis) if finite(fallback_basis) else 0.0), 0.0, 0.0
+    pts = spot_view.points(60)
+    pairs = []
+    for st, sp in pts[::2]:
+        if not finite(sp):
+            continue
+        rv = price_view.value_at_ms(st, max_age_ms=3000)
+        if finite(rv):
+            pairs.append((int(st), float(sp) - float(rv)))
+    if len(pairs) >= 5:
+        med = statistics.median(d for _, d in pairs)
+    else:
+        med = float(fallback_basis) if finite(fallback_basis) else 0.0
+    now_diff = pairs[-1][1] if pairs else med
+    d3 = next((d for t, d in reversed(pairs) if pairs and pairs[-1][0] - t >= 2500), now_diff)
+    d10 = next((d for t, d in reversed(pairs) if pairs and pairs[-1][0] - t >= 9000), now_diff)
+    return med, now_diff - d3, now_diff - d10
+
+
+def extract_features(context: dict, prior_df: float = 5.0):
+    """Extract all Module-1 strictly causal dimensionless features from context."""
+    ref = context.get("reference")
+    target = context.get("target")
+    remaining = context.get("remaining")
+    elapsed = context.get("elapsed")
+    price_view = context.get("price")
+    spot_view = context.get("spot")
+    book_view = context.get("book")
+
+    if not all(finite(x) for x in (ref, target, remaining, elapsed)) or price_view is None:
+        return None, None
+    tau = max(1.0, float(remaining))
+    now_ms = int(price_view.now_ms)
+
+    # Primary volatility source: Binance spot 1Hz, fallback to Chainlink
+    sp_pts = spot_view.points(600) if spot_view is not None else []
+    rf_pts = price_view.points(600)
+    secs_s, vals_s = _resample_1hz(sp_pts, 600, now_ms)
+    secs_r, vals_r = _resample_1hz(rf_pts, 600, now_ms)
+    secs_use, vals_use = (secs_s, vals_s) if len(vals_s) >= 20 else (secs_r, vals_r)
+    if len(vals_use) < 12:
+        return None, None
+
+    s30 = _ewma_vol_usd(secs_use, vals_use, 15.0, min_samples=8)
+    s120 = _ewma_vol_usd(secs_use, vals_use, 60.0, min_samples=12)
+    s600 = _ewma_vol_usd(secs_use, vals_use, 240.0, min_samples=15)
+    r120 = _ewma_vol_usd(secs_r, vals_r, 60.0, min_samples=10)
+    valid_vols = [v for v in (s30, s120, s600, r120) if finite(v) and v > 0.05]
+    if not valid_vols:
+        return None, None
+    sigma_eff = max(valid_vols)
+    sigma_30 = s30 if finite(s30) else sigma_eff
+    sigma_120 = s120 if finite(s120) else sigma_eff
+    sigma_600 = s600 if finite(s600) else sigma_120
+
+    jump_share = _bipower_jump_share(secs_use[-120:], vals_use[-120:])
+    vr_5, er_120 = _variance_ratio_and_er(secs_use, vals_use, 120)
+
+    basis_med, basis_chg_3, basis_chg_10 = _basis_stats(spot_view, price_view, context.get("spot_basis"))
+    spot_px = context.get("spot_price")
+    s_star = (float(spot_px) - basis_med) if finite(spot_px) else float(ref)
+    basis_now = (float(spot_px) - float(ref) - basis_med) if finite(spot_px) else 0.0
+
+    denom = sigma_eff * math.sqrt(tau)
+    z_spot = (s_star - float(target)) / denom
+    z_ref = (float(ref) - float(target)) / denom
+    p_prior = clamp(student_t_cdf(z_spot, df=prior_df), 0.002, 0.998)
+
+    sec_stale, last_jump_z = _oracle_staleness(price_view, now_ms, sigma_eff)
+    split_sign = 1.0 if (s_star - float(target)) * (float(ref) - float(target)) < 0.0 else 0.0
+
+    up_bid = context.get("up_bid")
+    up_ask = context.get("up_ask")
+    down_ask = context.get("down_ask")
+    up_bsz = context.get("up_bid_size") or 0.0
+    up_asz = context.get("up_ask_size") or 0.0
+    if not finite(up_bid) or not finite(up_ask):
+        return None, None
+    p_mid = 0.5 * (float(up_bid) + float(up_ask))
+    spread = float(up_ask) - float(up_bid)
+    tot_sz = float(up_bsz) + float(up_asz)
+    microprice = (float(up_ask) * float(up_bsz) + float(up_bid) * float(up_asz)) / tot_sz if tot_sz > 0 else p_mid
+    microprice_dev = microprice - p_mid
+    obi = (float(up_bsz) - float(up_asz)) / tot_sz if tot_sz > 0 else 0.0
+
+    ofi_10 = book_view.order_flow_imbalance("up", window_seconds=10, normalized=True) if book_view is not None else 0.0
+    ofi_30 = book_view.order_flow_imbalance("up", window_seconds=30, normalized=True) if book_view is not None else 0.0
+    if not finite(ofi_10):
+        ofi_10 = 0.0
+    if not finite(ofi_30):
+        ofi_30 = 0.0
+
+    d_ask_val = float(down_ask) if finite(down_ask) else (1.0 - float(up_bid))
+
+    # Spot momentum (fallback to Chainlink)
+    src_view = spot_view if (spot_view is not None and finite(spot_view.change(3))) else price_view
+    m3 = src_view.change(3)
+    m10 = src_view.change(10)
+    m30 = src_view.change(30)
+    mom_3 = float(m3) / (sigma_eff * math.sqrt(3.0)) if finite(m3) else 0.0
+    mom_10 = float(m10) / (sigma_eff * math.sqrt(10.0)) if finite(m10) else 0.0
+    mom_30 = float(m30) / (sigma_eff * math.sqrt(30.0)) if finite(m30) else 0.0
+
+    utc_dt = _dt.datetime.fromtimestamp(now_ms / 1000.0, _dt.timezone.utc)
+    utc_angle = 2.0 * math.pi * (utc_dt.hour * 3600 + utc_dt.minute * 60 + utc_dt.second) / 86400.0
+
+    feats = {
+        "z_spot": z_spot,
+        "z_ref": z_ref,
+        "sigma_30": sigma_30,
+        "sigma_120": sigma_120,
+        "sigma_600": sigma_600,
+        "sigma_eff": sigma_eff,
+        "jump_share": jump_share,
+        "basis_z": basis_now / max(0.05, sigma_eff),
+        "basis_chg_3": basis_chg_3 / max(0.05, sigma_eff),
+        "basis_chg_10": basis_chg_10 / max(0.05, sigma_eff),
+        "sec_since_ref_move": sec_stale,
+        "last_ref_jump_z": last_jump_z,
+        "split_sign": split_sign,
+        "p_mid": p_mid,
+        "spread": spread,
+        "microprice_dev": microprice_dev,
+        "obi": obi,
+        "ofi_10": float(ofi_10),
+        "ofi_30": float(ofi_30),
+        "prior_minus_mid": p_prior - p_mid,
+        "prior_minus_ask_up": p_prior - float(up_ask),
+        "prior_minus_ask_down": (1.0 - p_prior) - d_ask_val,
+        "mom_3": mom_3,
+        "mom_10": mom_10,
+        "mom_30": mom_30,
+        "vr_5": vr_5,
+        "er_120": er_120,
+        "sin_utc": math.sin(utc_angle),
+        "cos_utc": math.cos(utc_angle),
+        "round_progress": clamp(float(elapsed) / 300.0, 0.0, 1.0),
+    }
+    bundle = {
+        "p_prior": p_prior,
+        "s_star": s_star,
+        "sigma_eff": sigma_eff,
+        "tau": tau,
+        "p_mid": p_mid,
+        "spread": spread,
+        "mom_3": mom_3,
+    }
+    return feats, bundle
+
+
+def _eval_tree(tree: dict, x_vec: list[float]) -> float:
+    """Fast iterative evaluation of an exported binary decision tree."""
+    idx = 0
+    feat_idx = tree["f"]
+    thresh = tree["t"]
+    left = tree["l"]
+    right = tree["r"]
+    val = tree["v"]
+    while True:
+        fi = feat_idx[idx]
+        if fi < 0:
+            return val[idx]
+        idx = left[idx] if x_vec[fi] <= thresh[idx] else right[idx]
+
+
+def _interp_knots(xs: list[float], ys: list[float], x: float) -> float:
+    if not xs:
+        return x
+    if x <= xs[0]:
+        return ys[0]
+    if x >= xs[-1]:
+        return ys[-1]
+    lo, hi = 0, len(xs) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if xs[mid] <= x:
+            lo = mid
+        else:
+            hi = mid
+    span = xs[hi] - xs[lo]
+    w = (x - xs[lo]) / span if span > 1e-12 else 0.0
+    return ys[lo] + w * (ys[hi] - ys[lo])
+
+
+class ResidualEnsembleModel:
+    """Residual Log-Odds GBDT Ensemble + Bucketed Calibration + LCB."""
+
+    def __init__(self, artifact: dict | None = None):
+        self.artifact = artifact
+        self.prior_df = float(artifact.get("prior_df", 5.0)) if artifact else 5.0
+        self.feature_names = list(artifact.get("feature_names", FEATURE_NAMES)) if artifact else list(FEATURE_NAMES)
+        self.models = artifact.get("models", []) if artifact else []
+        self.calibrators = artifact.get("calibrators", {}) if artifact else {}
+
+    def predict(self, feats: dict, p_prior: float, tau: float, kappa: float = 0.50):
+        l_prior = logit(p_prior)
+        if not self.models:
+            # Cold-start fallback before offline training: perturbed multi-expert ensemble around analytical prior
+            d_logit = (
+                0.18 * clamp(feats["basis_z"], -2.5, 2.5)
+                + 0.12 * clamp(feats["ofi_10"], -1.5, 1.5)
+                + 0.10 * clamp(feats["mom_10"], -2.0, 2.0)
+                - 0.25 * clamp(feats["prior_minus_mid"], -0.2, 0.2)
+            )
+            p0 = sigmoid(l_prior + 0.5 * d_logit)
+            p1 = sigmoid(l_prior + 1.0 * d_logit)
+            p2 = sigmoid(l_prior + 0.8 * d_logit + 0.08 * feats["split_sign"] * (1.0 if feats["z_spot"] > 0 else -1.0))
+            preds = [p0, p1, p2]
+        else:
+            x_vec = [float(feats.get(fn, 0.0)) for fn in self.feature_names]
+            bucket = "early" if tau > 180.0 else "mid" if tau > 60.0 else "late"
+            cal = self.calibrators.get(bucket) or self.calibrators.get("global")
+            preds = []
+            for m_trees in self.models:
+                raw_delta = 0.0
+                for tr in m_trees:
+                    raw_delta += _eval_tree(tr, x_vec)
+                p_raw = sigmoid(l_prior + clamp(raw_delta, -2.5, 2.5))
+                if cal:
+                    p_cal = _interp_knots(cal["x"], cal["y"], p_raw)
+                else:
+                    p_cal = p_raw
+                preds.append(clamp(p_cal, 0.002, 0.998))
+
+        p_mean = sum(preds) / len(preds)
+        var = sum((p - p_mean) ** 2 for p in preds) / len(preds)
+        p_std = math.sqrt(max(0.0, var))
+        p_lcb_up = clamp(p_mean - kappa * p_std, 0.002, 0.998)
+        p_lcb_down = clamp((1.0 - p_mean) - kappa * p_std, 0.002, 0.998)
+        return {
+            "p_mean": p_mean,
+            "p_std": p_std,
+            "p_lcb_up": p_lcb_up,
+            "p_lcb_down": p_lcb_down,
+        }
+
+
+def get_ensemble_model() -> ResidualEnsembleModel:
+    if ENSEMBLE_PATH.is_file():
+        mtime = ENSEMBLE_PATH.stat().st_mtime
+        if _MODEL_CACHE["model"] is not None and _MODEL_CACHE["mtime"] == mtime:
+            return _MODEL_CACHE["model"]
+        data = json.loads(ENSEMBLE_PATH.read_text(encoding="utf-8"))
+        model = ResidualEnsembleModel(data)
+        _MODEL_CACHE["mtime"] = mtime
+        _MODEL_CACHE["model"] = model
+        return model
+    if _MODEL_CACHE["model"] is None:
+        _MODEL_CACHE["model"] = ResidualEnsembleModel(None)
+    return _MODEL_CACHE["model"]
+
+
+# ==============================================================================
+# Module 4: 3D Finite-Horizon Bellman Optimal Stopping Solver & Controller
+# ==============================================================================
+
+def _cara_u(w: np.ndarray | float, gamma: float):
+    if gamma <= 1e-8:
+        return w
+    return (1.0 - np.exp(-gamma * w)) / gamma
+
+
+def _fee_rate_vec(p: np.ndarray | float, fee_bps: float = 200.0):
+    return (float(fee_bps) / 10000.0) * np.minimum(p, 1.0 - p)
+
+
+def solve_bellman_tables(
+    dt: float = 2.0,
+    horizon: float = 300.0,
+    phi: float = 0.65,
+    sigma_eps: float = 0.035,
+    sigma_x_base: float = 0.14,
+    slip_exit: float = 0.008,
+    q_fail: float = 0.05,
+    fee_bps: float = 200.0,
+    gammas: tuple[float, ...] = (0.0, 0.5, 1.2, 2.5),
+) -> dict:
+    """Solve 3D (tau, x=logit(p), eps=bid-p) Bellman DP table using Gauss-Hermite quadrature."""
+    taus = np.arange(0.0, horizon + 1e-9, dt, dtype=float)  # 151 steps
+    xs = np.linspace(-4.5, 4.5, 61, dtype=float)
+    eps_grid = np.linspace(-0.25, 0.25, 25, dtype=float)
+    ps = 1.0 / (1.0 + np.exp(-xs))
+
+    # 5-point Gauss-Hermite nodes -> standard normal z & weights
+    gh_x, gh_w = np.polynomial.hermite.hermgauss(5)
+    z_nodes = math.sqrt(2.0) * gh_x
+    w_nodes = gh_w / math.sqrt(math.pi)
+    zz1, zz2 = np.meshgrid(z_nodes, z_nodes, indexing="ij")
+    ww = (w_nodes[:, None] * w_nodes[None, :]).ravel()  # 25 joint quadrature weights
+    z1 = zz1.ravel()
+    z2 = zz2.ravel()
+
+    nx, ne = len(xs), len(eps_grid)
+    x_min, x_step = xs[0], xs[1] - xs[0]
+    e_min, e_step = eps_grid[0], eps_grid[1] - eps_grid[0]
+
+    # Precompute OU eps transition indices & weights (independent of tau)
+    eps_next = np.clip(phi * eps_grid[:, None] + sigma_eps * math.sqrt(max(1e-6, 1.0 - phi * phi)) * z2[None, :], eps_grid[0], eps_grid[-1])
+    e_pos = (eps_next - e_min) / e_step
+    e_lo = np.clip(np.floor(e_pos).astype(int), 0, ne - 2)
+    e_hi = e_lo + 1
+    e_w = np.clip(e_pos - e_lo, 0.0, 1.0)  # (ne, 25)
+
+    # Precompute immediate net selling price b_net on (nx, ne)
+    quote_bid = np.clip(ps[:, None] + eps_grid[None, :], 0.01, 0.99)
+    b_net = np.clip(quote_bid - _fee_rate_vec(quote_bid, fee_bps) - slip_exit, 0.0, 1.0)
+
+    n_g = len(gammas)
+    v_cont_all = np.zeros((n_g, len(taus), nx, ne), dtype=np.float32)
+
+    for gi, gamma in enumerate(gammas):
+        u_win = float(_cara_u(1.0, gamma))
+        u_lose = float(_cara_u(0.0, gamma))
+        u_exit = _cara_u(b_net, gamma)
+
+        # Boundary tau = 0
+        v_cur = np.broadcast_to((ps * u_win + (1.0 - ps) * u_lose)[:, None], (nx, ne)).copy()
+        v_cont_all[gi, 0] = v_cur
+
+        for ti in range(1, len(taus)):
+            tau_rem = max(dt, taus[ti])
+            # Diffusion step increases near expiry (short-horizon logit variance scales ~ 1/sqrt(tau))
+            step_vol = sigma_x_base * math.sqrt(dt) * clamp(math.sqrt(90.0 / tau_rem), 0.7, 2.2)
+            # Newton-calibrate drift mu so E[sigmoid(x + mu + step_vol * z_nodes)] == p
+            mu = np.zeros(nx, dtype=float)
+            x_base = xs[:, None] + step_vol * z_nodes[None, :]
+            for _ in range(3):
+                p_next = 1.0 / (1.0 + np.exp(-np.clip(x_base + mu[:, None], -30.0, 30.0)))
+                err = p_next @ w_nodes - ps
+                deriv = (p_next * (1.0 - p_next)) @ w_nodes
+                mu -= err / np.maximum(deriv, 1e-6)
+
+            # Full 25-node x' positions
+            x_next = np.clip(xs[:, None] + mu[:, None] + step_vol * z1[None, :], xs[0], xs[-1])
+            x_pos = (x_next - x_min) / x_step
+            x_lo = np.clip(np.floor(x_pos).astype(int), 0, nx - 2)
+            x_hi = x_lo + 1
+            x_w = np.clip(x_pos - x_lo, 0.0, 1.0)  # (nx, 25)
+
+            # Vectorized bilinear expectation E[V(x', eps')] across all (nx, ne, 25)
+            v00 = v_cur[x_lo[:, None, :], e_lo[None, :, :]]
+            v01 = v_cur[x_lo[:, None, :], e_hi[None, :, :]]
+            v10 = v_cur[x_hi[:, None, :], e_lo[None, :, :]]
+            v11 = v_cur[x_hi[:, None, :], e_hi[None, :, :]]
+            xw = x_w[:, None, :]
+            ew = e_w[None, :, :]
+            v_interp = (
+                (1.0 - xw) * (1.0 - ew) * v00
+                + (1.0 - xw) * ew * v01
+                + xw * (1.0 - ew) * v10
+                + xw * ew * v11
+            )
+            v_cont = v_interp @ ww  # (nx, ne)
+            r_exit = (1.0 - q_fail) * u_exit + q_fail * v_cont
+            v_cur = np.maximum(r_exit, v_cont)
+            v_cont_all[gi, ti] = v_cont.astype(np.float32)
+
+    return {
+        "gammas": np.asarray(gammas, dtype=float),
+        "taus": taus,
+        "xs": xs,
+        "eps_grid": eps_grid,
+        "v_cont": v_cont_all,
+        "q_fail": np.asarray([q_fail], dtype=float),
+        "slip_exit": np.asarray([slip_exit], dtype=float),
+        "fee_bps": np.asarray([fee_bps], dtype=float),
+    }
+
+
+def get_bellman_tables() -> dict:
+    if BELLMAN_PATH.is_file():
+        mtime = BELLMAN_PATH.stat().st_mtime
+        if _BELLMAN_CACHE["tables"] is not None and _BELLMAN_CACHE["mtime"] == mtime:
+            return _BELLMAN_CACHE["tables"]
+        with np.load(BELLMAN_PATH) as npz:
+            tables = {k: npz[k] for k in npz.files}
+        _BELLMAN_CACHE["mtime"] = mtime
+        _BELLMAN_CACHE["tables"] = tables
+        return tables
+    if _BELLMAN_CACHE["tables"] is None:
+        _BELLMAN_CACHE["tables"] = solve_bellman_tables()
+    return _BELLMAN_CACHE["tables"]
+
+
+def _interp_v_cont(tables: dict, gamma_eff: float, tau: float, x_val: float, eps_val: float) -> float:
+    gammas = tables["gammas"]
+    taus = tables["taus"]
+    xs = tables["xs"]
+    eps_grid = tables["eps_grid"]
+    v_cont = tables["v_cont"]
+
+    # Gamma interpolation
+    g = clamp(float(gamma_eff), float(gammas[0]), float(gammas[-1]))
+    gi = int(np.searchsorted(gammas, g, side="right")) - 1
+    gi = max(0, min(len(gammas) - 2, gi))
+    gw = (g - gammas[gi]) / max(1e-9, gammas[gi + 1] - gammas[gi])
+
+    # Tau nearest/linear
+    t = clamp(float(tau), float(taus[0]), float(taus[-1]))
+    ti = int(np.searchsorted(taus, t, side="right")) - 1
+    ti = max(0, min(len(taus) - 2, ti))
+    tw = (t - taus[ti]) / max(1e-9, taus[ti + 1] - taus[ti])
+
+    # X & eps bilinear
+    xv = clamp(float(x_val), float(xs[0]), float(xs[-1]))
+    xi = max(0, min(len(xs) - 2, int((xv - xs[0]) / (xs[1] - xs[0]))))
+    xw = clamp((xv - xs[xi]) / (xs[xi + 1] - xs[xi]), 0.0, 1.0)
+
+    ev = clamp(float(eps_val), float(eps_grid[0]), float(eps_grid[-1]))
+    ei = max(0, min(len(eps_grid) - 2, int((ev - eps_grid[0]) / (eps_grid[1] - eps_grid[0]))))
+    ew = clamp((ev - eps_grid[ei]) / (eps_grid[ei + 1] - eps_grid[ei]), 0.0, 1.0)
+
+    def _slice_2d(g_idx, t_idx):
+        arr = v_cont[g_idx, t_idx]
+        return float(
+            (1.0 - xw) * (1.0 - ew) * arr[xi, ei]
+            + (1.0 - xw) * ew * arr[xi, ei + 1]
+            + xw * (1.0 - ew) * arr[xi + 1, ei]
+            + xw * ew * arr[xi + 1, ei + 1]
+        )
+
+    v0 = (1.0 - tw) * _slice_2d(gi, ti) + tw * _slice_2d(gi, ti + 1)
+    v1 = (1.0 - tw) * _slice_2d(gi + 1, ti) + tw * _slice_2d(gi + 1, ti + 1)
+    return (1.0 - gw) * v0 + gw * v1
+
+
+def decide_x_strategy(context: dict, mode: str):
+    """Unified entry decision for X9(B0), X10(B1), X11(M1), X12(M2)."""
+    if not context.get("data_quality", {}).get("ready", True):
+        return None
+    p = context["params"]
+    remaining = context.get("remaining")
+    if not finite(remaining) or float(remaining) < float(p.get("min_remaining", 25.0)):
+        return None
+
+    fees = context.get("fees")
+    if fees is None:
+        return None
+
+    model = get_ensemble_model()
+    feats, bundle = extract_features(context, prior_df=model.prior_df)
+    if feats is None:
+        return None
+    if bundle["spread"] > float(p["max_spread"]) + 1e-9:
+        return None
+
+    acct = context.get("account") or {}
+    rem_risk = acct.get("daily_remaining_risk")
+    max_order = float(acct.get("max_order_usdt") or 5.0)
+    avail_cash = acct.get("available_cash")
+    safe_cap = min(max_order, float(avail_cash)) if finite(avail_cash) else max_order
+    if finite(rem_risk):
+        safe_cap = min(safe_cap, max(0.0, float(rem_risk) - float(p.get("daily_safety_buffer", 0.50))))
+    min_stake = float(p.get("min_stake", 1.0))
+    if safe_cap + 1e-9 < min_stake:
+        return None
+
+    if mode == "B0":
+        p_up = bundle["p_prior"]
+        p_down = 1.0 - p_up
+        p_std = 0.0
+    else:
+        pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=float(p.get("lcb_kappa", 0.50)))
+        p_up = pred["p_lcb_up"]
+        p_down = pred["p_lcb_down"]
+        p_std = pred["p_std"]
+
+    slip_buf = float(p.get("slippage_buffer", 0.01))
+    min_ev = float(p.get("min_ev", 0.040))
+    best = None
+    for side, p_side in (("up", p_up), ("down", p_down)):
+        ask = context.get(side + "_ask")
+        bid = context.get(side + "_bid")
+        ask_sz = context.get(side + "_ask_size")
+        if not finite(ask) or not finite(bid) or ask < bid:
+            continue
+        if not (p["min_entry_ask"] <= float(ask) <= p["max_entry_ask"]):
+            continue
+        if float(ask) - float(bid) > float(p["max_spread"]) + 1e-9:
+            continue
+        c_in = fees.break_even_probability(min(0.99, float(ask) + slip_buf))
+        if not finite(c_in) or c_in >= 1.0:
+            continue
+        ev = float(p_side) - float(c_in)
+        if ev < min_ev:
+            continue
+        if best is None or ev > best["ev"]:
+            best = {
+                "side": side,
+                "p_side": float(p_side),
+                "c_in": float(c_in),
+                "ev": ev,
+                "ask": float(ask),
+                "ask_sz": float(ask_sz) if finite(ask_sz) else None,
+            }
+
+    if best is None:
+        return None
+
+    if mode == "B0":
+        stake = round(min(float(p["stake"]), safe_cap), 2)
+    else:
+        kelly_f = best["ev"] / max(1e-6, 1.0 - best["c_in"])
+        raw_stake = float(p.get("kelly_fraction", 0.25)) * kelly_f * float(p.get("kelly_bankroll", 100.0))
+        stake = round(clamp(raw_stake, min_stake, min(float(p.get("max_stake", 5.0)), safe_cap)), 2)
+
+    if stake < min_stake:
+        return None
+    if best["ask_sz"] is not None and best["ask_sz"] * best["ask"] < 1.5 * stake:
+        return None
+
+    hold_flag = mode in ("B0", "B1")
+    return {
+        "side": best["side"],
+        "amount": stake,
+        "hold_to_settlement": hold_flag,
+        "reason": f"{mode}_{best['side']}_ev={best['ev']:.3f}_p={best['p_side']:.3f}",
+        "metadata": {
+            "mode": mode,
+            "entry_p": round(best["p_side"], 4),
+            "entry_ev": round(best["ev"], 4),
+            "entry_std": round(p_std, 4),
+            "c_in": round(best["c_in"], 4),
+        },
+    }
+
+
+def should_exit_bellman(context: dict, risk_averse: bool = False):
+    """Online O(1) Bellman optimal stopping controller for X11(M1) and X12(M2)."""
+    pos = context.get("position") or {}
+    side = pos.get("side")
+    if side not in ("up", "down"):
+        return None
+
+    remaining = context.get("remaining")
+    sell_bid = context.get(side + "_bid")
+    if not finite(remaining) or not finite(sell_bid) or float(sell_bid) <= 0.0:
+        return None
+
+    model = get_ensemble_model()
+    feats, bundle = extract_features(context, prior_df=model.prior_df)
+    if feats is None:
+        return None
+
+    pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=0.0)
+    p_side = pred["p_mean"] if side == "up" else (1.0 - pred["p_mean"])
+    p_side = clamp(p_side, 0.002, 0.998)
+    eps_now = clamp(float(sell_bid) - p_side, -0.25, 0.25)
+
+    tables = get_bellman_tables()
+    q_fail = float(tables["q_fail"][0])
+    slip_base = float(tables["slip_exit"][0])
+    fee_bps = context.get("fee_rate_bps")
+    fee_bps = float(fee_bps) if finite(fee_bps) else float(tables["fee_bps"][0])
+
+    # Dynamic momentum-adjusted lag slippage on exit
+    direction = 1.0 if side == "up" else -1.0
+    adv_mom = max(0.0, -float(feats["mom_3"]) * direction)
+    slip_dyn = slip_base + 0.004 * clamp(adv_mom, 0.0, 2.5)
+    b_net = clamp(float(sell_bid) - float(_fee_rate_vec(float(sell_bid), fee_bps)) - slip_dyn, 0.0, 1.0)
+
+    gamma_eff = 0.0
+    if risk_averse:
+        p = context["params"]
+        shares = float(pos.get("shares") or 1.0)
+        base_g = float(p.get("cara_gamma", 0.30))
+        acct = context.get("account") or {}
+        d_lim = acct.get("daily_loss_limit")
+        d_rem = acct.get("daily_remaining_risk")
+        risk_mult = (float(d_lim) / max(0.75, float(d_rem))) if (finite(d_lim) and finite(d_rem)) else 1.0
+        gamma_eff = clamp(shares * base_g * clamp(risk_mult, 1.0, 4.0), 0.0, float(tables["gammas"][-1]))
+
+    v_cont = _interp_v_cont(tables, gamma_eff, float(remaining), logit(p_side), eps_now)
+    u_exit = float(_cara_u(b_net, gamma_eff))
+    r_exit = (1.0 - q_fail) * u_exit + q_fail * v_cont
+
+    min_advantage = float(context["params"].get("bellman_min_advantage", 1e-4))
+    if r_exit > v_cont + min_advantage:
+        tag = "M2_bellman_cara_exit" if risk_averse else "M1_bellman_rn_exit"
+        return f"{tag}(b={b_net:.3f},p={p_side:.3f},eps={eps_now:+.3f})"
+    return None
