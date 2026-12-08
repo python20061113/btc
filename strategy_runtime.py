@@ -565,3 +565,52 @@ def filter_profiles(profiles, series_filter="全部系列", category_filter="全
                 continue
         out.append(p)
     return out
+
+
+def parse_optional_positive_float(raw, label="参数"):
+    """Parse an optional positive float; blank or None keeps strategy defaults."""
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = float(text)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}须为大于0的数字或留空") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"{label}须为大于0的数字或留空")
+    return val
+
+
+def apply_manual_tp_sl(profile, tp_override=None, stop_loss_override=None):
+    """Return a profile copy with optional software-level TP/SL overrides applied."""
+    out = dict(profile)
+    out.pop("_manual_tp", None)
+    out.pop("_manual_stop_loss", None)
+    if tp_override is not None:
+        val = float(tp_override)
+        out["tp"] = val
+        out["_manual_tp"] = val
+    if stop_loss_override is not None:
+        val = float(stop_loss_override)
+        out["stop_loss"] = val
+        out["_manual_stop_loss"] = val
+    return out
+
+
+def manual_tp_sl_exit(net_profit, tp_override=None, stop_loss_override=None):
+    """Evaluate software-level manual TP/SL override on net position profit (USDT)."""
+    if net_profit is None:
+        return None
+    try:
+        pnl = float(net_profit)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(pnl):
+        return None
+    if tp_override is not None and pnl >= float(tp_override):
+        return "manual_take_profit"
+    if stop_loss_override is not None and pnl <= -float(stop_loss_override):
+        return "manual_stop_loss"
+    return None

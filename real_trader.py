@@ -20,7 +20,8 @@ from datetime import datetime
 from pathlib import Path
 
 from live_simulator import API_BASE, LiveFeed, PaperSession, TZ, finite, levels
-from strategy_runtime import SERIES_ORDER, SERIES_LABELS, CATEGORY_ORDER, filter_profiles
+from strategy_runtime import (SERIES_ORDER, SERIES_LABELS, CATEGORY_ORDER, filter_profiles,
+                              parse_optional_positive_float, apply_manual_tp_sl)
 
 
 API_CREDENTIAL = "BTC5M/Predict/Mainnet/APIKey"
@@ -31,6 +32,8 @@ DEFAULTS = {
     "max_round_usdt": 5.0,
     "daily_loss_limit": 7.0,
     "slippage_bps": 100,
+    "tp_override": None,
+    "stop_loss_override": None,
 }
 
 
@@ -657,6 +660,25 @@ class RealTradingPanel:
         self.strategy_var = tk.StringVar()
         self.strategy_box = ttk.Combobox(left_pick, textvariable=self.strategy_var, state="readonly", width=34, height=10)
         self.strategy_box.pack(side="left", padx=(0, 8))
+        tpsl_row = tk.Frame(left_pick, bg=self.CARD);tpsl_row.pack(fill="x", pady=(5, 0))
+        self.label(tpsl_row, "自定义止盈(U)", size=9, color=self.MUTED, side="left")
+        _tp0 = self.config.get("tp_override")
+        _sl0 = self.config.get("stop_loss_override")
+        self.tp_override_var = tk.StringVar(value="" if _tp0 is None else ("%g" % float(_tp0)))
+        self.tp_override_entry = tk.Entry(tpsl_row, textvariable=self.tp_override_var, width=7, bg="#0b1322", fg=self.TEXT,
+                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
+                                          font=("Microsoft YaHei UI", 9))
+        self.tp_override_entry.pack(side="left", padx=(4, 8))
+        self.label(tpsl_row, "自定义止损(U)", size=9, color=self.MUTED, side="left")
+        self.sl_override_var = tk.StringVar(value="" if _sl0 is None else ("%g" % float(_sl0)))
+        self.sl_override_entry = tk.Entry(tpsl_row, textvariable=self.sl_override_var, width=7, bg="#0b1322", fg=self.TEXT,
+                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
+                                          font=("Microsoft YaHei UI", 9))
+        self.sl_override_entry.pack(side="left", padx=(4, 6))
+        self.clear_tpsl_btn = tk.Button(tpsl_row, text="清空", command=lambda: (self.tp_override_var.set(""), self.sl_override_var.set("")),
+                                        bg="#1e293b", fg=self.MUTED, font=("Microsoft YaHei UI", 8), relief="flat", cursor="hand2", padx=7, pady=2)
+        self.clear_tpsl_btn.pack(side="left")
+        self.label(tpsl_row, "留空=策略默认", size=8, color=self.MUTED, side="left", padx=(6, 0))
         for text, command in (("凭据设置", self.credentials_dialog), ("验证账户", self.test_connection),
                               ("检查授权", self.check_approvals), ("执行授权", self.execute_approvals)):
             ttk.Button(control, text=text, command=command).pack(side="left", padx=3)
@@ -695,9 +717,11 @@ class RealTradingPanel:
         self.update_risk_text()
 
     def update_risk_text(self):
-        self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n今日真实已实现 %+.4f U" %
+        tp_s = "默认" if self.config.get("tp_override") is None else ("%gU" % float(self.config["tp_override"]))
+        sl_s = "默认" if self.config.get("stop_loss_override") is None else ("%gU" % float(self.config["stop_loss_override"]))
+        self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n止盈/止损：止盈 %s｜止损 %s\n今日真实已实现 %+.4f U" %
             (self.config["max_order_usdt"], self.config["max_round_usdt"], self.config["daily_loss_limit"],
-             self.config["slippage_bps"] / 100, self.ledger.daily_pnl()))
+             self.config["slippage_bps"] / 100, tp_s, sl_s, self.ledger.daily_pnl()))
 
     def refresh_profiles(self):
         profiles = self.cb["profiles"]()
@@ -836,6 +860,15 @@ class RealTradingPanel:
         if self.running:return
         if not self.connected or not self.client:
             messagebox.showinfo("账户未验证", "请先完成凭据设置并点击“验证账户”。");return
+        try:
+            tp_ov = parse_optional_positive_float(self.tp_override_var.get() if hasattr(self, "tp_override_var") else "", "自定义止盈")
+            sl_ov = parse_optional_positive_float(self.sl_override_var.get() if hasattr(self, "sl_override_var") else "", "自定义止损")
+        except ValueError as error:
+            messagebox.showerror("止盈止损无效", str(error));return
+        self.config["tp_override"] = tp_ov
+        self.config["stop_loss_override"] = sl_ov
+        self.save_config()
+        self.update_risk_text()
         self.refresh_profiles();name=self.strategy_var.get()
         if not name:return
         if not self.approvals_ready:
@@ -843,9 +876,15 @@ class RealTradingPanel:
         state=self.client.sync_account();self.remote_balance=float(state["balance"])
         if state["open_orders"] or state["positions"]:
             messagebox.showerror("账户不是空仓", "检测到真实挂单或未结算持仓。为防止重复交易，当前版本拒绝启动，请先在Predict网页处理。") ;return
-        phrase=simpledialog.askstring("确认真实下单", "本次将使用真实资金。请输入：真实下单", show="●")
+        tpsl_note = ""
+        if tp_ov is not None or sl_ov is not None:
+            tpsl_note = "\n自定义覆盖：止盈 %s｜止损 %s" % ("策略默认" if tp_ov is None else f"{tp_ov:g}U", "策略默认" if sl_ov is None else f"{sl_ov:g}U")
+        phrase=simpledialog.askstring("确认真实下单", "本次将使用真实资金。%s\n请输入：真实下单" % tpsl_note, show="●")
         if phrase!="真实下单":return
         runtime=self.cb["runtime"](name)
+        runtime["profile"] = apply_manual_tp_sl(runtime["profile"], tp_ov, sl_ov)
+        runtime["settings"]["tp_override"] = tp_ov
+        runtime["settings"]["stop_loss_override"] = sl_ov
         # Keep strategy sizing and the paper state used for signal generation
         # bounded by the verified real balance rather than the simulator's
         # default 100 USDT account.
@@ -858,9 +897,15 @@ class RealTradingPanel:
         self.running=True;self.actual_positions.clear();self.round_spend.clear();self.last_market_state=None;self._market_issue_since=None;self._market_issue_reported=None;self._market_ever_ok=False
         self.strategy_box.configure(state="disabled")
         self.filter_series_box.configure(state="disabled");self.filter_category_box.configure(state="disabled")
+        if hasattr(self, "tp_override_entry"):
+            self.tp_override_entry.configure(state="disabled")
+            self.sl_override_entry.configure(state="disabled")
+            self.clear_tpsl_btn.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.status.set("真实小额运行中 · "+name)
         self.add_log("开始真实小额交易：%s" % name, category="lifecycle", strategy=name)
+        if tp_ov is not None or sl_ov is not None:
+            self.add_log("真实盘自定义止盈/止损：止盈 %s｜止损 %s" % ("策略默认" if tp_ov is None else f"{tp_ov:g}U", "策略默认" if sl_ov is None else f"{sl_ov:g}U"), category="lifecycle")
 
     def feed_emit(self, kind, text):
         self.messages.put(("feed", kind not in ("fatal", "warning"), (kind, text)))
@@ -873,6 +918,10 @@ class RealTradingPanel:
             feed=self.feed;self.feed=None;threading.Thread(target=feed.stop,daemon=True).start()
         self.strategy_box.configure(state="readonly")
         self.filter_series_box.configure(state="readonly");self.filter_category_box.configure(state="readonly")
+        if hasattr(self, "tp_override_entry"):
+            self.tp_override_entry.configure(state="normal")
+            self.sl_override_entry.configure(state="normal")
+            self.clear_tpsl_btn.configure(state="normal")
         self.start_btn.configure(state="normal");self.stop_btn.configure(state="disabled")
         self.warmup_announced = False
         if hasattr(self, "warmup_bar"):

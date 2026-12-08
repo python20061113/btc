@@ -22,7 +22,8 @@ from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundH
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
  build_account_context, build_spot_context,
- SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles)
+ SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles,
+ parse_optional_positive_float, apply_manual_tp_sl, manual_tp_sl_exit)
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, STRATEGY_TICK_OFFSET_MS,
  buy_fok, sell_fok, market_status_allows_trading)
 
@@ -840,6 +841,14 @@ class PaperSession:
         reason = None
         if self.safety:
             reason = self.safety.force_exit({"net_profit": pnl})
+        if reason is None:
+            man_tp = self.profile.get("_manual_tp")
+            if man_tp is None:
+                man_tp = self.settings.get("tp_override")
+            man_sl = self.profile.get("_manual_stop_loss")
+            if man_sl is None:
+                man_sl = self.settings.get("stop_loss_override")
+            reason = manual_tp_sl_exit(pnl, man_tp, man_sl)
         hold = bool(self.position.get("hold_to_settlement"))
         if reason is None and self.exit_rule and not hold:
             reference = snapshot["reference"]["price"] if snapshot.get("reference") else None
@@ -1057,6 +1066,23 @@ class LiveSimulationPanel:
         self.select_all_btn = tk.Button(picker_row, text="全选/选中筛选", command=self.select_all_strategies, bg="#1e293b", fg=self.TEXT,
                                         font=("Microsoft YaHei UI", 9, "bold"), relief="flat", cursor="hand2", padx=10, pady=5)
         self.select_all_btn.pack(side="left", padx=2)
+        tpsl_row = tk.Frame(left, bg=self.CARD);tpsl_row.pack(fill="x", anchor="w", pady=(6, 0))
+        self.label(tpsl_row, "自定义止盈(U)", size=9, color=self.MUTED, side="left")
+        self.tp_override_var = tk.StringVar(value="")
+        self.tp_override_entry = tk.Entry(tpsl_row, textvariable=self.tp_override_var, width=7, bg="#0b1322", fg=self.TEXT,
+                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
+                                          font=("Microsoft YaHei UI", 9))
+        self.tp_override_entry.pack(side="left", padx=(4, 10))
+        self.label(tpsl_row, "自定义止损(U)", size=9, color=self.MUTED, side="left")
+        self.sl_override_var = tk.StringVar(value="")
+        self.sl_override_entry = tk.Entry(tpsl_row, textvariable=self.sl_override_var, width=7, bg="#0b1322", fg=self.TEXT,
+                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
+                                          font=("Microsoft YaHei UI", 9))
+        self.sl_override_entry.pack(side="left", padx=(4, 8))
+        self.clear_tpsl_btn = tk.Button(tpsl_row, text="清空", command=lambda: (self.tp_override_var.set(""), self.sl_override_var.set("")),
+                                        bg="#1e293b", fg=self.MUTED, font=("Microsoft YaHei UI", 8), relief="flat", cursor="hand2", padx=7, pady=2)
+        self.clear_tpsl_btn.pack(side="left")
+        self.label(tpsl_row, "留空=策略默认", size=8, color=self.MUTED, side="left", padx=(8, 0))
         buttons = tk.Frame(control, bg=self.CARD);buttons.pack(side="right")
         self.start_btn = tk.Button(buttons, text="▶ 开始实时模拟", command=self.start, bg=self.GREEN, fg="#04140f", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=18, pady=9);self.start_btn.pack(side="left", padx=4)
         self.stop_btn = tk.Button(buttons, text="停止", command=self.stop, state="disabled", bg="#f59e0b", fg="#1a1104", font=("Microsoft YaHei UI", 11, "bold"), relief="flat", cursor="hand2", padx=14, pady=9);self.stop_btn.pack(side="left", padx=4)
@@ -1447,12 +1473,20 @@ class LiveSimulationPanel:
             self.filter_category_box.configure(state="disabled")
             self.multi_select_btn.configure(state="disabled")
             self.select_all_btn.configure(state="disabled")
+            if hasattr(self, "tp_override_entry"):
+                self.tp_override_entry.configure(state="disabled")
+                self.sl_override_entry.configure(state="disabled")
+                self.clear_tpsl_btn.configure(state="disabled")
         else:
             self.strategy_box.configure(state="readonly")
             self.filter_series_box.configure(state="readonly")
             self.filter_category_box.configure(state="readonly")
             self.multi_select_btn.configure(state="normal")
             self.select_all_btn.configure(state="normal")
+            if hasattr(self, "tp_override_entry"):
+                self.tp_override_entry.configure(state="normal")
+                self.sl_override_entry.configure(state="normal")
+                self.clear_tpsl_btn.configure(state="normal")
 
     def start(self):
         from tkinter import messagebox
@@ -1471,6 +1505,12 @@ class LiveSimulationPanel:
                 self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % next(iter(self.sessions)))
             self.add_log("继续实时模拟；原统计与缓存保留")
             return
+        try:
+            tp_ov = parse_optional_positive_float(self.tp_override_var.get() if hasattr(self, "tp_override_var") else "", "自定义止盈")
+            sl_ov = parse_optional_positive_float(self.sl_override_var.get() if hasattr(self, "sl_override_var") else "", "自定义止损")
+        except ValueError as exc:
+            messagebox.showerror("止盈止损无效", str(exc))
+            return
         # Use the strategy snapshot already loaded by the desktop application.
         self.refresh_profiles()
         available = list(self.strategy_box["values"])
@@ -1481,6 +1521,10 @@ class LiveSimulationPanel:
             messagebox.showinfo("选择策略", "请先选择至少一个策略")
             return
         runtimes = [self.cb["runtime"](n) for n in names]
+        for rt in runtimes:
+            rt["profile"] = apply_manual_tp_sl(rt["profile"], tp_ov, sl_ov)
+            rt["settings"]["tp_override"] = tp_ov
+            rt["settings"]["stop_loss_override"] = sl_ov
         lookback = max(
             max(rt["profile"]["trend_lookback"], rt["profile"]["lookback"], rt["profile"].get("stability_lookback_seconds", 0))
             for rt in runtimes
@@ -1520,6 +1564,13 @@ class LiveSimulationPanel:
             self.add_log("开始：" + names[0])
             self.add_log("今日风控账本：%+.4f U" % self.session.daily_realized)
         self.add_log("历史预热：%d条；不足时自动等待实时数据补齐" % len(preload))
+        if tp_ov is not None or sl_ov is not None:
+            parts = []
+            if tp_ov is not None:
+                parts.append("止盈 %gU" % tp_ov)
+            if sl_ov is not None:
+                parts.append("止损 %gU" % sl_ov)
+            self.add_log("已启用自定义止盈/止损：" + "｜".join(parts) + "（未填项沿用策略默认）")
 
     def stop(self):
         if not self.running:

@@ -31,7 +31,8 @@ from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundH
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
  build_account_context, build_spot_context,
- SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles)
+ SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles,
+ parse_optional_positive_float, apply_manual_tp_sl, manual_tp_sl_exit)
 
 ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
 TZ=timezone(timedelta(hours=8))
@@ -59,7 +60,7 @@ SAFETY_MODULE=None
 DEFAULTS={
  'database':str(default_data_root()/'BTC五分钟_当前长期数据.sqlite'),'output':'',
  'day':'','coverage_mode':'window','initial_cash':100.0,'latency_ms':1000,'signal_max_age_seconds':2,
- 'fee_bps_override':None,'beijing_hours':[],
+ 'fee_bps_override':None,'beijing_hours':[],'tp_override':None,'stop_loss_override':None,
  'profiles':[
   dict(name='01_开局情绪顺势',mode='open_bias',stake=2.0,entry_start=0,entry_end=20,
        lookback=30,min_speed=0.2,min_impulse=5,min_distance=0,trend_lookback=300,
@@ -106,6 +107,8 @@ def validate(c):
  if c['fee_bps_override'] is not None and not 0<=c['fee_bps_override']<=1000:raise ValueError('手续费bps须为null或0到1000')
  if c['beijing_hours'] and any(not isinstance(h,int) or not 0<=h<=23 for h in c['beijing_hours']):raise ValueError('时段须为0到23的整数数组')
  if c.get('coverage_mode','strict') not in ('strict','window'):raise ValueError('完整性模式错误')
+ if c.get('tp_override') is not None and (not finite(c['tp_override']) or float(c['tp_override'])<=0):raise ValueError('自定义止盈须为大于0的数字或null')
+ if c.get('stop_loss_override') is not None and (not finite(c['stop_loss_override']) or float(c['stop_loss_override'])<=0):raise ValueError('自定义止损须为大于0的数字或null')
  if not c['profiles']:raise ValueError('至少保留一个策略版本')
  names=set()
  for p in c['profiles']:
@@ -458,6 +461,10 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if value is None:return None,'insufficient_sell_depth'
    total+=value
   return total,'ok'
+ man_tp=p.get('_manual_tp')
+ if man_tp is None:man_tp=c.get('tp_override')
+ man_sl=p.get('_manual_stop_loss')
+ if man_sl is None:man_sl=c.get('stop_loss_override')
  processed_strategy_seconds=set()
  for recorded_sample in rows:
   if checkpoint:checkpoint()
@@ -515,6 +522,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if mark is not None:
     mark_pnl=proceeds+mark-cost;trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=mark,total_net_pnl=mark_pnl))
     forced=safety_exit(c,mark_pnl)
+    if not forced:forced=manual_tp_sl_exit(mark_pnl,man_tp,man_sl)
     if forced:
      realized,why=liquidate(ms+lat)
      if realized is None:result['reason']='safety_exit_unavailable:'+why;gap=True;break
@@ -532,7 +540,9 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=value,total_net_pnl=pnl))
   exit_plugin=STRATEGY_EXITS.get(p['name'])
   forced=safety_exit(c,pnl)
+  man_exit=manual_tp_sl_exit(pnl,man_tp,man_sl)
   if forced:trigger=forced
+  elif man_exit:trigger=man_exit
   elif exit_plugin:
    position_context={'side':next(iter(positions)) if positions else None,'cost':cost,'shares':sum(positions.values()),'entry_elapsed':entry_elapsed,'net_profit':pnl,'peak_net_profit':peak_pnl,'drawdown_from_peak':peak_pnl-pnl if peak_pnl is not None else 0.,'age_seconds':(ms-entry_ms)/1000,'hold_to_settlement':False,'metadata':(entry_plan or {}).get('metadata',{})}
    exit_reference=h.ref(ms);exit_distance=exit_reference-r['target'] if exit_reference is not None and r['target'] is not None else None
@@ -780,7 +790,8 @@ def run_backtest(c,progress=lambda s:None,control=None):
 
 def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
- settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window';return settings
+ settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
+ settings.setdefault('tp_override',None);settings.setdefault('stop_loss_override',None);return settings
 
 
 def selftest():
@@ -873,7 +884,7 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--tp');p.add_argument('--stop-loss');p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
  if a.real_package_selftest_output:
   result={'ok':False}
   try:
@@ -899,6 +910,10 @@ def main():
  if a.db:c['database']=a.db
  if a.output:c['output']=a.output
  if a.day:c['day']=a.day
+ if a.tp is not None:c['tp_override']=parse_optional_positive_float(a.tp,'自定义止盈')
+ if a.stop_loss is not None:c['stop_loss_override']=parse_optional_positive_float(a.stop_loss,'自定义止损')
+ if c.get('tp_override') is not None or c.get('stop_loss_override') is not None:
+  c['profiles']=[apply_manual_tp_sl(prof,c.get('tp_override'),c.get('stop_loss_override')) for prof in c['profiles']]
  sums,out=run_backtest(c,print)
  for r in sums:print(r['strategy'],'已知净收益=',round(r['known_net_profit'],4) if r['known_net_profit'] is not None else '未回测','有效局=',r['closed_rounds'],'不确定局=',r['uncertain_rounds'])
  print('结果文件夹:',out)
@@ -970,6 +985,8 @@ class DesktopApp:
   if not saved_folder or not Path(saved_folder).expanduser().is_dir():
    saved_folder=default_strategy_folder()
   self.strategy_folder=tk.StringVar(value=saved_folder)
+  self.tp_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('tp_override')))
+  self.sl_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('stop_loss_override')))
   self.backtest_range_start=tk.StringVar(value=self.settings.get('backtest_range_start',''))
   self.backtest_range_end=tk.StringVar(value=self.settings.get('backtest_range_end',''))
   self.bt_start_date=tk.StringVar();self.bt_start_hour=tk.StringVar();self.bt_start_minute=tk.StringVar()
@@ -1066,6 +1083,13 @@ class DesktopApp:
   folder_bar=ttk.Frame(card2_wrap,style='Card.TFrame');folder_bar.pack(fill='x')
   ttk.Label(folder_bar,text='策略目录',style='Muted.TLabel').pack(side='left');ttk.Label(folder_bar,textvariable=self.strategy_folder,style='Card.TLabel').pack(side='left',padx=8)
   ttk.Button(folder_bar,text='选择文件夹',command=self.choose_strategy_folder).pack(side='left',padx=4);ttk.Button(folder_bar,text='重新读取策略文件',command=self.reload_strategies).pack(side='left',padx=2)
+  tpsl_bar=ttk.Frame(card2_wrap,style='Card.TFrame');tpsl_bar.pack(fill='x',pady=(6,0))
+  ttk.Label(tpsl_bar,text='自定义止盈(U)',style='Muted.TLabel').pack(side='left')
+  self.tp_override_entry=ttk.Entry(tpsl_bar,textvariable=self.tp_override_var,width=8);self.tp_override_entry.pack(side='left',padx=(6,12))
+  ttk.Label(tpsl_bar,text='自定义止损(U)',style='Muted.TLabel').pack(side='left')
+  self.sl_override_entry=ttk.Entry(tpsl_bar,textvariable=self.sl_override_var,width=8);self.sl_override_entry.pack(side='left',padx=(6,10))
+  ttk.Button(tpsl_bar,text='清空默认',command=lambda:(self.tp_override_var.set(''),self.sl_override_var.set(''))).pack(side='left',padx=2)
+  ttk.Label(tpsl_bar,text='留空 = 沿用策略默认（按整仓手续费后净利润计）',style='Muted.TLabel').pack(side='left',padx=8)
 
   # Metrics Banner + Legend
   metrics_bar=tk.Frame(outer,bg='#f8fafc',highlightthickness=1,highlightbackground='#cbd5e1');metrics_bar.pack(fill='x',pady=(0,6))
@@ -1421,6 +1445,10 @@ class DesktopApp:
   starts=self.backtest_start_values;ends=self.backtest_end_values
   self.set_boundary_selection('start',starts[0] if starts else '');self.set_boundary_selection('end',ends[-1] if ends else '');self.apply_backtest_range()
 
+ @staticmethod
+ def _fmt_opt(val):
+  return '' if val is None else ('%g'%float(val))
+
  def key(self,p):return (self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(p,sort_keys=True))
 
  def coverage_rows(self,result):
@@ -1729,11 +1757,17 @@ class DesktopApp:
   if self.dataset['kind']!='sqlite':messagebox.showinfo('缺少完整盘口','CSV可以看曲线；策略模拟需要采集器保存的SQLite数据库。');return
   try:range_start,range_end=self.parse_backtest_range()
   except ValueError as error:messagebox.showerror('回测时间段无效',str(error));return
+  try:
+   tp_ov=parse_optional_positive_float(self.tp_override_var.get(),'自定义止盈')
+   sl_ov=parse_optional_positive_float(self.sl_override_var.get(),'自定义止损')
+  except ValueError as error:messagebox.showerror('止盈止损无效',str(error));return
+  self.settings['tp_override']=tp_ov;self.settings['stop_loss_override']=sl_ov
   self.settings['backtest_range_start']=self.backtest_range_start.get().strip();self.settings['backtest_range_end']=self.backtest_range_end.get().strip();self.save_settings()
   if not self.reload_strategies():return
   selected=set(self.selected_backtest_names())
   if not selected:messagebox.showinfo('未选择策略','请先在“策略”窗口中至少勾选一个策略。');return
-  c=copy.deepcopy(self.settings);profiles=[p for p in c['profiles'] if p['name'] in selected];c['profiles']=profiles
+  c=copy.deepcopy(self.settings);profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in c['profiles'] if p['name'] in selected];c['profiles']=profiles
+  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov
   c.update(database=self.dataset['path'],output=str(Path(self.dataset['path']).parent/'simulation_results'),day='',beijing_hours=[],coverage_mode='window')
   if range_start is None:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
@@ -1746,7 +1780,11 @@ class DesktopApp:
   self.backtest_cancel_event=cancel_event;self.backtest_pause_event=pause_event
   self.pause_backtest_button.configure(state='normal',text='暂停回测')
   range_label='全部时间' if range_start is None else '%s 至 %s'%(self.backtest_range_start.get(),self.backtest_range_end.get())
-  self.set_progress('determinate','正在回测 %s 个策略｜%s｜仅纳入完整五分钟局…'%(len(profiles),range_label),2)
+  tpsl_parts=[]
+  if tp_ov is not None:tpsl_parts.append('止盈 %gU'%tp_ov)
+  if sl_ov is not None:tpsl_parts.append('止损 %gU'%sl_ov)
+  tpsl_tag=('｜自定义'+' '.join(tpsl_parts)) if tpsl_parts else ''
+  self.set_progress('determinate','正在回测 %s 个策略｜%s%s｜仅纳入完整五分钟局…'%(len(profiles),range_label,tpsl_tag),2)
   def worker():
    try:
     summary,out=run_backtest(c,lambda msg:self.events.put(('backtest_progress',(task_id,msg))),control)

@@ -11,11 +11,11 @@
 前往本仓库右侧 **[Releases](https://github.com/python20061113/btc/releases)** 下载最新打包好的 **`BTC模拟器.exe`**，双击即可运行。
 
 ### 方式二：从源码运行（Python 3.11+）
-1. 克隆仓库并安装依赖（`websocket-client`、真金盘另需 `predict-sdk` / `eth-account`）：
+1. 克隆仓库并安装基础依赖（`numpy`、`scipy`、`websocket-client`；离线训练 `LGBM` 系列可选装 `lightgbm`，真金盘另需 `predict-sdk`、`pywin32`）：
    ```bash
    git clone https://github.com/python20061113/btc.git
    cd btc
-   pip install websocket-client
+   pip install numpy scipy websocket-client
    ```
 2. （可选）如需使用**实时模拟盘**，将 `config.example.py` 复制为 `config.py`，填入你的 Predict.fun API Key（或设置系统环境变量 `PREDICT_API_KEY`）。
 3. 启动主程序：
@@ -36,9 +36,10 @@
 2. **定位视图与回测区间**：
    - **显示范围**：支持「全部时间」「单日」「单局五分钟」切换；滚轮缩放、左键拖动、双击行情可直达对应 5 分钟局。
    - **回测区间**：可精确到 `日 / 时 / 5分钟` 框选回测时间段，也可一键「使用当前显示范围」或「全部数据」。
-3. **选择策略并回测**：
+3. **选择策略与可选自定义止盈止损**：
    - 确认「策略目录」指向 `有效策略/`，点击「重新读取策略文件」刷新列表；
-   - 点击「选择策略」弹窗勾选单个或多个策略，点击蓝色 **`▶ 回测所选策略`** 开始回测；
+   - 点击「选择策略」弹窗可按系列/类型筛选并勾选单个或多个策略，点击蓝色 **`▶ 回测所选策略`** 开始回测；
+   - （可选）**自定义止盈(U) / 自定义止损(U)**：默认留空（100% 沿用各策略自身逻辑）；填写正数后按整仓卖出手续费后净利润（USDT）强制覆盖所有策略（含持有到期与自定义退出策略），点「清空默认」即可恢复；`--headless` 命令行回测同样支持 `--tp` 与 `--stop-loss` 参数；
    - 底部常驻实时进度条与状态提示；回测完成后自动跳转「收益汇总」查看净利、胜率、最大回撤、是否触及单日风控线，并可在「成交明细」与「行情曲线」中逐笔核对买卖点。
 
 ---
@@ -46,7 +47,9 @@
 ### 2️⃣ 实时模拟盘（纸面实盘 · 不发送真实订单）
 连接 Predict.fun 实时盘口 + Chainlink 预言机 + 币安现货 WebSocket，在真实延迟（默认 `1000ms`）与 FOK 深度撮合规则下做零风险纸面验证：
 1. **配置行情 Key**：在本地 `config.py` 中填写 `PREDICT_API_KEY`（或设置环境变量 `PREDICT_API_KEY`）。
-2. **选择策略并启动**：在下拉框选择要测试的唯一策略，点击 **`▶ 开始实时模拟`**。
+2. **选择策略（支持多模型同盘）与自定义止盈止损**：
+   - 可按系列（`X / Y / Z / W / LGBM / 旧系列`）和策略类型筛选，既可单选也可点「多选策略」或「全选/选中筛选」开启多模型同盘实时排行对比，点击 **`▶ 开始实时模拟`**；
+   - （可选）**自定义止盈(U) / 自定义止损(U)**：默认留空沿用策略默认逻辑，填正数后按整仓净利润覆盖所有选中策略（运行期间自动锁定防止误触）。
 3. **热拼接预热与 3 分钟实时曲线**：
    - 启动后顶部会显示**实时预热进度条**：实时流先行采集，同时后台每 5 秒检测本地历史库最新时间，一旦重合即自动无缝补齐过去 1 小时连续历史；满足策略自身所需窗口后进度条变绿并播报 **`✓ 数据已完整对接`**，策略正式开始运行。
    - 左侧实时曲线固定保留并绘制最近 **180 秒（3 分钟）** 的 Chainlink 参考价（绿）与币安现货价（灰）。
@@ -66,7 +69,8 @@
    - 点击 **「验证账户」**：校验签名、JWT、实时余额、当前挂单与未结算持仓；
    - 点击 **「检查授权」**（若提示缺失则点击「执行授权」完成链上交易授权）。
 3. **启动与运行机制**：
-   - 下拉框选择策略 → 点击 **`▶ 开始真实交易`** → 按提示二次输入 `真实下单` 确认启动；
+   - 支持按系列/类型筛选并选择策略；（可选）在「自定义止盈(U) / 自定义止损(U)」填入正数覆盖整仓止盈止损（留空=策略默认，实时显示于左侧硬风控栏并在二次输入 `真实下单` 时提示）；
+   - 点击 **`▶ 开始真实交易`** → 按提示二次输入 `真实下单` 确认启动；
    - 预热进度条满格变绿显示 **`✓ 数据已完整对接`** 后自动开始交易（真金盘内部自动关闭人为模拟延迟 `latency_ms=0`，信号触发即刻发单）；
    - **实盘容错保护**：
      - 卖出前自动查询 `/positions` 实际链上净份额，防止扣费尾差导致超卖报错；
@@ -79,18 +83,42 @@
 
 ---
 
+## 🤖 LGBM1~LGBM4 策略系列与离线训练
+
+仓库内置 **LGBM 系列**（按系列筛选可见，共 4 个消融策略，与 `X / Y / Z / W / 旧系列` 并列）：
+- `LGBM1_先验纯持有_B0基线`：Student-t 现货去偏解析先验 + 固定下单 + 持有结算
+- `LGBM2_残差纯持有_B1基线`：方案 B 浅树强正则残差 GBDT（`max_depth=2, num_leaves=4, reg_lambda=30`、9 维核心特征、局级等权采样）+ 全局 Platt-Tau 参数化校准 + LCB + 0.25 凯利
+- `LGBM3_Bellman风险中性_M1`：`LGBM2` 定价 + 风险中性有限期 3D Bellman 最优停时提前退出
+- `LGBM4_Bellman风险厌恶_M2`：`LGBM2` 定价 + 日内亏损预算耦合 CARA Bellman 最优停时
+
+**跨机运行与重训：**
+1. 在其他电脑运行 `LGBM1~LGBM4` 时，需将以下文件置于同一策略文件夹下：4 个 `LGBM*.py`、共享核心 `有效策略/_x9_x12_core.py`，以及预训练产物目录 `有效策略/_x9_x12_artifacts/`（含 `lgbm_ensemble.json` 与 `bellman_v_table.npz`）。
+2. 使用自己的采集数据离线重训（默认仅需 `numpy` + `scipy`，可选装 `lightgbm` 加速；自动启用滚动 `6d→2d→1d` Purged Walk-Forward、按局 Block Bootstrap 95% 置信区间，以及概率端 `BSS_vs_mid > 0` 前置闸门）：
+   ```bash
+   # 使用多日 SQLite 历史库训练（推荐）
+   python train_x9_x12_models.py --db "E:\预测数据\BTC五分钟_当前长期数据.sqlite"
+
+   # 使用 live_arena_runner 录盘目录训练（可加 --force-bellman-eval 强制查看诊断表）
+   python train_x9_x12_models.py --arena-dir "arena_runs/3h_20261208"
+   ```
+   产物自动写入 `有效策略/_x9_x12_artifacts/`，运行中策略按文件修改时间自动热加载。
+
+---
+
 ## 📁 目录结构
 
 ```text
 ├── btc_simulator_gui.py    # 主程序入口 & 历史模拟盘 GUI / 回测引擎
-├── live_simulator.py       # 实时模拟盘 UI & PaperSession 实时撮合引擎
+├── live_simulator.py       # 实时模拟盘 UI & PaperSession 多模型实时撮合引擎
 ├── real_trader.py          # 真实交易盘 UI、凭据加密存储与 Predict API 客户端
-├── strategy_runtime.py     # Strategy API v3 因果视图与账户风控快照
+├── strategy_runtime.py     # Strategy API v3 因果视图、系列分类与自定义止盈止损工具
 ├── execution_model.py      # FOK 盘口深度撮合与手续费模型
 ├── safety.py               # 全局硬风控规则（单笔/单局/单日上限、allow_flip/allow_reentry 总开关）
+├── train_x9_x12_models.py  # LGBM1~LGBM4 离线滚动 Purged Walk-Forward 训练与 Bellman 求解器
+├── live_arena_runner.py    # 多模型无头实盘同测与录盘对比工具
 ├── build_exe.bat           # PyInstaller 单文件 EXE 打包脚本
 ├── config.example.py       # 实时模拟盘 API Key 配置模板
-├── 有效策略/               # 当前启用策略目录 & _STRATEGY_API.md 策略编写规范
+├── 有效策略/               # 当前启用策略目录（含 _x9_x12_core.py / _x9_x12_artifacts/ / _STRATEGY_API.md）
 └── 旧策略/                 # 历史归档策略
 ```
 
