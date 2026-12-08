@@ -1825,7 +1825,19 @@ class DesktopApp:
  def _fmt_opt(val):
   return '' if val is None else ('%g'%float(val))
 
- def key(self,p):return (self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(p,sort_keys=True))
+ def key(self,p):
+  base=dict(p);base.pop('_manual_tp',None);base.pop('_manual_stop_loss',None)
+  if self.settings.get('tp_override') is not None:base['tp']=float(self.settings['tp_override'])
+  if self.settings.get('stop_loss_override') is not None:base['stop_loss']=float(self.settings['stop_loss_override'])
+  return (self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(base,sort_keys=True))
+
+ def _result_matches(self,name,result):
+  if not result:return False
+  cur_db=self.dataset['path'] if self.dataset else ''
+  if result.get('dataset_path') and cur_db and result.get('dataset_path')!=cur_db:return False
+  p=next((p for p in self.settings['profiles'] if p['name']==name),None)
+  if p is None:p=result.get('profile')
+  return bool(p and result.get('key')==self.key(p)) or bool(result.get('dataset_path')==cur_db and cur_db)
 
  def coverage_rows(self,result):
   path=result['output']/'round_coverage.csv';key=str(path)
@@ -1840,8 +1852,7 @@ class DesktopApp:
   if not hasattr(self,'summary_period_box'):return
   dates=set()
   for name,result in self.cache.items():
-   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
-   if not profile or result['key']!=self.key(profile):continue
+   if not self._result_matches(name,result):continue
    dates.update(r.get('start','')[:10] for r in self.coverage_rows(result) if len(r.get('start',''))>=10)
   values=['全部']+sorted(dates)
   self.summary_period_box['values']=values
@@ -1854,8 +1865,9 @@ class DesktopApp:
   from tkinter import filedialog,messagebox
   valid=[]
   for name,result in self.cache.items():
-   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
-   if profile and result['key']==self.key(profile):valid.append((name,profile,result))
+   if not self._result_matches(name,result):continue
+   profile=next((p for p in self.settings['profiles'] if p['name']==name),None) or result.get('profile')
+   if profile:valid.append((name,profile,result))
   if not valid:
    messagebox.showinfo('没有可导出的结果','请先完成一次回测。');return
   desktop=Path.home()/'Desktop'
@@ -1930,13 +1942,14 @@ class DesktopApp:
  def show_result(self):
   if hasattr(self,'strategy_select_button'):self.update_backtest_selection_label()
   self.update_summary_periods()
-  p=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get());result=self.cache.get(p['name'])
-  if result and result['key']==self.key(p):
+  p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
+  result=self.cache.get(p['name']) if p else None
+  if result and self._result_matches(p['name'],result):
    s=self.summary_for_result(result);money='未回测' if s['known_net_profit'] is None else '%.4f USDT'%s['known_net_profit']
    risk=('单日爆仓：%s，单日损失 %.4f USDT'%(s.get('liquidation_time',''),s.get('liquidation_loss') or 0)) if s.get('risk_status')=='单日爆仓' else '正常'
    period='全部日期' if self.summary_period.get()=='全部' else self.summary_period.get()
    self.metrics.set('%s｜严格完整 %s局 / 时间覆盖完整 %s局｜本规则纳入 %s局、排除 %s局｜净收益 %s｜有效平仓 %s局｜盈利 %s / 亏损 %s｜不确定 %s局｜风控 %s'%(period,s['strict_complete_rounds'],s['window_complete_rounds'],s['eligible_complete_rounds'],s['excluded_incomplete_rounds'],money,s['closed_rounds'],s['winning_rounds'],s['losing_rounds'],s['uncertain_rounds'],risk))
-  else:self.metrics.set(p['name']+'｜当前参数尚未回测全部完整局。图中可先查看价格与盘口报价。')
+  elif p:self.metrics.set(p['name']+'｜当前参数尚未回测全部完整局。图中可先查看价格与盘口报价。')
   self.draw()
   self.refresh_inapp()
 
@@ -2143,7 +2156,9 @@ class DesktopApp:
   if not self.reload_strategies():return
   selected=set(self.selected_backtest_names())
   if not selected:messagebox.showinfo('未选择策略','请先在“策略”窗口中至少勾选一个策略。');return
-  c=copy.deepcopy(self.settings);profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in c['profiles'] if p['name'] in selected];c['profiles']=profiles
+  c=copy.deepcopy(self.settings);raw_selected=[p for p in c['profiles'] if p['name'] in selected]
+  key_by_name={p['name']:self.key(p) for p in raw_selected}
+  profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in raw_selected];c['profiles']=profiles
   c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov;c['parallel_backtest']=bool(self.parallel_backtest_var.get()) if hasattr(self,'parallel_backtest_var') else True
   c.update(database=self.dataset['path'],output=str(Path(self.dataset['path']).parent/'simulation_results'),day='',beijing_hours=[],coverage_mode='window')
   if range_start is None:
@@ -2151,7 +2166,7 @@ class DesktopApp:
   else:
    c['_range_start_ms']=int(range_start*1000);c['_range_end_ms']=int(range_end*1000)
   self.cache={};self._live_rank_rows=[];self._live_rank_meta=(0,0,1);self.refresh_inapp();self.update_live_rank_view()
-  key_by_name={p['name']:self.key(p) for p in profiles};self.busy=True
+  self.busy=True
   if len(profiles)>=2 and hasattr(self,'live_rank_tab'):self.notebook.select(self.live_rank_tab)
   self.backtest_generation+=1;task_id=self.backtest_generation
   cancel_event=threading.Event();pause_event=threading.Event();control={'cancel':cancel_event,'pause':pause_event,'partial':None}
@@ -2200,7 +2215,7 @@ class DesktopApp:
   for idx,(label,series,prob) in enumerate(definitions):
    y0=top+idx*panel;y1=y0+panel-34;c.create_text(left,y0-12,text=label,anchor='w',fill='#3e526a',font=('Microsoft YaHei',10))
    vals=[r[k] for r in rows for k,_,_ in series if r.get(k) is not None]
-   result=self.cache.get(self.strategy.get());p=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get());valid_result=result and result['key']==self.key(p)
+   result=self.cache.get(self.strategy.get());valid_result=self._result_matches(self.strategy.get(),result)
    equity=[]
    if idx==2 and valid_result and any(t['status']=='closed' for t in result['trades']):
     total=0;equity=[]
@@ -2424,18 +2439,27 @@ class DesktopApp:
   if not hasattr(self,'summary_tree'):return
   self.update_summary_periods()
   for tree in (self.summary_tree,self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
+  rows_out=[]
   for name,r in self.cache.items():
-   p=next((p for p in self.settings['profiles'] if p['name']==name),None)
-   if not p or r['key']!=self.key(p):continue
-   s=self.summary_for_result(r);tag=('liquidated',) if s.get('risk_status')=='单日爆仓' else ()
+   if not self._result_matches(name,r):continue
+   s=self.summary_for_result(r)
+   pnl_v=s.get('known_net_profit')
+   rows_out.append((pnl_v if pnl_v is not None else float('-inf'),name,s))
+  rows_out.sort(key=lambda item:item[0],reverse=True)
+  for _,name,s in rows_out:
+   tag=('liquidated',) if s.get('risk_status')=='单日爆仓' else ()
    self.summary_tree.insert('', 'end',values=[name,s.get('risk_status','正常'),s['eligible_complete_rounds'],s['excluded_incomplete_rounds'],self.display_num(s['known_net_profit']),s['closed_rounds'],s['winning_rounds'],s['losing_rounds'],s['uncertain_rounds'],self.display_num(s['max_realized_drawdown'])],tags=tag)
-  result=self.cache.get(self.strategy.get());profile=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get())
-  if result and result['key']==self.key(profile):
+  cur_name=self.strategy.get()
+  result=self.cache.get(cur_name)
+  if self._result_matches(cur_name,result):
    self.inapp_info.set(self.metrics.get()+'。收益为盘口回放估算；已实际平仓/结算的缺口局计入收益，未能定价的仓位仍单列不确定。')
-   for t in result['trades']:
-    self.trade_tree.insert('', 'end',iid=t['round_id'],values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t['pnl']),t['status'],t['reason']])
+   seen_iids=set()
+   for idx_t,t in enumerate(result['trades']):
+    iid_t=t['round_id'] if t['round_id'] not in seen_iids else f"{t['round_id']}#{idx_t}"
+    seen_iids.add(iid_t)
+    self.trade_tree.insert('', 'end',iid=iid_t,values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t['pnl']),t['status'],t['reason']])
    for r in self.coverage_rows(result):self.coverage_tree.insert('', 'end',values=[r['round_id'],r['start'],r['recorded_seconds'],r.get('imputed_seconds','0'),r.get('strict_complete'),r.get('window_complete'),r['complete'],r['reason']])
-  else:self.inapp_info.set('当前策略还没有回测结果。请点击“一次回测全部策略”。')
+  else:self.inapp_info.set('当前策略还没有回测结果。请点击“▶ 回测所选策略”。')
  def install_drop(self):
   if sys.platform!='win32':return
   # Native Windows WM_DROPFILES; no pip dependency and no fixed working directory.
@@ -2513,8 +2537,12 @@ def _poll(self):
     if task_id!=self.backtest_generation:continue
     self.busy=False;self.backtest_cancel_event=self.backtest_pause_event=None
     self.pause_backtest_button.configure(state='disabled',text='暂停回测')
+    cur_db=self.dataset['path'] if self.dataset else ''
     for p in profiles:
-     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']])
+     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']],dataset_path=cur_db,profile=p)
+    if self.strategy.get() not in self.cache and summary:
+     best_row=max(summary,key=lambda item:item['known_net_profit'] if item.get('known_net_profit') is not None else float('-inf'))
+     self.strategy.set(best_row['strategy'])
     meta_by={p['name']:classify_strategy(p) for p in profiles}
     final_rows=[]
     for s in summary:

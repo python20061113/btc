@@ -562,6 +562,424 @@ def _convert_lgb_tree(lgb_node: dict, feat_map: dict, nodes: list):
     return node_id
 
 
+def _prepare_bagged_batch(
+    round_lists: list[list[dict]],
+    feat_names: list[str],
+    prior_df: float,
+    base_mode: str,
+    rng: np.random.Generator,
+    frames_per_round: int,
+):
+    sub_samples = []
+    sub_weights = []
+    for rows in round_lists:
+        if frames_per_round > 0 and len(rows) > frames_per_round:
+            chosen = rng.choice(len(rows), size=frames_per_round, replace=False)
+            picked = [rows[int(i)] for i in sorted(chosen)]
+        else:
+            picked = rows
+        w_round = 1.0 / max(1, len(picked))
+        sub_samples.extend(picked)
+        sub_weights.extend([w_round] * len(picked))
+    X = np.array([[float(s["feats"][fn]) for fn in feat_names] for s in sub_samples], dtype=float)
+    y = np.array([s["y"] for s in sub_samples], dtype=float)
+    if base_mode == "mid":
+        p_base = np.clip(np.array([float(s["p_mid"]) for s in sub_samples], dtype=float), 0.002, 0.998)
+    else:
+        p_base = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in sub_samples]), 0.002, 0.998)
+    init_score = np.log(p_base / (1.0 - p_base))
+    return X, y, np.asarray(sub_weights, dtype=float), init_score
+
+
+def _fit_oblivious_numpy_tree(
+    X: np.ndarray,
+    g: np.ndarray,
+    h: np.ndarray,
+    w: np.ndarray,
+    feat_sub: list[int],
+    max_depth: int = 3,
+    min_child_weight: float = 12.0,
+    reg_lambda: float = 30.0,
+    min_gain: float = 1e-3,
+) -> dict:
+    wg = w * g
+    wh = w * h
+    leaf_ids = np.zeros(len(X), dtype=int)
+    splits = []
+    for depth in range(int(max_depth)):
+        n_cur = 1 << depth
+        g_cur = np.bincount(leaf_ids, weights=wg, minlength=n_cur)
+        h_cur = np.bincount(leaf_ids, weights=wh, minlength=n_cur)
+        parent_score = float(np.sum((g_cur * g_cur) / (h_cur + reg_lambda)))
+        best_gain = float(min_gain)
+        best_split = None
+        for fi in feat_sub:
+            col = X[:, fi]
+            if float(np.max(col) - np.min(col)) <= 1e-9:
+                continue
+            qs = np.unique(np.quantile(col, [0.15, 0.30, 0.50, 0.70, 0.85]))
+            for thr in qs:
+                right_b = (col > float(thr)).astype(int)
+                new_ids = leaf_ids | (right_b << depth)
+                g_new = np.bincount(new_ids, weights=wg, minlength=n_cur * 2)
+                h_new = np.bincount(new_ids, weights=wh, minlength=n_cur * 2)
+                w_new = np.bincount(new_ids, weights=w, minlength=n_cur * 2)
+                w_pairs = w_new.reshape(n_cur, 2)
+                active_ok = True
+                for li in range(n_cur):
+                    if (w_pairs[li, 0] + w_pairs[li, 1]) > 1e-9 and (w_pairs[li, 0] < min_child_weight or w_pairs[li, 1] < min_child_weight):
+                        active_ok = False
+                        break
+                if not active_ok:
+                    continue
+                gain = 0.5 * (float(np.sum((g_new * g_new) / (h_new + reg_lambda))) - parent_score)
+                if gain > best_gain:
+                    best_gain = gain
+                    best_split = (int(fi), float(thr))
+        if best_split is None:
+            break
+        fi, thr = best_split
+        splits.append([fi, round(thr, 6)])
+        leaf_ids = leaf_ids | (((X[:, fi] > thr).astype(int)) << depth)
+
+    n_leaves = 1 << len(splits)
+    g_fin = np.bincount(leaf_ids, weights=wg, minlength=n_leaves)
+    h_fin = np.bincount(leaf_ids, weights=wh, minlength=n_leaves)
+    leaves = [round(float(np.clip(-g_fin[i] / (h_fin[i] + reg_lambda), -0.8, 0.8)), 6) for i in range(n_leaves)]
+    return {"kind": "oblivious", "splits": splits, "leaves": leaves}
+
+
+def _train_catboost_ensemble(
+    train_samples: list[dict],
+    prior_df: float,
+    feat_names: list[str] | None = None,
+    n_models: int = 5,
+    reg_lambda: float = 30.0,
+    frames_per_round: int = 4,
+    base_mode: str = "prior",
+):
+    feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
+    by_round = defaultdict(list)
+    for s in train_samples:
+        by_round[s["round_id"]].append(s)
+    round_lists = list(by_round.values())
+    n_rounds = len(round_lists)
+    if n_rounds == 0:
+        return [], "empty"
+    try:
+        import catboost as cb
+        use_cb = True
+    except ImportError:
+        use_cb = False
+
+    models = []
+    n_feats = len(feat_names)
+    min_rounds_leaf = max(3, min(40, n_rounds // 14))
+    backend_tag = "catboost" if use_cb else "numpy_oblivious_gbdt"
+    for m_idx in range(n_models):
+        rng = np.random.default_rng(142 + m_idx * 101)
+        X, y, weights, init_score = _prepare_bagged_batch(round_lists, feat_names, prior_df, base_mode, rng, frames_per_round)
+        if use_cb:
+            import tempfile
+            pool = cb.Pool(X, label=y, weight=weights, baseline=init_score)
+            clf = cb.CatBoostClassifier(
+                iterations=40,
+                depth=3,
+                learning_rate=0.05,
+                l2_leaf_reg=float(reg_lambda),
+                loss_function="Logloss",
+                random_seed=142 + m_idx,
+                verbose=False,
+            )
+            clf.fit(pool)
+            with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            try:
+                clf.save_model(str(tmp_path), format="json")
+                cb_dump = json.loads(tmp_path.read_text(encoding="utf-8"))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+            sb = cb_dump.get("scale_and_bias") or [1.0, 0.0]
+            scale = float(sb[0]) if len(sb) >= 1 else 1.0
+            bias = float(sb[1]) if len(sb) >= 2 else 0.0
+            raw_trees = cb_dump.get("oblivious_trees") or []
+            n_t = max(1, len(raw_trees))
+            probe_n = min(120, len(X))
+            probe_pool = cb.Pool(X[:probe_n], baseline=np.zeros(probe_n))
+            cb_raw = np.asarray(clf.predict(probe_pool, prediction_type="RawFormulaVal"), dtype=float)
+            cand_orders = []
+            for rev in (False, True):
+                m_cand = []
+                for ot in raw_trees:
+                    sp = [
+                        [int(sp_d.get("float_feature_index", sp_d.get("feature_index", 0))), round(float(sp_d["border"]), 6)]
+                        for sp_d in (reversed(ot["splits"]) if rev else ot["splits"])
+                    ]
+                    lvs = [round(float(v) * scale + bias / n_t, 6) for v in ot["leaf_values"]]
+                    m_cand.append({"kind": "oblivious", "splits": sp, "leaves": lvs})
+                est = np.array([sum(_CORE._eval_tree(tr, X[i].tolist()) for tr in m_cand) for i in range(probe_n)], dtype=float)
+                cand_orders.append((float(np.max(np.abs(est - cb_raw))), m_cand))
+            cand_orders.sort(key=lambda item: item[0])
+            if cand_orders[0][0] > 5e-3:
+                raise RuntimeError(f"CatBoost dump parity mismatch: max_err={cand_orders[0][0]:.6f}")
+            models.append(cand_orders[0][1])
+        else:
+            margin = init_score.copy()
+            lr = 0.05
+            m_trees = []
+            for _ in range(36):
+                prob = 1.0 / (1.0 + np.exp(-np.clip(margin, -30.0, 30.0)))
+                g = prob - y
+                h = np.maximum(prob * (1.0 - prob), 1e-4)
+                bag_mask = rng.random(len(X)) < 0.85
+                feat_sub = sorted(rng.choice(n_feats, size=max(4, int(round(0.8 * n_feats))), replace=False).tolist())
+                tr = _fit_oblivious_numpy_tree(
+                    X[bag_mask], g[bag_mask], h[bag_mask], weights[bag_mask],
+                    feat_sub, max_depth=3, min_child_weight=float(min_rounds_leaf),
+                    reg_lambda=float(reg_lambda), min_gain=1e-3,
+                )
+                tr["leaves"] = [round(v * lr, 6) for v in tr["leaves"]]
+                est_step = np.array([_CORE._eval_tree(tr, X[i].tolist()) for i in range(len(X))], dtype=float)
+                margin += est_step
+                m_trees.append(tr)
+            models.append(m_trees)
+    return models, backend_tag
+
+
+def _convert_xgb_tree(xgb_node: dict, feat_map: dict, nodes: list):
+    node_id = len(nodes)
+    nodes.append({"f": -1, "t": 0.0, "l": -1, "r": -1, "v": 0.0})
+    if "leaf" in xgb_node:
+        nodes[node_id]["v"] = round(float(xgb_node["leaf"]), 6)
+        return node_id
+    sp = xgb_node["split"]
+    fi = int(sp) if isinstance(sp, int) else feat_map[sp]
+    sc = float(np.float32(xgb_node["split_condition"]))
+    prev_f32 = float(np.nextafter(np.float32(sc), np.float32(-np.inf)))
+    thr = 0.5 * (prev_f32 + sc)
+    children = {int(ch["nodeid"]): ch for ch in xgb_node["children"]}
+    l_id = _convert_xgb_tree(children[int(xgb_node["yes"])], feat_map, nodes)
+    r_id = _convert_xgb_tree(children[int(xgb_node["no"])], feat_map, nodes)
+    nodes[node_id].update({"f": fi, "t": thr, "l": l_id, "r": r_id})
+    return node_id
+
+
+def _train_xgboost_ensemble(
+    train_samples: list[dict],
+    prior_df: float,
+    feat_names: list[str] | None = None,
+    n_models: int = 5,
+    max_depth: int = 2,
+    reg_lambda: float = 30.0,
+    frames_per_round: int = 4,
+    base_mode: str = "prior",
+):
+    import xgboost as xgb
+
+    feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
+    by_round = defaultdict(list)
+    for s in train_samples:
+        by_round[s["round_id"]].append(s)
+    round_lists = list(by_round.values())
+    n_rounds = len(round_lists)
+    if n_rounds == 0:
+        return [], "empty"
+    min_rounds_leaf = max(3, min(50, n_rounds // 12))
+    feat_map = {fn: i for i, fn in enumerate(feat_names)}
+    mono_pos = {"z_spot", "basis_z", "ofi_10", "mom_10"}
+    mono_str = "(" + ",".join("1" if fn in mono_pos else "0" for fn in feat_names) + ")"
+    models = []
+    for m_idx in range(n_models):
+        rng = np.random.default_rng(242 + m_idx * 101)
+        X, y, weights, init_score = _prepare_bagged_batch(round_lists, feat_names, prior_df, base_mode, rng, frames_per_round)
+        dmat = xgb.DMatrix(X, label=y, weight=weights, base_margin=init_score, feature_names=feat_names)
+        booster = xgb.train(
+            {
+                "objective": "binary:logistic",
+                "eval_metric": "logloss",
+                "max_depth": int(max_depth),
+                "eta": 0.05,
+                "lambda": float(reg_lambda),
+                "gamma": 0.10,
+                "min_child_weight": float(min_rounds_leaf * 0.15),
+                "subsample": 0.85,
+                "colsample_bytree": 0.80,
+                "monotone_constraints": mono_str,
+                "base_score": 0.5,
+                "seed": 242 + m_idx,
+                "verbosity": 0,
+            },
+            dmat,
+            num_boost_round=35,
+        )
+        m_trees = []
+        for raw_json in booster.get_dump(dump_format="json"):
+            nodes = []
+            _convert_xgb_tree(json.loads(raw_json), feat_map, nodes)
+            m_trees.append({
+                "f": [n["f"] for n in nodes], "t": [n["t"] for n in nodes],
+                "l": [n["l"] for n in nodes], "r": [n["r"] for n in nodes], "v": [n["v"] for n in nodes],
+            })
+        probe_n = min(120, len(X))
+        X_probe = X[:probe_n].astype(np.float32)
+        probe_mat = xgb.DMatrix(X_probe, base_margin=np.zeros(probe_n), feature_names=feat_names)
+        xgb_raw = np.asarray(booster.predict(probe_mat, output_margin=True), dtype=float)
+        est = np.array([sum(_CORE._eval_tree(tr, X_probe[i].tolist()) for tr in m_trees) for i in range(probe_n)], dtype=float)
+        max_err = float(np.max(np.abs(est - xgb_raw)))
+        if max_err > 5e-3:
+            raise RuntimeError(f"XGBoost dump parity mismatch: max_err={max_err:.6f}")
+        models.append(m_trees)
+    return models, "xgboost_monotone"
+
+
+def _train_spline_gam_ensemble(
+    train_samples: list[dict],
+    prior_df: float,
+    feat_names: list[str] | None = None,
+    n_models: int = 5,
+    reg_l2: float = 18.0,
+    frames_per_round: int = 4,
+    base_mode: str = "prior",
+):
+    feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
+    by_round = defaultdict(list)
+    for s in train_samples:
+        by_round[s["round_id"]].append(s)
+    round_lists = list(by_round.values())
+    n_rounds = len(round_lists)
+    if n_rounds == 0:
+        return [], "empty"
+    knots = (-1.0, 0.0, 1.0)
+    models = []
+    for m_idx in range(n_models):
+        rng = np.random.default_rng(342 + m_idx * 101)
+        X, y, weights, init_score = _prepare_bagged_batch(round_lists, feat_names, prior_df, base_mode, rng, frames_per_round)
+        means = np.mean(X, axis=0)
+        stds = np.maximum(1e-4, np.std(X, axis=0))
+        Z = np.clip((X - means) / stds, -3.5, 3.5)
+        cols = [np.ones(len(Z), dtype=float)]
+        hinge_mask = [0.0]
+        for j in range(Z.shape[1]):
+            zj = Z[:, j]
+            cols.append(zj)
+            hinge_mask.append(1.0)
+            for kv in knots:
+                cols.append(np.maximum(0.0, zj - kv))
+                hinge_mask.append(3.0)
+        B = np.column_stack(cols)
+        pen_vec = np.asarray(hinge_mask, dtype=float) * (float(reg_l2) / max(1.0, float(np.sum(weights))))
+        w_norm = weights / max(1e-9, float(np.sum(weights)))
+
+        def obj_grad(w_vec):
+            logits = init_score + B @ w_vec
+            probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+            nll = float(np.sum(w_norm * (np.logaddexp(0.0, logits) - y * logits)))
+            pen = 0.5 * float(np.sum(pen_vec * (w_vec * w_vec)))
+            grad = B.T @ (w_norm * (probs - y)) + pen_vec * w_vec
+            return nll + pen, grad
+
+        res = optimize.minimize(obj_grad, np.zeros(B.shape[1], dtype=float), jac=True, method="L-BFGS-B")
+        w_opt = res.x
+        feat_specs = []
+        off = 1
+        stride = 1 + len(knots)
+        for j in range(Z.shape[1]):
+            feat_specs.append({
+                "fi": int(j),
+                "mean": round(float(means[j]), 6),
+                "std": round(float(stds[j]), 6),
+                "knots": list(knots),
+                "w_lin": round(float(w_opt[off]), 6),
+                "w_hinges": [round(float(v), 6) for v in w_opt[off + 1:off + stride]],
+            })
+            off += stride
+        models.append([{"kind": "spline_gam", "intercept": round(float(w_opt[0]), 6), "features": feat_specs}])
+    return models, "spline_gam"
+
+
+def _run_extended_suite(samples: list[dict], folds: list[dict], args, feat_names: list[str], out_dir: Path, src_desc: str):
+    """Evaluate LGBM_6 (CatBoost), LGBM_7 (XGBoost monotone), and LGBM_5 (LGBM2+CatBoost+SplineGAM) across rolling OOS folds."""
+    tr_dep, cal_dep, n_tr_dep, n_cal_dep = _select_deploy_split(samples, train_days=args.train_days, cal_days=args.cal_days, purge_rounds=args.purge_rounds)
+    fold_cache = {}
+    for f in folds:
+        tr, cal, oos = f["tr"], f["cal"], f["oos"]
+        f_df = _fit_student_t_df(tr)
+        m_lgbm, _ = _train_ensemble(tr, prior_df=f_df, feat_names=feat_names, n_models=5, max_depth=args.max_depth, num_leaves=args.num_leaves, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+        m_cb, cb_kind = _train_catboost_ensemble(tr, prior_df=f_df, feat_names=feat_names, n_models=5, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+        m_xgb, xgb_kind = _train_xgboost_ensemble(tr, prior_df=f_df, feat_names=feat_names, n_models=5, max_depth=args.max_depth, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+        m_gam, _ = _train_spline_gam_ensemble(tr, prior_df=f_df, feat_names=feat_names, n_models=5, reg_l2=18.0, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+        fold_cache[f["fold"]] = {
+            "f_df": f_df, "cal": cal, "oos": oos,
+            "LGBM_6": (m_cb, cb_kind),
+            "LGBM_7": (m_xgb, xgb_kind),
+            "LGBM_5": (m_lgbm + m_cb + m_gam, f"blend(lightgbm+{cb_kind}+spline_gam)"),
+        }
+
+    specs = [
+        ("LGBM_5", "lgbm5_blend_ensemble.json"),
+        ("LGBM_6", "lgbm6_catboost_ensemble.json"),
+        ("LGBM_7", "lgbm7_xgboost_ensemble.json"),
+    ]
+    for tag, fname in specs:
+        pooled_oos, pooled_cal_p, pooled_m1 = [], [], []
+        kind_str = tag
+        for f in folds:
+            fc = fold_cache[f["fold"]]
+            f_df, cal, oos = fc["f_df"], fc["cal"], fc["oos"]
+            f_models, kind_str = fc[tag]
+            f_cal = _fit_platt_calibrator(cal, f_models, f_df, feat_names, use_tau_term=not args.no_tau_cal, base_mode=args.base_mode)
+            cal_ens = _CORE.ResidualEnsembleModel({"base_mode": args.base_mode, "prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": f_cal})
+            cal_f = np.array([cal_ens.predict(s["feats"], _CORE.student_t_cdf(s["z_spot"], df=f_df), s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s in oos], dtype=float)
+            phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal, cal_ens)
+            f_tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base, mu_eps=mu_eps)
+            pooled_m1.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv))
+            pooled_oos.extend(oos)
+            pooled_cal_p.extend(cal_f.tolist())
+
+        w_pool = _round_equal_weights(pooled_oos)
+        ys_pool = np.array([s["y"] for s in pooled_oos], dtype=float)
+        mids_pool = np.array([s["p_mid"] for s in pooled_oos], dtype=float)
+        ll_cal, ll_mid, bss_cal, ece_cal = _eval_prob_metrics(np.asarray(pooled_cal_p), ys_pool, mids_pool, weights=w_pool)
+        round_probs = _aggregate_round_probs(pooled_oos, np.asarray(pooled_cal_p))
+        boot = _round_block_bootstrap(round_probs, pooled_m1, pooled_m1, n_boot=args.bootstrap, block_rounds=args.block_rounds)
+        b1_ent = sum(1 for r in pooled_m1 if r["entered"])
+        print(
+            f"[EXT {tag} | {kind_str}] OOS LogLoss={ll_cal:.4f}(mid={ll_mid:.4f}) BSS={bss_cal:+.4f} ECE={ece_cal:.4f} | "
+            f"B1 Hold entries={b1_ent} TotalPnL={boot['b1_hold_pnl']['point']:+.2f} U (95%CI {boot['b1_hold_pnl']['ci95']})"
+        )
+
+    # Deploy final artifacts on tr_dep + cal_dep
+    dep_df = _fit_student_t_df(tr_dep)
+    dep_lgbm, _ = _train_ensemble(tr_dep, prior_df=dep_df, feat_names=feat_names, n_models=5, max_depth=args.max_depth, num_leaves=args.num_leaves, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+    dep_cb, cb_kind = _train_catboost_ensemble(tr_dep, prior_df=dep_df, feat_names=feat_names, n_models=5, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+    dep_xgb, xgb_kind = _train_xgboost_ensemble(tr_dep, prior_df=dep_df, feat_names=feat_names, n_models=5, max_depth=args.max_depth, reg_lambda=args.reg_lambda, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+    dep_gam, _ = _train_spline_gam_ensemble(tr_dep, prior_df=dep_df, feat_names=feat_names, n_models=5, reg_l2=18.0, frames_per_round=args.frames_per_round, base_mode=args.base_mode)
+
+    deploy_map = {
+        "lgbm5_blend_ensemble.json": (dep_lgbm + dep_cb + dep_gam, f"blend(lightgbm+{cb_kind}+spline_gam)"),
+        "lgbm6_catboost_ensemble.json": (dep_cb, cb_kind),
+        "lgbm7_xgboost_ensemble.json": (dep_xgb, xgb_kind),
+    }
+    for fname, (d_models, d_kind) in deploy_map.items():
+        d_cal = _fit_platt_calibrator(cal_dep, d_models, dep_df, feat_names, use_tau_term=not args.no_tau_cal, base_mode=args.base_mode)
+        art = {
+            "version": 3,
+            "base_mode": args.base_mode,
+            "trained_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
+            "source": src_desc,
+            "trainer_backend": d_kind,
+            "prior_df": dep_df,
+            "feature_names": feat_names,
+            "models": d_models,
+            "calibrator": d_cal,
+            "calibrators": {},
+            "training_config": {"base_mode": args.base_mode, "reg_lambda": args.reg_lambda, "deploy_rounds": {"train": n_tr_dep, "cal": n_cal_dep}},
+        }
+        p = out_dir / fname
+        p.write_text(json.dumps(art, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        print(f"[EXT DEPLOY] saved={p.name} backend={d_kind} members={len(d_models)} platt=(a={d_cal['a']:+.4f},b={d_cal['b']:.4f},c={d_cal['c']:+.4f})")
+
+
 def _train_ensemble(
     train_samples: list[dict],
     prior_df: float,
@@ -989,6 +1407,7 @@ def main():
     parser.add_argument("--bootstrap", type=int, default=1000, help="Round-clustered Block Bootstrap iterations")
     parser.add_argument("--block-rounds", type=int, default=1, help="Block size in rounds for Block Bootstrap")
     parser.add_argument("--force-bellman-eval", action="store_true", help="Print Bellman OOS PnL comparison even when probability gate fails")
+    parser.add_argument("--extended-models", action="store_true", help="Train and evaluate LGBM_5 (Blend), LGBM_6 (CatBoost), LGBM_7 (XGBoost)")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -1169,6 +1588,8 @@ def main():
         f"train_time={t1 - t0:.2f}s | bellman(mu_eps={mu_eps:+.4f},phi={phi:.3f},sigma_eps={sigma_eps:.4f},sigma_x={sigma_x_base:.3f}) "
         f"solve_time={solve_sec:.2f}s | saved={ens_path.name},{bellman_path.name}"
     )
+    if args.extended_models:
+        _run_extended_suite(samples, folds, args, feat_names, out_dir, src_desc)
 
 
 if __name__ == "__main__":

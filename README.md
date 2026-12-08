@@ -93,6 +93,9 @@
 - `LGBM2C_现货顺势防飞刀`：`LGBM2` 现货基差/动量/订单流同向确认防接飞刀变种（`require_spot_alignment=True`）
 - `LGBM3_Bellman风险中性_M1`：`LGBM2` 定价 + 风险中性有限期 3D Bellman 最优停时提前退出
 - `LGBM4_Bellman风险厌恶_M2`：`LGBM2` 定价 + 日内亏损预算耦合 CARA Bellman 最优停时
+- `LGBM_5_三模融合_LGBM_Cat_GAM`：`LightGBM(B1) + 对称树(Oblivious) + 样条逻辑回归(Spline GAM)` 三架构异构融合纯持有
+- `LGBM_6_CatBoost对称树纯持有`：对称决策树（Oblivious Trees）残差提升纯持有
+- `LGBM_7_XGBoost单调树纯持有`：带先验单调性约束的 XGBoost 深度受限残差树纯持有
 
 **跨机运行与重训：**
 1. 在其他电脑运行 `LGBM1~LGBM4` 时，需将以下文件置于同一策略文件夹下：4 个 `LGBM*.py`、共享核心 `有效策略/_x9_x12_core.py`，以及预训练产物目录 `有效策略/_x9_x12_artifacts/`（含 `lgbm_ensemble.json` 与 `bellman_v_table.npz`）。

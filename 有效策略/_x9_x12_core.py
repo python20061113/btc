@@ -427,7 +427,27 @@ def extract_features(context: dict, prior_df: float = 5.0):
 
 
 def _eval_tree(tree: dict, x_vec: list[float]) -> float:
-    """Fast iterative evaluation of an exported binary decision tree."""
+    """Fast iterative evaluation of binary tree, oblivious symmetric tree, or spline GAM."""
+    kind = tree.get("kind")
+    if kind == "oblivious":
+        leaf_idx = 0
+        for bit_i, (fi, thr) in enumerate(tree["splits"]):
+            if x_vec[fi] > thr:
+                leaf_idx |= (1 << bit_i)
+        return tree["leaves"][leaf_idx]
+    if kind == "spline_gam":
+        total = float(tree["intercept"])
+        for spec in tree["features"]:
+            z = (x_vec[spec["fi"]] - spec["mean"]) / spec["std"]
+            if z < -3.5:
+                z = -3.5
+            elif z > 3.5:
+                z = 3.5
+            total += spec["w_lin"] * z
+            for k_val, w_h in zip(spec["knots"], spec["w_hinges"]):
+                if z > k_val:
+                    total += w_h * (z - k_val)
+        return total
     idx = 0
     feat_idx = tree["f"]
     thresh = tree["t"]
@@ -544,23 +564,32 @@ class ResidualEnsembleModel:
         }
 
 
-def get_ensemble_model() -> ResidualEnsembleModel:
+_MODEL_CACHE_BY_PATH: dict[str, dict] = {}
+
+
+def get_ensemble_model(artifact_name: str | None = None) -> ResidualEnsembleModel:
+    if not artifact_name:
+        target_path = ENSEMBLE_PATH
+        cache = _MODEL_CACHE
+    else:
+        target_path = ARTIFACT_DIR / str(artifact_name)
+        cache = _MODEL_CACHE_BY_PATH.setdefault(str(target_path), {"mtime": None, "model": None, "checked_at": 0.0})
     now = time.monotonic()
-    if _MODEL_CACHE["model"] is not None and now - _MODEL_CACHE["checked_at"] < 2.0:
-        return _MODEL_CACHE["model"]
-    _MODEL_CACHE["checked_at"] = now
-    if ENSEMBLE_PATH.is_file():
-        mtime = ENSEMBLE_PATH.stat().st_mtime
-        if _MODEL_CACHE["model"] is not None and _MODEL_CACHE["mtime"] == mtime:
-            return _MODEL_CACHE["model"]
-        data = json.loads(ENSEMBLE_PATH.read_text(encoding="utf-8"))
+    if cache["model"] is not None and now - cache["checked_at"] < 2.0:
+        return cache["model"]
+    cache["checked_at"] = now
+    if target_path.is_file():
+        mtime = target_path.stat().st_mtime
+        if cache["model"] is not None and cache["mtime"] == mtime:
+            return cache["model"]
+        data = json.loads(target_path.read_text(encoding="utf-8"))
         model = ResidualEnsembleModel(data)
-        _MODEL_CACHE["mtime"] = mtime
-        _MODEL_CACHE["model"] = model
+        cache["mtime"] = mtime
+        cache["model"] = model
         return model
-    if _MODEL_CACHE["model"] is None:
-        _MODEL_CACHE["model"] = ResidualEnsembleModel(None)
-    return _MODEL_CACHE["model"]
+    if cache["model"] is None:
+        cache["model"] = ResidualEnsembleModel(None)
+    return cache["model"]
 
 
 # ==============================================================================
@@ -760,7 +789,7 @@ def decide_x_strategy(context: dict, mode: str):
     if fees is None:
         return None
 
-    model = get_ensemble_model()
+    model = get_ensemble_model(p.get("artifact_name"))
     feats, bundle = extract_features(context, prior_df=model.prior_df)
     if feats is None:
         return None
@@ -880,7 +909,7 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
     if not finite(remaining) or not finite(sell_bid) or float(sell_bid) <= 0.0:
         return None
 
-    model = get_ensemble_model()
+    model = get_ensemble_model(p.get("artifact_name"))
     feats, bundle = extract_features(context, prior_df=model.prior_df)
     if feats is None:
         return None
