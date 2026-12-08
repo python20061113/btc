@@ -409,12 +409,13 @@ def normalize_exit_decision(answer):
     raise ValueError("should_exit须返回原因字符串、退出指令字典或None")
 
 
-SERIES_ORDER = ("X", "Y", "Z", "W", "LEGACY")
+SERIES_ORDER = ("X", "Y", "Z", "W", "LGBM", "LEGACY")
 SERIES_SHORT = {
     "X": "X系列",
     "Y": "Y系列",
     "Z": "Z系列",
     "W": "W系列",
+    "LGBM": "LGBM系列",
     "LEGACY": "旧系列",
 }
 SERIES_LABELS = {
@@ -422,6 +423,7 @@ SERIES_LABELS = {
     "Y": "Y系列 (GPT-6.2 Astra)",
     "Z": "Z系列 (DeepSeek v4.1)",
     "W": "W系列 (Qwen4 Max)",
+    "LGBM": "LGBM系列 (残差定价+Bellman)",
     "LEGACY": "旧系列",
 }
 CATEGORY_ORDER = (
@@ -455,6 +457,14 @@ _CATEGORY_BY_KEY = {
     "Z2_隐含波动率_方差溢价套利": "现货领跑与期权定价套利",
     "Q1_期权隐含偏离套利.py": "现货领跑与期权定价套利",
     "Q1_期权隐含偏离套利": "现货领跑与期权定价套利",
+    "LGBM1_先验纯持有_B0基线.py": "现货领跑与期权定价套利",
+    "LGBM1_先验纯持有_B0基线": "现货领跑与期权定价套利",
+    "LGBM2_残差纯持有_B1基线.py": "现货领跑与期权定价套利",
+    "LGBM2_残差纯持有_B1基线": "现货领跑与期权定价套利",
+    "LGBM3_Bellman风险中性_M1.py": "现货领跑与期权定价套利",
+    "LGBM3_Bellman风险中性_M1": "现货领跑与期权定价套利",
+    "LGBM4_Bellman风险厌恶_M2.py": "现货领跑与期权定价套利",
+    "LGBM4_Bellman风险厌恶_M2": "现货领跑与期权定价套利",
     "X3_订单流微观结构与微价偏离.py": "盘口微观结构与剥头皮",
     "X3_微观结构_OFI微价驱动": "盘口微观结构与剥头皮",
     "W3_盘口压力毒性过滤统一剥头皮.py": "盘口微观结构与剥头皮",
@@ -512,7 +522,9 @@ def classify_strategy(profile):
     probe = (src_name or strat_name).strip()
     upper = probe.upper()
     series_code = "LEGACY"
-    if len(upper) >= 2 and upper[0] in ("X", "Y", "Z", "W") and (upper[1].isdigit() or upper[1] == "_"):
+    if upper.startswith("LGBM"):
+        series_code = "LGBM"
+    elif len(upper) >= 2 and upper[0] in ("X", "Y", "Z", "W") and (upper[1].isdigit() or upper[1] == "_"):
         series_code = upper[0]
     category = _CATEGORY_BY_KEY.get(src_name) or _CATEGORY_BY_KEY.get(strat_name)
     if category is None:

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""X10_LGBM残差纯持有_B1基线（API v3）：残差 GBDT 集成 + 分段概率校准 + LCB + 0.25 凯利纯持有（消融对照 B1）。"""
+"""LGBM1_先验纯持有_B0基线（API v3）：Student-t 现货去偏解析先验 + 固定 2U + 持有到期结算（消融对照 B0）。"""
 import importlib.util
 import sys
 from pathlib import Path
@@ -42,9 +42,9 @@ _core = _load_core()
 ENABLED = True
 
 STRATEGY = {
-    "name": "X10_LGBM残差纯持有_B1基线",
+    "name": "LGBM1_先验纯持有_B0基线",
     "mode": "momentum",
-    "stake": 2.50,
+    "stake": 2.00,
     "entry_start": 30,
     "entry_end": 275,
     "lookback": 15,
@@ -62,18 +62,14 @@ STRATEGY = {
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
-    # B1 残差 LGBM + 凯利参数
+    # B0 对照专属参数
     "min_remaining": 25.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.040,
-    "lcb_kappa": 0.50,
-    "kelly_fraction": 0.25,
-    "kelly_bankroll": 100.0,
-    "max_stake": 5.00,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
 }
 
 
 def decide(context):
-    return _core.decide_x_strategy(context, mode="B1")
+    return _core.decide_x_strategy(context, mode="B0")

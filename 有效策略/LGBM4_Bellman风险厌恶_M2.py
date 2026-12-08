@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""X11_LGBM_Bellman风险中性_M1（API v3）：残差 GBDT 校准定价 + 0.25 凯利 + 风险中性 Bellman 最优停时（核心 M1）。"""
+"""LGBM4_Bellman风险厌恶_M2（API v3）：浅树方案 B 残差 GBDT + Platt-Tau 校准定价 + 0.25 凯利 + 日内预算耦合 CARA Bellman 最优停时（M2）。"""
 import importlib.util
 import sys
 from pathlib import Path
@@ -42,7 +42,7 @@ _core = _load_core()
 ENABLED = True
 
 STRATEGY = {
-    "name": "X11_LGBM_Bellman风险中性_M1",
+    "name": "LGBM4_Bellman风险厌恶_M2",
     "mode": "momentum",
     "stake": 2.50,
     "entry_start": 30,
@@ -62,7 +62,7 @@ STRATEGY = {
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
-    # M1 定价与风险中性 Bellman 参数
+    # M2 定价与风险厌恶 CARA Bellman 参数
     "min_remaining": 25.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.040,
@@ -72,13 +72,14 @@ STRATEGY = {
     "max_stake": 5.00,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
+    "cara_gamma": 0.30,
     "bellman_min_advantage": 1e-4,
 }
 
 
 def decide(context):
-    return _core.decide_x_strategy(context, mode="M1")
+    return _core.decide_x_strategy(context, mode="M2")
 
 
 def should_exit(context):
-    return _core.should_exit_bellman(context, risk_averse=False)
+    return _core.should_exit_bellman(context, risk_averse=True)

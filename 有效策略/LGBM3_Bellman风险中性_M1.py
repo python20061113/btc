@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""X9_先验纯持有_B0基线（API v3）：Student-t 现货去偏解析先验 + 固定 2U + 持有到期结算（消融对照 B0）。"""
+"""LGBM3_Bellman风险中性_M1（API v3）：浅树方案 B 残差 GBDT + Platt-Tau 校准定价 + 0.25 凯利 + 风险中性 Bellman 最优停时（核心 M1）。"""
 import importlib.util
 import sys
 from pathlib import Path
@@ -42,9 +42,9 @@ _core = _load_core()
 ENABLED = True
 
 STRATEGY = {
-    "name": "X9_先验纯持有_B0基线",
+    "name": "LGBM3_Bellman风险中性_M1",
     "mode": "momentum",
-    "stake": 2.00,
+    "stake": 2.50,
     "entry_start": 30,
     "entry_end": 275,
     "lookback": 15,
@@ -62,14 +62,23 @@ STRATEGY = {
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
-    # B0 对照专属参数
+    # M1 定价与风险中性 Bellman 参数
     "min_remaining": 25.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.040,
+    "lcb_kappa": 0.50,
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 100.0,
+    "max_stake": 5.00,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
+    "bellman_min_advantage": 1e-4,
 }
 
 
 def decide(context):
-    return _core.decide_x_strategy(context, mode="B0")
+    return _core.decide_x_strategy(context, mode="M1")
+
+
+def should_exit(context):
+    return _core.should_exit_bellman(context, risk_averse=False)

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Offline Purged Walk-Forward Trainer, Bucketed Calibrator & 3D Bellman Solver for X9~X12.
+"""Offline Rolling Purged Walk-Forward Trainer, Platt-Tau Calibrator & 3D Bellman Solver for LGBM1~LGBM4.
 
 支持两种离线数据源：
 1) --arena-dir arena_runs/3h_20261208  (live_arena_runner 录制的 JSONL 行情带 + rounds.jsonl)
-2) --db "E:\\预测数据\\BTC五分钟_当前长期数据.sqlite"  (多日 SQLite 历史库，支持按天 Purged Walk-Forward)
+2) --db "E:\\预测数据\\BTC五分钟_当前长期数据.sqlite"  (多日 SQLite 历史库，支持滚动 6d/2d/1d Purged Walk-Forward)
 
 输出产物默认写入：有效策略/_x9_x12_artifacts/{lgbm_ensemble.json, bellman_v_table.npz}
 """
@@ -23,10 +23,6 @@ from pathlib import Path
 
 import numpy as np
 from scipy import optimize
-try:
-    from sklearn.isotonic import IsotonicRegression
-except Exception:
-    IsotonicRegression = None
 
 REPO_DIR = Path(__file__).resolve().parent
 STRATEGY_DIR = REPO_DIR / "有效策略"
@@ -259,73 +255,175 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
         db.close()
 
 
-def _purged_split(samples: list[dict], purge_rounds: int = 1):
-    """Purged Walk-Forward split: by days if >=3 days, else chronological round blocks with purged gaps."""
-    round_order = []
-    seen = set()
+def _round_equal_weights(samples: list[dict]) -> np.ndarray:
+    """Assign each row 1 / n_rows_in_round so every round sums to total weight 1.0."""
+    counts = defaultdict(int)
     for s in samples:
-        if s["round_id"] not in seen:
-            seen.add(s["round_id"])
-            round_order.append((s["round_id"], s["day"]))
+        counts[s["round_id"]] += 1
+    return np.array([1.0 / max(1, counts[s["round_id"]]) for s in samples], dtype=float)
 
-    days = sorted({d for _, d in round_order})
+
+def _chronological_round_order(samples: list[dict]) -> list[tuple[str, str, float]]:
+    meta = {}
+    for s in samples:
+        rid = s["round_id"]
+        if rid not in meta:
+            meta[rid] = (rid, s["day"], float(s.get("round_start", s["ts_ms"] / 1000.0)))
+    return sorted(meta.values(), key=lambda x: x[2])
+
+
+def _build_rolling_folds(
+    samples: list[dict],
+    train_days: int = 6,
+    cal_days: int = 2,
+    test_days: int = 1,
+    purge_rounds: int = 1,
+) -> list[dict]:
+    """Build rolling Purged Walk-Forward folds (default 6d train -> 2d cal -> 1d test, purged boundaries)."""
+    round_order = _chronological_round_order(samples)
+    days = sorted({d for _, d, _ in round_order})
     n_rounds = len(round_order)
-    if len(days) >= 3:
-        n_tr_d = max(1, int(round(len(days) * 0.55)))
-        n_cal_d = max(1, int(round(len(days) * 0.20)))
-        tr_days = set(days[:n_tr_d])
-        cal_days = set(days[n_tr_d:n_tr_d + n_cal_d])
-        oos_days = set(days[n_tr_d + n_cal_d:])
-        tr_r = {rid for rid, d in round_order if d in tr_days}
-        cal_r = {rid for rid, d in round_order if d in cal_days}
-        oos_r = {rid for rid, d in round_order if d in oos_days}
-        # Purge 1 round at each day boundary
-        rids = [rid for rid, _ in round_order]
-        for i in range(1, len(rids)):
-            if round_order[i][1] != round_order[i - 1][1]:
-                cal_r.discard(rids[i])
-                oos_r.discard(rids[i])
-    else:
-        i1 = max(2, int(n_rounds * 0.50))
-        i2 = max(i1 + purge_rounds + 2, int(n_rounds * 0.72))
-        rids = [rid for rid, _ in round_order]
-        tr_r = set(rids[:i1])
-        cal_r = set(rids[i1 + purge_rounds:i2])
-        oos_r = set(rids[i2 + purge_rounds:])
+    purge = max(1, int(purge_rounds))
+    folds = []
 
-    tr = [s for s in samples if s["round_id"] in tr_r]
-    cal = [s for s in samples if s["round_id"] in cal_r]
-    oos = [s for s in samples if s["round_id"] in oos_r]
-    return tr, cal, oos
+    if len(days) >= 4:
+        if len(days) >= train_days + cal_days + test_days:
+            tr_d, cal_d, te_d = train_days, cal_days, test_days
+        else:
+            te_d = 1
+            cal_d = 2 if len(days) >= 6 else 1
+            tr_d = max(2, len(days) - cal_d - te_d)
+
+        for d0 in range(0, len(days) - (tr_d + cal_d + te_d) + 1, te_d):
+            tr_days = set(days[d0:d0 + tr_d])
+            cal_days_s = set(days[d0 + tr_d:d0 + tr_d + cal_d])
+            te_days = set(days[d0 + tr_d + cal_d:d0 + tr_d + cal_d + te_d])
+
+            tr_rids = [rid for rid, d, _ in round_order if d in tr_days]
+            cal_rids = [rid for rid, d, _ in round_order if d in cal_days_s][purge:]
+            te_rids = [rid for rid, d, _ in round_order if d in te_days][purge:]
+            if len(tr_rids) < 2 or len(cal_rids) < 2 or len(te_rids) < 1:
+                continue
+            tr_set, cal_set, te_set = set(tr_rids), set(cal_rids), set(te_rids)
+            folds.append({
+                "fold": len(folds) + 1,
+                "label": f"{days[d0]}..{days[d0 + tr_d - 1]} -> cal {days[d0 + tr_d]}..{days[d0 + tr_d + cal_d - 1]} -> oos {days[d0 + tr_d + cal_d]}..{days[d0 + tr_d + cal_d + te_d - 1]}",
+                "tr": [s for s in samples if s["round_id"] in tr_set],
+                "cal": [s for s in samples if s["round_id"] in cal_set],
+                "oos": [s for s in samples if s["round_id"] in te_set],
+                "n_tr_rounds": len(tr_rids),
+                "n_cal_rounds": len(cal_rids),
+                "n_oos_rounds": len(te_rids),
+            })
+
+    if not folds and n_rounds >= 24:
+        rids = [rid for rid, _, _ in round_order]
+        cal_len = max(4, int(round(n_r := n_rounds) * 0.18))
+        te_len = max(3, int(round(n_r * 0.15)))
+        first_te_start = max(6 + cal_len + 2 * purge, n_r - 3 * te_len)
+        for k in range(3):
+            te_s = first_te_start + k * te_len
+            te_e = n_r if k == 2 else min(n_r, te_s + te_len)
+            cal_e = te_s - purge
+            cal_s = max(4 + purge, cal_e - cal_len)
+            tr_e = cal_s - purge
+            if tr_e < 4 or (cal_e - cal_s) < 3 or (te_e - te_s) < 2:
+                continue
+            tr_rids = rids[:tr_e]
+            cal_rids = rids[cal_s:cal_e]
+            te_rids = rids[te_s:te_e]
+            tr_set, cal_set, te_set = set(tr_rids), set(cal_rids), set(te_rids)
+            folds.append({
+                "fold": len(folds) + 1,
+                "label": f"rounds[0:{tr_e}) -> cal[{cal_s}:{cal_e}) -> oos[{te_s}:{te_e}) (short-data rolling fallback)",
+                "tr": [s for s in samples if s["round_id"] in tr_set],
+                "cal": [s for s in samples if s["round_id"] in cal_set],
+                "oos": [s for s in samples if s["round_id"] in te_set],
+                "n_tr_rounds": len(tr_rids),
+                "n_cal_rounds": len(cal_rids),
+                "n_oos_rounds": len(te_rids),
+            })
+
+    if not folds:
+        rids = [rid for rid, _, _ in round_order]
+        i1 = max(2, int(n_rounds * 0.50))
+        i2 = max(i1 + purge + 2, int(n_rounds * 0.72))
+        tr_rids = rids[:i1]
+        cal_rids = rids[i1 + purge:i2]
+        te_rids = rids[i2 + purge:]
+        tr_set, cal_set, te_set = set(tr_rids), set(cal_rids), set(te_rids)
+        folds.append({
+            "fold": 1,
+            "label": f"rounds[0:{i1}) -> cal[{i1 + purge}:{i2}) -> oos[{i2 + purge}:{n_rounds}) (single short fallback)",
+            "tr": [s for s in samples if s["round_id"] in tr_set],
+            "cal": [s for s in samples if s["round_id"] in cal_set],
+            "oos": [s for s in samples if s["round_id"] in te_set],
+            "n_tr_rounds": len(tr_rids),
+            "n_cal_rounds": len(cal_rids),
+            "n_oos_rounds": len(te_rids),
+        })
+    return folds
+
+
+def _select_deploy_split(samples: list[dict], train_days: int = 6, cal_days: int = 2, purge_rounds: int = 1):
+    """Select the most recent purged train -> cal split for final deployment artifacts."""
+    round_order = _chronological_round_order(samples)
+    days = sorted({d for _, d, _ in round_order})
+    purge = max(1, int(purge_rounds))
+    if len(days) >= train_days + cal_days:
+        tr_days = set(days[-(train_days + cal_days):-cal_days])
+        cal_days_s = set(days[-cal_days:])
+        tr_rids = [rid for rid, d, _ in round_order if d in tr_days]
+        cal_rids = [rid for rid, d, _ in round_order if d in cal_days_s][purge:]
+    elif len(days) >= 3:
+        tr_days = set(days[:-1])
+        cal_days_s = set(days[-1:])
+        tr_rids = [rid for rid, d, _ in round_order if d in tr_days]
+        cal_rids = [rid for rid, d, _ in round_order if d in cal_days_s][purge:]
+    else:
+        rids = [rid for rid, _, _ in round_order]
+        split = max(2, int(len(rids) * 0.72))
+        tr_rids = rids[:split]
+        cal_rids = rids[split + purge:] or rids[split:]
+    tr_set, cal_set = set(tr_rids), set(cal_rids)
+    return (
+        [s for s in samples if s["round_id"] in tr_set],
+        [s for s in samples if s["round_id"] in cal_set],
+        len(tr_rids),
+        len(cal_rids),
+    )
 
 
 def _fit_student_t_df(train_samples: list[dict]) -> float:
     zs = np.array([s["z_spot"] for s in train_samples], dtype=float)
     ys = np.array([s["y"] for s in train_samples], dtype=float)
+    w = _round_equal_weights(train_samples)
+    w_norm = w / max(1e-12, float(np.sum(w)))
 
     def nll(df_val):
         probs = np.array([_CORE.student_t_cdf(z, df=df_val) for z in zs], dtype=float)
         probs = np.clip(probs, 1e-5, 1.0 - 1e-5)
-        return float(-np.mean(ys * np.log(probs) + (1.0 - ys) * np.log(1.0 - probs)))
+        return float(-np.sum(w_norm * (ys * np.log(probs) + (1.0 - ys) * np.log(1.0 - probs))))
 
     res = optimize.minimize_scalar(nll, bounds=(2.6, 25.0), method="bounded")
     return round(float(res.x), 3) if res.success else 5.0
 
 
 # ==============================================================================
-# Pure-NumPy Newton Binary Log-Loss GBDT (or LightGBM when available)
+# Scheme-B Shallow Regularized Residual GBDT (depth=2, leaves=4, round-weighted)
 # ==============================================================================
 
-def _fit_newton_tree(X, g, h, weights, feat_indices, max_depth=4, min_child=80, reg_lambda=8.0, min_gain=0.1):
+def _fit_newton_tree(X, g, h, weights, feat_indices, max_depth=2, min_child_weight=10.0, reg_lambda=30.0, min_gain=1e-3):
     nodes = []
 
     def build(idx_mask, depth):
         node_id = len(nodes)
         nodes.append({"f": -1, "t": 0.0, "l": -1, "r": -1, "v": 0.0})
+        w_sum = float(np.sum(weights[idx_mask]))
         G = float(np.sum(weights[idx_mask] * g[idx_mask]))
         H = float(np.sum(weights[idx_mask] * h[idx_mask]))
         leaf_val = -G / (H + reg_lambda)
-        if depth >= max_depth or int(np.sum(idx_mask)) < 2 * min_child:
+        if depth >= max_depth or w_sum < 2.0 * min_child_weight:
             nodes[node_id]["v"] = float(np.clip(leaf_val, -0.8, 0.8))
             return node_id
 
@@ -333,17 +431,18 @@ def _fit_newton_tree(X, g, h, weights, feat_indices, max_depth=4, min_child=80, 
         best_gain = min_gain
         best_split = None
         sub_X = X[idx_mask]
-        sub_wg = weights[idx_mask] * g[idx_mask]
-        sub_wh = weights[idx_mask] * h[idx_mask]
+        sub_w = weights[idx_mask]
+        sub_wg = sub_w * g[idx_mask]
+        sub_wh = sub_w * h[idx_mask]
 
         for fi in feat_indices:
             col = sub_X[:, fi]
             qs = np.unique(np.quantile(col, np.linspace(0.08, 0.92, 13)))
             for thr in qs:
                 left_m = col <= thr
-                n_l = int(np.sum(left_m))
-                n_r = len(col) - n_l
-                if n_l < min_child or n_r < min_child:
+                wl = float(np.sum(sub_w[left_m]))
+                wr = w_sum - wl
+                if wl < min_child_weight or wr < min_child_weight:
                     continue
                 gl = float(np.sum(sub_wg[left_m]))
                 hl = float(np.sum(sub_wh[left_m]))
@@ -378,9 +477,9 @@ def _fit_newton_tree(X, g, h, weights, feat_indices, max_depth=4, min_child=80, 
 
 def _eval_tree_batch(tree: dict, X: np.ndarray) -> np.ndarray:
     out = np.empty(len(X), dtype=float)
+    f, t, l, r, v = tree["f"], tree["t"], tree["l"], tree["r"], tree["v"]
     for i in range(len(X)):
         idx = 0
-        f, t, l, r, v = tree["f"], tree["t"], tree["l"], tree["r"], tree["v"]
         while True:
             fi = f[idx]
             if fi < 0:
@@ -405,13 +504,24 @@ def _convert_lgb_tree(lgb_node: dict, feat_map: dict, nodes: list):
     return node_id
 
 
-def _train_ensemble(train_samples: list[dict], prior_df: float, n_models: int = 5):
-    feat_names = list(_CORE.FEATURE_NAMES)
-    X = np.array([[float(s["feats"][fn]) for fn in feat_names] for s in train_samples], dtype=float)
-    y = np.array([s["y"] for s in train_samples], dtype=float)
-    p_prior = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in train_samples]), 0.002, 0.998)
-    init_score = np.log(p_prior / (1.0 - p_prior))
-    weights = np.array([1.5 if 0.15 <= s["p_mid"] <= 0.85 else 0.7 for s in train_samples], dtype=float)
+def _train_ensemble(
+    train_samples: list[dict],
+    prior_df: float,
+    feat_names: list[str] | None = None,
+    n_models: int = 5,
+    max_depth: int = 2,
+    num_leaves: int = 4,
+    reg_lambda: float = 30.0,
+    frames_per_round: int = 4,
+):
+    feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
+    by_round = defaultdict(list)
+    for s in train_samples:
+        by_round[s["round_id"]].append(s)
+    round_lists = list(by_round.values())
+    n_rounds = len(round_lists)
+    if n_rounds == 0:
+        return [], "empty"
 
     try:
         import lightgbm as lgb
@@ -421,23 +531,53 @@ def _train_ensemble(train_samples: list[dict], prior_df: float, n_models: int = 
 
     models = []
     n_feats = len(feat_names)
-    min_child = max(25, min(200, len(train_samples) // 18))
+    min_rounds_leaf = max(3, min(50, n_rounds // 12))
+    feat_map = {fn: i for i, fn in enumerate(feat_names)}
 
     for m_idx in range(n_models):
         rng = np.random.default_rng(42 + m_idx * 101)
+        sub_samples = []
+        sub_weights = []
+        for rows in round_lists:
+            if frames_per_round > 0 and len(rows) > frames_per_round:
+                chosen = rng.choice(len(rows), size=frames_per_round, replace=False)
+                picked = [rows[int(i)] for i in sorted(chosen)]
+            else:
+                picked = rows
+            w_round = 1.0 / max(1, len(picked))
+            sub_samples.extend(picked)
+            sub_weights.extend([w_round] * len(picked))
+
+        X = np.array([[float(s["feats"][fn]) for fn in feat_names] for s in sub_samples], dtype=float)
+        y = np.array([s["y"] for s in sub_samples], dtype=float)
+        p_prior = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in sub_samples]), 0.002, 0.998)
+        init_score = np.log(p_prior / (1.0 - p_prior))
+        weights = np.asarray(sub_weights, dtype=float)
+
         if use_lgb:
+            min_data_leaf = max(4, min(len(sub_samples) // 4, min_rounds_leaf * max(1, frames_per_round)))
+            min_hess_leaf = max(0.25, 0.08 * min_rounds_leaf)
             ds = lgb.Dataset(X, label=y, weight=weights, init_score=init_score, feature_name=feat_names, free_raw_data=False)
             booster = lgb.train(
                 {
-                    "objective": "binary", "metric": "binary_logloss", "learning_rate": 0.05,
-                    "max_depth": 4, "num_leaves": 14, "min_data_in_leaf": min_child,
-                    "feature_fraction": 0.7, "bagging_fraction": 0.85, "bagging_freq": 1,
-                    "lambda_l2": 8.0, "seed": 42 + m_idx, "verbose": -1,
+                    "objective": "binary",
+                    "metric": "binary_logloss",
+                    "learning_rate": 0.05,
+                    "max_depth": int(max_depth),
+                    "num_leaves": int(num_leaves),
+                    "min_data_in_leaf": int(min_data_leaf),
+                    "min_sum_hessian_in_leaf": float(min_hess_leaf),
+                    "feature_fraction": 0.8,
+                    "bagging_fraction": 0.85,
+                    "bagging_freq": 1,
+                    "lambda_l2": float(reg_lambda),
+                    "seed": 42 + m_idx,
+                    "verbose": -1,
                 },
-                ds, num_boost_round=35,
+                ds,
+                num_boost_round=35,
             )
             dump = booster.dump_model()
-            feat_map = {fn: i for i, fn in enumerate(feat_names)}
             m_trees = []
             for info in dump["tree_info"]:
                 nodes = []
@@ -449,17 +589,18 @@ def _train_ensemble(train_samples: list[dict], prior_df: float, n_models: int = 
             models.append(m_trees)
         else:
             margin = init_score.copy()
-            lr = 0.06
+            lr = 0.05
             m_trees = []
             for _ in range(32):
                 prob = 1.0 / (1.0 + np.exp(-np.clip(margin, -30.0, 30.0)))
                 g = prob - y
                 h = np.maximum(prob * (1.0 - prob), 1e-4)
                 bag_mask = rng.random(len(X)) < 0.85
-                feat_sub = sorted(rng.choice(n_feats, size=max(5, int(0.7 * n_feats)), replace=False).tolist())
+                feat_sub = sorted(rng.choice(n_feats, size=max(4, int(round(0.8 * n_feats))), replace=False).tolist())
                 tr = _fit_newton_tree(
                     X[bag_mask], g[bag_mask], h[bag_mask], weights[bag_mask],
-                    feat_sub, max_depth=4, min_child=min_child, reg_lambda=10.0, min_gain=0.15,
+                    feat_sub, max_depth=int(max_depth), min_child_weight=float(min_rounds_leaf),
+                    reg_lambda=float(reg_lambda), min_gain=1e-3,
                 )
                 tr["v"] = [round(v * lr, 6) for v in tr["v"]]
                 margin += _eval_tree_batch(tr, X)
@@ -468,81 +609,122 @@ def _train_ensemble(train_samples: list[dict], prior_df: float, n_models: int = 
     return models, ("lightgbm" if use_lgb else "numpy_newton_gbdt")
 
 
-def _fit_isotonic_pav(px: list[float], py: list[float], grid_x: np.ndarray, y_min: float = 0.005, y_max: float = 0.995) -> np.ndarray:
-    """Pure-NumPy Pool Adjacent Violators isotonic regression fallback."""
-    order = np.argsort(np.asarray(px, dtype=float))
-    x_sorted = np.asarray(px, dtype=float)[order]
-    y_sorted = np.asarray(py, dtype=float)[order]
-    # Collapse duplicate x entries so tied probabilities get a uniform block mean
-    uniq_x, inv = np.unique(x_sorted, return_inverse=True)
-    sum_y = np.bincount(inv, weights=y_sorted)
-    cnt = np.bincount(inv).astype(float)
-    blocks = []  # [sum_y, count, x_idx_lo, x_idx_hi]
-    for i in range(len(uniq_x)):
-        blocks.append([float(sum_y[i]), float(cnt[i]), i, i])
-        while len(blocks) >= 2:
-            m1 = blocks[-2][0] / blocks[-2][1]
-            m2 = blocks[-1][0] / blocks[-1][1]
-            if m1 >= m2:
-                b2 = blocks.pop()
-                blocks[-1][0] += b2[0]
-                blocks[-1][1] += b2[1]
-                blocks[-1][3] = b2[3]
-            else:
-                break
-    y_iso = np.empty(len(uniq_x), dtype=float)
-    for sy, c, i_lo, i_hi in blocks:
-        val = min(y_max, max(y_min, sy / c))
-        y_iso[i_lo:i_hi + 1] = val
-    return np.interp(grid_x, uniq_x, y_iso)
+def _fit_platt_calibrator(
+    cal_samples: list[dict],
+    models: list,
+    prior_df: float,
+    feat_names: list[str],
+    use_tau_term: bool = True,
+    reg_l2: float = 0.5,
+) -> dict:
+    """Global parametric Platt scaling with optional smooth tau/300 slope interaction."""
+    if not cal_samples or not models:
+        return {"type": "platt_tau", "a": 0.0, "b": 1.0, "c": 0.0}
 
-
-def _fit_calibrators(cal_samples: list[dict], models: list, prior_df: float) -> dict:
-    ens = _CORE.ResidualEnsembleModel({"prior_df": prior_df, "feature_names": _CORE.FEATURE_NAMES, "models": models, "calibrators": {}})
-    buckets = {"early": ([], []), "mid": ([], []), "late": ([], []), "global": ([], [])}
+    ens = _CORE.ResidualEnsembleModel({
+        "prior_df": prior_df,
+        "feature_names": list(feat_names),
+        "models": models,
+        "calibrator": None,
+        "calibrators": {},
+    })
+    raw_logits = []
+    t_norms = []
+    ys = []
     for s in cal_samples:
         p_prior = _CORE.student_t_cdf(s["z_spot"], df=prior_df)
-        pred = ens.predict(s["feats"], p_prior, s["tau"], kappa=0.0)
-        b = "early" if s["tau"] > 180.0 else "mid" if s["tau"] > 60.0 else "late"
-        buckets[b][0].append(pred["p_mean"])
-        buckets[b][1].append(s["y"])
-        buckets["global"][0].append(pred["p_mean"])
-        buckets["global"][1].append(s["y"])
+        p_raw = ens.predict(s["feats"], p_prior, s["tau"], kappa=0.0)["p_mean"]
+        raw_logits.append(_CORE.logit(p_raw))
+        t_norms.append(_CORE.clamp(float(s["tau"]) / 300.0, 0.0, 1.0))
+        ys.append(float(s["y"]))
 
-    calibrators = {}
-    for bname, (px, py) in buckets.items():
-        if len(px) < 40 or len(set(py)) < 2:
-            continue
-        grid_x = np.linspace(0.01, 0.99, 33)
-        if IsotonicRegression is not None:
-            iso = IsotonicRegression(y_min=0.005, y_max=0.995, out_of_bounds="clip")
-            iso.fit(px, py)
-            grid_y = iso.predict(grid_x)
-        else:
-            grid_y = _fit_isotonic_pav(px, py, grid_x, y_min=0.005, y_max=0.995)
-        calibrators[bname] = {
-            "x": [round(float(v), 5) for v in grid_x],
-            "y": [round(float(v), 5) for v in grid_y],
-        }
-    return calibrators
+    l_arr = np.asarray(raw_logits, dtype=float)
+    t_arr = np.asarray(t_norms, dtype=float)
+    y_arr = np.asarray(ys, dtype=float)
+    w = _round_equal_weights(cal_samples)
+    n_cal_rounds = float(np.sum(w))
+    if n_cal_rounds < 6.0 or len(np.unique(y_arr)) < 2:
+        return {"type": "platt_tau", "a": 0.0, "b": 1.0, "c": 0.0}
+
+    w_norm = w / n_cal_rounds
+    pen_scale = float(reg_l2) / max(1.0, n_cal_rounds)
+
+    if use_tau_term:
+        def obj_tau(theta):
+            a, s0, s1 = theta
+            z = a + (s0 + (s1 - s0) * t_arr) * l_arr
+            nll = float(np.sum(w_norm * (np.logaddexp(0.0, z) - y_arr * z)))
+            pen = pen_scale * (a * a + (s0 - 1.0) ** 2 + (s1 - 1.0) ** 2 + 2.0 * (s1 - s0) ** 2)
+            return nll + pen
+
+        res = optimize.minimize(
+            obj_tau,
+            x0=np.array([0.0, 1.0, 1.0], dtype=float),
+            bounds=[(-2.0, 2.0), (0.15, 3.0), (0.15, 3.0)],
+            method="L-BFGS-B",
+        )
+        a, s0, s1 = [float(v) for v in (res.x if res.success else (0.0, 1.0, 1.0))]
+        return {"type": "platt_tau", "a": round(a, 6), "b": round(s0, 6), "c": round(s1 - s0, 6)}
+
+    def obj_2p(theta):
+        a, b = theta
+        z = a + b * l_arr
+        nll = float(np.sum(w_norm * (np.logaddexp(0.0, z) - y_arr * z)))
+        pen = pen_scale * (a * a + (b - 1.0) ** 2)
+        return nll + pen
+
+    res = optimize.minimize(
+        obj_2p,
+        x0=np.array([0.0, 1.0], dtype=float),
+        bounds=[(-2.0, 2.0), (0.15, 3.0)],
+        method="L-BFGS-B",
+    )
+    a, b = [float(v) for v in (res.x if res.success else (0.0, 1.0))]
+    return {"type": "platt_tau", "a": round(a, 6), "b": round(b, 6), "c": 0.0}
 
 
-def _eval_prob_metrics(probs: np.ndarray, ys: np.ndarray, mids: np.ndarray):
+def _eval_prob_metrics(probs: np.ndarray, ys: np.ndarray, mids: np.ndarray, weights: np.ndarray | None = None):
     probs = np.clip(probs, 1e-5, 1.0 - 1e-5)
     mids = np.clip(mids, 1e-5, 1.0 - 1e-5)
-    logloss = float(-np.mean(ys * np.log(probs) + (1.0 - ys) * np.log(1.0 - probs)))
-    bs_model = float(np.mean((probs - ys) ** 2))
-    bs_mid = float(np.mean((mids - ys) ** 2))
+    w = np.ones(len(probs), dtype=float) if weights is None else np.asarray(weights, dtype=float)
+    wn = w / max(1e-12, float(np.sum(w)))
+
+    logloss = float(-np.sum(wn * (ys * np.log(probs) + (1.0 - ys) * np.log(1.0 - probs))))
+    mid_logloss = float(-np.sum(wn * (ys * np.log(mids) + (1.0 - ys) * np.log(1.0 - mids))))
+    bs_model = float(np.sum(wn * ((probs - ys) ** 2)))
+    bs_mid = float(np.sum(wn * ((mids - ys) ** 2)))
     bss = 1.0 - bs_model / max(1e-9, bs_mid)
 
-    # 10-bin ECE
     bins = np.linspace(0.0, 1.0, 11)
     ece = 0.0
     for i in range(10):
         mask = (probs >= bins[i]) & (probs <= bins[i + 1] if i == 9 else probs < bins[i + 1])
-        if np.any(mask):
-            ece += (float(np.sum(mask)) / len(probs)) * abs(float(np.mean(probs[mask])) - float(np.mean(ys[mask])))
-    return logloss, bss, ece
+        mw = float(np.sum(wn[mask]))
+        if mw > 0.0:
+            p_bar = float(np.sum(wn[mask] * probs[mask]) / mw)
+            y_bar = float(np.sum(wn[mask] * ys[mask]) / mw)
+            ece += mw * abs(p_bar - y_bar)
+    return logloss, mid_logloss, bss, ece
+
+
+def _aggregate_round_probs(oos_samples: list[dict], cal_probs: np.ndarray) -> list[dict]:
+    """Aggregate per-round probability scores so bootstrap resamples independent rounds."""
+    by_r = defaultdict(list)
+    for s, p in zip(oos_samples, cal_probs):
+        by_r[s["round_id"]].append((s, float(p)))
+    out = []
+    for rid, items in by_r.items():
+        ys = np.array([it[0]["y"] for it in items], dtype=float)
+        pc = np.clip(np.array([it[1] for it in items], dtype=float), 1e-5, 1.0 - 1e-5)
+        pm = np.clip(np.array([it[0]["p_mid"] for it in items], dtype=float), 1e-5, 1.0 - 1e-5)
+        out.append({
+            "round_id": rid,
+            "ll_cal": float(-np.mean(ys * np.log(pc) + (1.0 - ys) * np.log(1.0 - pc))),
+            "ll_mid": float(-np.mean(ys * np.log(pm) + (1.0 - ys) * np.log(1.0 - pm))),
+            "bs_cal": float(np.mean((pc - ys) ** 2)),
+            "bs_mid": float(np.mean((pm - ys) ** 2)),
+        })
+    return out
 
 
 def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsembleModel):
@@ -579,35 +761,48 @@ def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsemble
     return phi, sigma_eps, sigma_x_base
 
 
-def _eval_early_exit_counterfactual(oos_samples: list[dict], model: _CORE.ResidualEnsembleModel, tables: dict, risk_averse: bool):
-    """Evaluate counterfactual early-exit value added: sum q_i * (b_net - Y_i)."""
+def _eval_oos_round_pnl(oos_samples: list[dict], model: _CORE.ResidualEnsembleModel, tables: dict, risk_averse: bool) -> list[dict]:
+    """Simulate per-round B1 hold vs Bellman early-exit PnL matching LGBM2~LGBM4 sizing rules."""
     by_r = defaultdict(list)
     for s in oos_samples:
         by_r[s["round_id"]].append(s)
 
-    early_exits = 0
-    delta_pnl = 0.0
-    entries = 0
+    records = []
     for rid, rows in by_r.items():
         rows.sort(key=lambda r: r["ts_ms"])
         pos = None
+        pnl_hold = 0.0
+        pnl_exit = 0.0
+        d_exit = 0.0
+        early_exited = False
         for s in rows:
             p_prior = _CORE.student_t_cdf(s["z_spot"], df=model.prior_df)
-            pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.5)
+            pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.50)
             fv = FeeView(s["fee_bps"])
             if pos is None:
                 if s["tau"] < 25.0:
                     continue
+                best = None
                 for side, p_side, ask in (("up", pred["p_lcb_up"], s["up_ask"]), ("down", pred["p_lcb_down"], s["down_ask"])):
                     c_in = fv.break_even_probability(min(0.99, ask + 0.01))
-                    if c_in is not None and p_side - c_in >= 0.040 and 0.15 <= ask <= 0.85:
-                        shares = fv.buy_net_shares(2.0, ask) or (2.0 / ask)
-                        pos = {"side": side, "shares": shares, "y": s["y"] if side == "up" else (1 - s["y"])}
-                        entries += 1
-                        break
+                    if c_in is None or c_in >= 1.0 or not (0.15 <= ask <= 0.85):
+                        continue
+                    ev = float(p_side) - float(c_in)
+                    if ev >= 0.040 and (best is None or ev > best[0]):
+                        best = (ev, side, ask, float(c_in))
+                if best is not None:
+                    ev, side, ask, c_in = best
+                    kelly_f = ev / max(1e-6, 1.0 - c_in)
+                    stake = round(_CORE.clamp(0.25 * kelly_f * 100.0, 1.0, 5.0), 2)
+                    shares = fv.buy_net_shares(stake, ask) or (stake / ask)
+                    y_side = float(s["y"] if side == "up" else (1 - s["y"]))
+                    pnl_hold = shares * y_side - stake
+                    pnl_exit = pnl_hold
+                    pos = {"side": side, "shares": shares, "stake": stake, "y": y_side}
             else:
                 pred_c = model.predict(s["feats"], p_prior, s["tau"], kappa=0.0)
                 p_side = pred_c["p_mean"] if pos["side"] == "up" else (1.0 - pred_c["p_mean"])
+                p_side = _CORE.clamp(p_side, 0.002, 0.998)
                 bid = s["up_bid"] if pos["side"] == "up" else s["down_bid"]
                 eps = _CORE.clamp(bid - p_side, -0.25, 0.25)
                 fee_amt = (s["fee_bps"] / 10000.0) * min(bid, 1.0 - bid)
@@ -617,22 +812,107 @@ def _eval_early_exit_counterfactual(oos_samples: list[dict], model: _CORE.Residu
                 q_fail = float(tables["q_fail"][0])
                 r_exit = (1.0 - q_fail) * float(_CORE._cara_u(b_net, gamma_eff)) + q_fail * v_cont
                 if r_exit > v_cont + 1e-4:
-                    early_exits += 1
-                    delta_pnl += pos["shares"] * (b_net - pos["y"])
+                    early_exited = True
+                    pnl_exit = pos["shares"] * b_net - pos["stake"]
+                    d_exit = pnl_exit - pnl_hold
                     break
-    return entries, early_exits, delta_pnl
+        records.append({
+            "round_id": rid,
+            "entered": pos is not None,
+            "early_exited": early_exited,
+            "pnl_hold": float(pnl_hold),
+            "pnl_exit": float(pnl_exit),
+            "delta_pnl_exit": float(d_exit),
+        })
+    return records
+
+
+def _round_block_bootstrap(
+    round_probs: list[dict],
+    round_m1: list[dict],
+    round_m2: list[dict],
+    n_boot: int = 1000,
+    block_rounds: int = 1,
+    seed: int = 42,
+) -> dict:
+    """Round-clustered Block Bootstrap 95% CIs across pooled OOS rounds."""
+    k = len(round_probs)
+    if k == 0:
+        return {}
+    ll_cal = np.array([r["ll_cal"] for r in round_probs], dtype=float)
+    ll_mid = np.array([r["ll_mid"] for r in round_probs], dtype=float)
+    bs_cal = np.array([r["bs_cal"] for r in round_probs], dtype=float)
+    bs_mid = np.array([r["bs_mid"] for r in round_probs], dtype=float)
+
+    m1_by = {r["round_id"]: r for r in round_m1}
+    m2_by = {r["round_id"]: r for r in round_m2}
+    rids = [r["round_id"] for r in round_probs]
+    b1_pnl = np.array([m1_by[rid]["pnl_hold"] for rid in rids], dtype=float)
+    m1_pnl = np.array([m1_by[rid]["pnl_exit"] for rid in rids], dtype=float)
+    m1_dpnl = np.array([m1_by[rid]["delta_pnl_exit"] for rid in rids], dtype=float)
+    m2_pnl = np.array([m2_by[rid]["pnl_exit"] for rid in rids], dtype=float)
+    m2_dpnl = np.array([m2_by[rid]["delta_pnl_exit"] for rid in rids], dtype=float)
+
+    blk = max(1, min(k, int(block_rounds)))
+    n_blocks = int(math.ceil(k / blk))
+    rng = np.random.default_rng(seed)
+    starts = rng.integers(0, k, size=(max(100, int(n_boot)), n_blocks))
+    offsets = np.arange(blk)[None, None, :]
+    idx = ((starts[:, :, None] + offsets) % k).reshape(starts.shape[0], -1)[:, :k]
+
+    b_ll_cal = np.mean(ll_cal[idx], axis=1)
+    b_ll_mid = np.mean(ll_mid[idx], axis=1)
+    b_ll_diff = b_ll_cal - b_ll_mid
+    b_bss = 1.0 - np.mean(bs_cal[idx], axis=1) / np.maximum(1e-9, np.mean(bs_mid[idx], axis=1))
+    b_b1 = np.sum(b1_pnl[idx], axis=1)
+    b_m1 = np.sum(m1_pnl[idx], axis=1)
+    b_m1d = np.sum(m1_dpnl[idx], axis=1)
+    b_m2 = np.sum(m2_pnl[idx], axis=1)
+    b_m2d = np.sum(m2_dpnl[idx], axis=1)
+
+    def _ci(pt, arr):
+        lo, hi = np.percentile(arr, [2.5, 97.5])
+        return {"point": float(pt), "ci95": [round(float(lo), 4), round(float(hi), 4)]}
+
+    return {
+        "n_rounds": k,
+        "block_rounds": blk,
+        "n_boot": int(starts.shape[0]),
+        "ll_cal": _ci(np.mean(ll_cal), b_ll_cal),
+        "ll_mid": _ci(np.mean(ll_mid), b_ll_mid),
+        "ll_diff": _ci(np.mean(ll_cal) - np.mean(ll_mid), b_ll_diff),
+        "bss_vs_mid": _ci(1.0 - np.mean(bs_cal) / max(1e-9, np.mean(bs_mid)), b_bss),
+        "b1_hold_pnl": _ci(np.sum(b1_pnl), b_b1),
+        "m1_pnl": _ci(np.sum(m1_pnl), b_m1),
+        "m1_dpnl_exit": _ci(np.sum(m1_dpnl), b_m1d),
+        "m2_pnl": _ci(np.sum(m2_pnl), b_m2),
+        "m2_dpnl_exit": _ci(np.sum(m2_dpnl), b_m2d),
+    }
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Train residual GBDT & Bellman solver for X9~X12")
+    parser = argparse.ArgumentParser(description="Rolling Purged Walk-Forward Trainer for LGBM1~LGBM4 (Scheme-B GBDT + Platt-Tau + Bellman)")
     parser.add_argument("--arena-dir", type=str, default="", help="Path to live_arena_runner output directory")
     parser.add_argument("--db", type=str, default="", help="Path to SQLite historical database")
     parser.add_argument("--out-dir", type=str, default=str(STRATEGY_DIR / "_x9_x12_artifacts"))
     parser.add_argument("--step-seconds", type=int, default=4, help="Downsampling interval per round (3~5s)")
+    parser.add_argument("--train-days", type=int, default=6, help="Rolling train window in days")
+    parser.add_argument("--cal-days", type=int, default=2, help="Rolling calibration window in days")
+    parser.add_argument("--test-days", type=int, default=1, help="Rolling OOS test step in days")
+    parser.add_argument("--purge-rounds", type=int, default=1, help="Rounds purged at each split boundary")
+    parser.add_argument("--max-depth", type=int, default=2, help="Scheme-B max tree depth")
+    parser.add_argument("--num-leaves", type=int, default=4, help="Scheme-B max leaves per tree")
+    parser.add_argument("--reg-lambda", type=float, default=30.0, help="L2 leaf regularization (20~50 recommended)")
+    parser.add_argument("--frames-per-round", type=int, default=4, help="Random frames sampled per round for each bagged model")
+    parser.add_argument("--no-tau-cal", action="store_true", help="Disable tau/300 interaction and use pure 2-param Platt scaling")
+    parser.add_argument("--bootstrap", type=int, default=1000, help="Round-clustered Block Bootstrap iterations")
+    parser.add_argument("--block-rounds", type=int, default=1, help="Block size in rounds for Block Bootstrap")
+    parser.add_argument("--force-bellman-eval", action="store_true", help="Print Bellman OOS PnL comparison even when probability gate fails")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    feat_names = list(_CORE.CORE_MODEL_FEATURES)
 
     if args.db:
         samples = _load_sqlite_dataset(Path(args.db), step_seconds=args.step_seconds)
@@ -643,55 +923,164 @@ def main():
     else:
         raise SystemExit("请提供 --arena-dir 或 --db")
 
-    tr, cal, oos = _purged_split(samples, purge_rounds=1)
-    print(f"[DATA] source={src_desc} total={len(samples)} | train={len(tr)} | cal={len(cal)} | oos={len(oos)} (purged 1 round at splits)")
+    folds = _build_rolling_folds(
+        samples,
+        train_days=args.train_days,
+        cal_days=args.cal_days,
+        test_days=args.test_days,
+        purge_rounds=args.purge_rounds,
+    )
+    print(f"[DATA] source={src_desc} total_rows={len(samples)} | features={len(feat_names)} | rolling_folds={len(folds)} (purge>={max(1, args.purge_rounds)} round)")
 
-    prior_df = _fit_student_t_df(tr)
-    print(f"[PRIOR] Fitted Student-t df={prior_df}")
+    pooled_oos_samples = []
+    pooled_prior_p = []
+    pooled_raw_p = []
+    pooled_cal_p = []
+    pooled_m1_pnl = []
+    pooled_m2_pnl = []
+    trainer_kind = "unknown"
 
+    for f in folds:
+        tr, cal, oos = f["tr"], f["cal"], f["oos"]
+        f_df = _fit_student_t_df(tr)
+        f_models, trainer_kind = _train_ensemble(
+            tr,
+            prior_df=f_df,
+            feat_names=feat_names,
+            n_models=5,
+            max_depth=args.max_depth,
+            num_leaves=args.num_leaves,
+            reg_lambda=args.reg_lambda,
+            frames_per_round=args.frames_per_round,
+        )
+        f_cal = _fit_platt_calibrator(cal, f_models, f_df, feat_names, use_tau_term=not args.no_tau_cal)
+        raw_ens = _CORE.ResidualEnsembleModel({"prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": None})
+        cal_ens = _CORE.ResidualEnsembleModel({"prior_df": f_df, "feature_names": feat_names, "models": f_models, "calibrator": f_cal})
+
+        w_oos = _round_equal_weights(oos)
+        ys_f = np.array([s["y"] for s in oos], dtype=float)
+        mids_f = np.array([s["p_mid"] for s in oos], dtype=float)
+        prior_f = np.array([_CORE.student_t_cdf(s["z_spot"], df=f_df) for s in oos], dtype=float)
+        raw_f = np.array([raw_ens.predict(s["feats"], pp, s["tau"], 0.0)["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
+        cal_f = np.array([cal_ens.predict(s["feats"], pp, s["tau"], 0.0)["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
+
+        ll_c, ll_m, bss_c, ece_c = _eval_prob_metrics(cal_f, ys_f, mids_f, weights=w_oos)
+        print(
+            f"  [FOLD {f['fold']}] {f['label']} | rounds(tr={f['n_tr_rounds']},cal={f['n_cal_rounds']},oos={f['n_oos_rounds']})"
+            f" | df={f_df:.2f} | platt=(a={f_cal['a']:+.3f},b={f_cal['b']:.3f},c={f_cal['c']:+.3f})"
+            f" | OOS LogLoss={ll_c:.4f}(mid={ll_m:.4f}) BSS={bss_c:+.4f} ECE={ece_c:.4f}"
+        )
+
+        phi, sigma_eps, sigma_x_base = _fit_bellman_dynamics(cal, cal_ens)
+        f_tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base)
+        pooled_m1_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False))
+        pooled_m2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=True))
+
+        pooled_oos_samples.extend(oos)
+        pooled_prior_p.extend(prior_f.tolist())
+        pooled_raw_p.extend(raw_f.tolist())
+        pooled_cal_p.extend(cal_f.tolist())
+
+    # Pooled OOS probability summary (round-equal weighted)
+    w_pool = _round_equal_weights(pooled_oos_samples)
+    ys_pool = np.array([s["y"] for s in pooled_oos_samples], dtype=float)
+    mids_pool = np.array([s["p_mid"] for s in pooled_oos_samples], dtype=float)
+    ll_prior, ll_mid, bss_prior, ece_prior = _eval_prob_metrics(np.asarray(pooled_prior_p), ys_pool, mids_pool, weights=w_pool)
+    ll_raw, _, bss_raw, ece_raw = _eval_prob_metrics(np.asarray(pooled_raw_p), ys_pool, mids_pool, weights=w_pool)
+    ll_cal, _, bss_cal, ece_cal = _eval_prob_metrics(np.asarray(pooled_cal_p), ys_pool, mids_pool, weights=w_pool)
+
+    round_probs = _aggregate_round_probs(pooled_oos_samples, np.asarray(pooled_cal_p))
+    boot = _round_block_bootstrap(round_probs, pooled_m1_pnl, pooled_m2_pnl, n_boot=args.bootstrap, block_rounds=args.block_rounds)
+    prob_gate_pass = bool(bss_cal > 0.0 and ll_cal < ll_mid)
+
+    print(f"[POOLED OOS PROB] rounds={boot.get('n_rounds', 0)} | backend={trainer_kind} | Mid   : LogLoss={ll_mid:.4f}")
+    print(f"[POOLED OOS PROB] Prior : LogLoss={ll_prior:.4f} | BSS_vs_mid={bss_prior:+.4f} | ECE={ece_prior:.4f}")
+    print(f"[POOLED OOS PROB] Raw   : LogLoss={ll_raw:.4f} | BSS_vs_mid={bss_raw:+.4f} | ECE={ece_raw:.4f}")
+    print(
+        f"[POOLED OOS PROB] Cal   : LogLoss={ll_cal:.4f} (95%CI {boot['ll_cal']['ci95']}) | "
+        f"LogLoss_diff={boot['ll_diff']['point']:+.4f} (95%CI {boot['ll_diff']['ci95']}) | "
+        f"BSS_vs_mid={bss_cal:+.4f} (95%CI {boot['bss_vs_mid']['ci95']}) | ECE={ece_cal:.4f}"
+    )
+
+    if prob_gate_pass or args.force_bellman_eval:
+        gate_tag = "GATE PASS" if prob_gate_pass else "FORCED DIAGNOSTIC (PROB GATE NOT MET)"
+        b1_ent = sum(1 for r in pooled_m1_pnl if r["entered"])
+        m1_ex = sum(1 for r in pooled_m1_pnl if r["early_exited"])
+        m2_ex = sum(1 for r in pooled_m2_pnl if r["early_exited"])
+        print(f"[BELLMAN OOS EVAL - {gate_tag}] (BlockBootstrap n={boot['n_boot']}, block={boot['block_rounds']} rounds)")
+        print(f"  B1(Hold) : entries={b1_ent} | TotalPnL={boot['b1_hold_pnl']['point']:+.4f} USDT (95%CI {boot['b1_hold_pnl']['ci95']})")
+        print(
+            f"  M1(RN)   : entries={b1_ent}, early_exits={m1_ex} | TotalPnL={boot['m1_pnl']['point']:+.4f} (95%CI {boot['m1_pnl']['ci95']}) | "
+            f"dPnL_exit={boot['m1_dpnl_exit']['point']:+.4f} (95%CI {boot['m1_dpnl_exit']['ci95']})"
+        )
+        print(
+            f"  M2(CARA) : entries={b1_ent}, early_exits={m2_ex} | TotalPnL={boot['m2_pnl']['point']:+.4f} (95%CI {boot['m2_pnl']['ci95']}) | "
+            f"dPnL_exit={boot['m2_dpnl_exit']['point']:+.4f} (95%CI {boot['m2_dpnl_exit']['ci95']})"
+        )
+    else:
+        print(
+            f"[GATE LOCKED] 概率端未稳步满足 BSS_vs_mid > 0 ({bss_cal:+.4f}) 且 LogLoss < Mid_LogLoss ({ll_cal:.4f} vs {ll_mid:.4f})，"
+            "暂不放开 Bellman 早退比较（可用 --force-bellman-eval 强制查看诊断指标）。"
+        )
+
+    # Fit final deployment artifacts on latest rolling train+cal window
+    tr_dep, cal_dep, n_tr_dep, n_cal_dep = _select_deploy_split(samples, train_days=args.train_days, cal_days=args.cal_days, purge_rounds=args.purge_rounds)
     t0 = time.perf_counter()
-    models, trainer_kind = _train_ensemble(tr, prior_df=prior_df, n_models=5)
-    print(f"[GBDT] backend={trainer_kind}, models={len(models)}, train_time={time.perf_counter()-t0:.2f}s")
-
-    calibrators = _fit_calibrators(cal, models, prior_df=prior_df)
+    prior_df = _fit_student_t_df(tr_dep)
+    models, trainer_kind = _train_ensemble(
+        tr_dep,
+        prior_df=prior_df,
+        feat_names=feat_names,
+        n_models=5,
+        max_depth=args.max_depth,
+        num_leaves=args.num_leaves,
+        reg_lambda=args.reg_lambda,
+        frames_per_round=args.frames_per_round,
+    )
+    platt_cal = _fit_platt_calibrator(cal_dep, models, prior_df, feat_names, use_tau_term=not args.no_tau_cal)
     artifact = {
-        "version": 1,
+        "version": 2,
         "trained_at": datetime.now(TZ).strftime("%Y-%m-%d %H:%M:%S"),
         "source": src_desc,
         "trainer_backend": trainer_kind,
         "prior_df": prior_df,
-        "feature_names": _CORE.FEATURE_NAMES,
+        "feature_names": feat_names,
         "models": models,
-        "calibrators": calibrators,
+        "calibrator": platt_cal,
+        "calibrators": {},
+        "training_config": {
+            "max_depth": args.max_depth,
+            "num_leaves": args.num_leaves,
+            "reg_lambda": args.reg_lambda,
+            "frames_per_round": args.frames_per_round,
+            "use_tau_cal": not args.no_tau_cal,
+            "deploy_rounds": {"train": n_tr_dep, "cal": n_cal_dep},
+        },
+        "rolling_oos_summary": {
+            "prob_gate_pass": prob_gate_pass,
+            "ll_mid": round(ll_mid, 5),
+            "ll_cal": round(ll_cal, 5),
+            "bss_vs_mid": round(bss_cal, 5),
+            "ece_cal": round(ece_cal, 5),
+            "bootstrap": boot,
+        },
     }
     ens_path = out_dir / "lgbm_ensemble.json"
     ens_path.write_text(json.dumps(artifact, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
-    # Evaluate OOS probability quality
-    raw_ens = _CORE.ResidualEnsembleModel({**artifact, "calibrators": {}})
     cal_ens = _CORE.ResidualEnsembleModel(artifact)
-    ys_oos = np.array([s["y"] for s in oos], dtype=float)
-    mids_oos = np.array([s["p_mid"] for s in oos], dtype=float)
-    raw_p = np.array([raw_ens.predict(s["feats"], _CORE.student_t_cdf(s["z_spot"], df=prior_df), s["tau"], 0.0)["p_mean"] for s in oos])
-    cal_p = np.array([cal_ens.predict(s["feats"], _CORE.student_t_cdf(s["z_spot"], df=prior_df), s["tau"], 0.0)["p_mean"] for s in oos])
-
-    ll_raw, bss_raw, ece_raw = _eval_prob_metrics(raw_p, ys_oos, mids_oos)
-    ll_cal, bss_cal, ece_cal = _eval_prob_metrics(cal_p, ys_oos, mids_oos)
-    print(f"[OOS PROB] Raw : LogLoss={ll_raw:.4f} | BSS_vs_mid={bss_raw:+.4f} | ECE={ece_raw:.4f}")
-    print(f"[OOS PROB] Cal : LogLoss={ll_cal:.4f} | BSS_vs_mid={bss_cal:+.4f} | ECE={ece_cal:.4f}")
-
-    # Fit Bellman transition kernel & solve 3D DP tables
-    phi, sigma_eps, sigma_x_base = _fit_bellman_dynamics(cal, cal_ens)
+    phi, sigma_eps, sigma_x_base = _fit_bellman_dynamics(cal_dep, cal_ens)
     t1 = time.perf_counter()
     tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base)
     solve_sec = time.perf_counter() - t1
     bellman_path = out_dir / "bellman_v_table.npz"
     np.savez_compressed(bellman_path, **tables)
-    print(f"[BELLMAN] phi={phi:.3f}, sigma_eps={sigma_eps:.4f}, sigma_x={sigma_x_base:.3f} | solve_time={solve_sec:.2f}s | saved={bellman_path.name} ({bellman_path.stat().st_size} bytes)")
-
-    for label, ra in (("M1(RN)", False), ("M2(CARA)", True)):
-        ent, ex_n, d_pnl = _eval_early_exit_counterfactual(oos, cal_ens, tables, risk_averse=ra)
-        print(f"[OOS EXIT {label}] entries={ent}, early_exits={ex_n}, counterfactual_dPnL_exit={d_pnl:+.4f} USDT")
+    print(
+        f"[DEPLOY] rounds(tr={n_tr_dep},cal={n_cal_dep}) | df={prior_df} | "
+        f"platt=(a={platt_cal['a']:+.4f},b={platt_cal['b']:.4f},c={platt_cal['c']:+.4f}) | "
+        f"train_time={t1 - t0:.2f}s | bellman(phi={phi:.3f},sigma_eps={sigma_eps:.4f},sigma_x={sigma_x_base:.3f}) "
+        f"solve_time={solve_sec:.2f}s | saved={ens_path.name},{bellman_path.name}"
+    )
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""Shared causal runtime for X9~X12 ablation strategies (LGBM Residual Pricing + Bellman Optimal Stopping).
+"""Shared causal runtime for LGBM1~LGBM4 ablation strategies (LGBM Residual Pricing + Bellman Optimal Stopping).
 
-文件名以下划线开头，不会被策略加载器直接作为策略加载；X9~X12 通过 importlib 共享本模块与离线产物。
+文件名以下划线开头，不会被策略加载器直接作为策略加载；LGBM1~LGBM4 通过 importlib 共享本模块与离线产物。
 """
 from __future__ import annotations
 
@@ -55,6 +55,19 @@ FEATURE_NAMES = [
     "er_120",
     "sin_utc",
     "cos_utc",
+    "round_progress",
+]
+
+# Scheme-B pruned orthogonal feature subset for residual GBDT (matches 3k+ round budget)
+CORE_MODEL_FEATURES = [
+    "z_spot",
+    "prior_minus_mid",
+    "basis_z",
+    "sec_since_ref_move",
+    "jump_share",
+    "spread",
+    "ofi_10",
+    "mom_10",
     "round_progress",
 ]
 
@@ -428,14 +441,40 @@ def _interp_knots(xs: list[float], ys: list[float], x: float) -> float:
     return ys[lo] + w * (ys[hi] - ys[lo])
 
 
+def _apply_calibrator(p_raw: float, tau: float, calibrator: dict | None, legacy_calibrators: dict) -> float:
+    """Apply parametric Platt/Beta calibration (with optional tau/300 interaction) or legacy knots."""
+    if isinstance(calibrator, dict) and calibrator:
+        ctype = calibrator.get("type", "platt_tau")
+        t_norm = clamp(float(tau) / 300.0, 0.0, 1.0)
+        if ctype == "platt_tau":
+            a = float(calibrator.get("a", 0.0))
+            b = float(calibrator.get("b", 1.0))
+            c = float(calibrator.get("c", 0.0))
+            return sigmoid(a + (b + c * t_norm) * logit(p_raw))
+        if ctype == "beta_tau":
+            a = float(calibrator.get("a", 0.0))
+            b1 = float(calibrator.get("b1", 1.0))
+            b2 = float(calibrator.get("b2", 1.0))
+            c = float(calibrator.get("c", 0.0))
+            p_c = clamp(p_raw, 1e-4, 1.0 - 1e-4)
+            return sigmoid(a + (b1 + c * t_norm) * math.log(p_c) - (b2 + c * t_norm) * math.log(1.0 - p_c))
+    if isinstance(legacy_calibrators, dict) and legacy_calibrators:
+        bucket = "early" if tau > 180.0 else "mid" if tau > 60.0 else "late"
+        cal = legacy_calibrators.get(bucket) or legacy_calibrators.get("global")
+        if cal:
+            return _interp_knots(cal["x"], cal["y"], p_raw)
+    return p_raw
+
+
 class ResidualEnsembleModel:
-    """Residual Log-Odds GBDT Ensemble + Bucketed Calibration + LCB."""
+    """Residual Log-Odds GBDT Ensemble + Parametric Calibration + LCB."""
 
     def __init__(self, artifact: dict | None = None):
         self.artifact = artifact
         self.prior_df = float(artifact.get("prior_df", 5.0)) if artifact else 5.0
-        self.feature_names = list(artifact.get("feature_names", FEATURE_NAMES)) if artifact else list(FEATURE_NAMES)
+        self.feature_names = list(artifact.get("feature_names", CORE_MODEL_FEATURES)) if artifact else list(CORE_MODEL_FEATURES)
         self.models = artifact.get("models", []) if artifact else []
+        self.calibrator = artifact.get("calibrator") if artifact else None
         self.calibrators = artifact.get("calibrators", {}) if artifact else {}
 
     def predict(self, feats: dict, p_prior: float, tau: float, kappa: float = 0.50):
@@ -454,18 +493,13 @@ class ResidualEnsembleModel:
             preds = [p0, p1, p2]
         else:
             x_vec = [float(feats.get(fn, 0.0)) for fn in self.feature_names]
-            bucket = "early" if tau > 180.0 else "mid" if tau > 60.0 else "late"
-            cal = self.calibrators.get(bucket) or self.calibrators.get("global")
             preds = []
             for m_trees in self.models:
                 raw_delta = 0.0
                 for tr in m_trees:
                     raw_delta += _eval_tree(tr, x_vec)
                 p_raw = sigmoid(l_prior + clamp(raw_delta, -2.5, 2.5))
-                if cal:
-                    p_cal = _interp_knots(cal["x"], cal["y"], p_raw)
-                else:
-                    p_cal = p_raw
+                p_cal = _apply_calibrator(p_raw, tau, self.calibrator, self.calibrators)
                 preds.append(clamp(p_cal, 0.002, 0.998))
 
         p_mean = sum(preds) / len(preds)
@@ -671,7 +705,7 @@ def _interp_v_cont(tables: dict, gamma_eff: float, tau: float, x_val: float, eps
 
 
 def decide_x_strategy(context: dict, mode: str):
-    """Unified entry decision for X9(B0), X10(B1), X11(M1), X12(M2)."""
+    """Unified entry decision for LGBM1(B0), LGBM2(B1), LGBM3(M1), LGBM4(M2)."""
     if not context.get("data_quality", {}).get("ready", True):
         return None
     p = context["params"]
@@ -772,7 +806,7 @@ def decide_x_strategy(context: dict, mode: str):
 
 
 def should_exit_bellman(context: dict, risk_averse: bool = False):
-    """Online O(1) Bellman optimal stopping controller for X11(M1) and X12(M2)."""
+    """Online O(1) Bellman optimal stopping controller for LGBM3(M1) and LGBM4(M2)."""
     pos = context.get("position") or {}
     side = pos.get("side")
     if side not in ("up", "down"):
