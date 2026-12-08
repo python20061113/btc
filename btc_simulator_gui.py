@@ -100,6 +100,23 @@ def sign(v):return 1 if v>0 else -1 if v<0 else 0
 def finite(v):
  try:return math.isfinite(float(v))
  except (ValueError,TypeError):return False
+def _fmt_err(e):
+ msg=str(e).strip()
+ return (type(e).__name__+': '+msg) if msg else type(e).__name__
+def _avail_ram_mb():
+ if os.name!='nt':return None
+ try:
+  import ctypes
+  class _MemStat(ctypes.Structure):
+   _fields_=[('dwLength',ctypes.c_ulong),('dwMemoryLoad',ctypes.c_ulong),('ullTotalPhys',ctypes.c_ulonglong),
+    ('ullAvailPhys',ctypes.c_ulonglong),('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),
+    ('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),('ullAvailExtendedVirtual',ctypes.c_ulonglong)]
+  st=_MemStat();st.dwLength=ctypes.sizeof(st)
+  if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+   return float(st.ullAvailPhys)/(1024.0*1024.0)
+ except Exception:
+  pass
+ return None
 
 
 def validate(c):
@@ -130,6 +147,9 @@ def validate(c):
   if 'min_clean_rounds' in p and (not isinstance(p['min_clean_rounds'],int) or p['min_clean_rounds']<0):raise ValueError(p['name']+' min_clean_rounds须为非负整数')
 
 
+_S_TS,_S_MS,_S_RID,_S_TGT,_S_REF,_S_REV,_S_RRCV,_S_BC,_S_IMP=0,1,2,3,4,5,6,7,8
+
+
 class History:
  def __init__(self,db,c):
   self.db,self.c=db,c
@@ -141,45 +161,58 @@ class History:
     where.append('ts>=?');params.append(float(r_start_ms)/1000.0-max_lb-60.0)
    if r_end_ms is not None:
     where.append('ts<=?');params.append(float(r_end_ms)/1000.0+600.0)
-  sql='SELECT * FROM samples'+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY sample_ms,ts'
-  self.timeline=[dict(r) for r in db.execute(sql,params)]
-  for r in self.timeline:r['_ms']=r.get('sample_ms') or r['ts']*1000;r['_imputed']=False
-  self.timeline.sort(key=lambda r:r['_ms'])
+  sample_cols={r[1] for r in db.execute('PRAGMA table_info(samples)')}
+  sel_cols=['ts','sample_ms','round_id','target_price','reference_price','reference_event_ms','reference_recv_ms','book_connected']
+  for sc in ('spot_price','spot_event_ms','spot_recv_ms'):
+   sel_cols.append(sc if sc in sample_cols else 'NULL')
+  sql='SELECT '+','.join(sel_cols)+' FROM samples'+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY sample_ms,ts'
+  combined=[];intern=sys.intern
+  for row in db.execute(sql,params):
+   ts=row[0];sm=row[1];ms=sm if sm is not None else ts*1000
+   rid=intern(str(row[2])) if row[2] is not None else None
+   combined.append(((ts,ms,rid,row[3],row[4],row[5],row[6],row[7],False),(row[8],row[9],row[10])))
+  combined.sort(key=lambda item:item[0][_S_MS])
   # Fill only tiny recorder holes in memory. This is causal last-observation
   # carry-forward, never a database write and never future-price interpolation.
   actual_by_round={}
-  for row in self.timeline:actual_by_round.setdefault(row.get('round_id'),[]).append(row)
-  original_times=[row['_ms'] for row in self.timeline];synthetic=[]
+  for tup,_ in combined:actual_by_round.setdefault(tup[_S_RID],[]).append(tup)
+  original_times=[tup[_S_MS] for tup,_ in combined];synthetic=[]
   for meta in db.execute('SELECT id,start,end,market_id,target FROM rounds ORDER BY start'):
    rid,start,end,market_id,target=meta
    rows=actual_by_round.get(rid,[])
    if not rows or abs(float(end)-float(start)-300)>.01:continue
-   actual={int(row['ts']) for row in rows if start<=row['ts']<end}
+   actual={int(row[_S_TS]) for row in rows if start<=row[_S_TS]<end}
    missing=sorted(set(range(int(start),int(end)))-actual)
    if not 0<len(missing)<=MAX_IMPUTED_SAMPLE_SECONDS:continue
+   rid_i=intern(str(rid))
    for second in missing:
     sample_ms=second*1000+999
     index=bisect.bisect_right(original_times,sample_ms)-1
-    if index<0 or sample_ms-self.timeline[index]['_ms']>3000:continue
-    row=dict(self.timeline[index]);row.update(ts=float(second),sample_ms=sample_ms,_ms=sample_ms,
-      round_id=rid,market_id=market_id,target_price=target,_imputed=True)
-    synthetic.append(row)
-  self.timeline.extend(synthetic);self.timeline.sort(key=lambda r:r['_ms']);self.times=[r['_ms'] for r in self.timeline]
+    if index<0 or sample_ms-combined[index][0][_S_MS]>3000:continue
+    base_t,base_sp=combined[index]
+    synthetic.append(((float(second),sample_ms,rid_i,target,base_t[_S_REF],base_t[_S_REV],base_t[_S_RRCV],base_t[_S_BC],True),base_sp))
+  if synthetic:
+   combined.extend(synthetic);combined.sort(key=lambda item:item[0][_S_MS])
+  self.timeline=[item[0] for item in combined]
+  self.times=[t[_S_MS] for t in self.timeline]
   # Build the causal reference series once. Previously Strategy API v2 rebuilt and
   # copied the complete history at every decision, which was exact but quadratic.
   self.ref_times=[];self.ref_values=[]
   self.spot_times=[];self.spot_values=[]
-  for row in self.timeline:
-   value=row.get('reference_price');stamp=row.get('reference_event_ms') or row['_ms'];received=row.get('reference_recv_ms')
-   if finite(value) and stamp<=row['_ms'] and (received is None or received<=row['_ms']):
+  for t,sp in combined:
+   ms=t[_S_MS]
+   value=t[_S_REF];stamp=t[_S_REV] or ms;received=t[_S_RRCV]
+   if finite(value) and stamp<=ms and (received is None or received<=ms):
     stamp=int(stamp);value=float(value)
     if self.ref_times and stamp==self.ref_times[-1]:self.ref_values[-1]=value
     elif not self.ref_times or stamp>self.ref_times[-1]:self.ref_times.append(stamp);self.ref_values.append(value)
-   sval=row.get('spot_price');sstamp=row.get('spot_event_ms') or row['_ms'];srecv=row.get('spot_recv_ms')
-   if finite(sval) and sstamp<=row['_ms'] and (srecv is None or srecv<=row['_ms']):
+   sval,sp_ev,sp_rc=sp
+   sstamp=sp_ev or ms;srecv=sp_rc
+   if finite(sval) and sstamp<=ms and (srecv is None or srecv<=ms):
     sstamp=int(sstamp);sval=float(sval)
     if self.spot_times and sstamp==self.spot_times[-1]:self.spot_values[-1]=sval
     elif not self.spot_times or sstamp>self.spot_times[-1]:self.spot_times.append(sstamp);self.spot_values.append(sval)
+  del combined,actual_by_round,original_times,synthetic
   self._ref_seg_starts=build_segment_starts(self.ref_times)
   self._spot_seg_starts=build_segment_starts(self.spot_times)
   self._stat_cache={};self._round_history_cache={}
@@ -187,7 +220,7 @@ class History:
   self._spot_ctx_cache={};self._book_res_cache={};self._mkt_feat_cache={};self._book_levels_cache={};self._round_at_elapsed_cache={};self._blob_data_cache={}
   self._ofi_prefix=None
   self.by_round={}
-  for r in self.timeline:self.by_round.setdefault(r['round_id'],[]).append(r)
+  for r in self.timeline:self.by_round.setdefault(r[_S_RID],[]).append(r)
   self.conn=[tuple(r) for r in db.execute("SELECT recv_ms,connected FROM stream_events WHERE stream='prediction' ORDER BY recv_ms,id")]
   self.conn_times=[r[0] for r in self.conn]
   self.metadata={}
@@ -197,10 +230,10 @@ class History:
   i=bisect.bisect_right(self.times,ms)-1
   if i<0:return None
   r=self.timeline[i];age=self.c['signal_max_age_seconds']*1000
-  if ms-r['_ms']>age or r.get('reference_price') is None:return None
-  event=r.get('reference_event_ms');received=r.get('reference_recv_ms')
+  if ms-r[_S_MS]>age or r[_S_REF] is None:return None
+  event=r[_S_REV];received=r[_S_RRCV]
   if event is None or received is None or received>ms or ms-received>age or not 0<=ms-event<=REFERENCE_EVENT_MAX_AGE_MS:return None
-  return r['reference_price']
+  return r[_S_REF]
 
  def statistical_features(self,ms,current=None):
   """Gap-safe causal features shared with the live simulator."""
@@ -238,6 +271,7 @@ class History:
   self._pv_cache.clear();self._sv_cache.clear();self._rv_cache.clear();self._bv_cache.clear()
   self._spot_ctx_cache.clear();self._book_res_cache.clear();self._mkt_feat_cache.clear();self._book_levels_cache.clear();self._round_at_elapsed_cache.clear();self._blob_data_cache.clear()
   self._ofi_prefix=None
+  self.fees.clear()
   mid=int(r['market_id']);start,end=r['start']*1000,r['end']*1000
   self.books=[];self._book_cache={};self._book_feature_cache={}
   ob_topic='predictOrderbook/'+str(mid);ts_topic='predictTradingStatus/'+str(mid);ms_topic='predictMarketStatus/'+str(mid)
@@ -383,7 +417,7 @@ class History:
     res=(None,'missing_sample')
    else:
     sample=self.timeline[i]
-    if ms-sample['_ms']>1500 or sample['round_id']!=r['id'] or not sample.get('book_connected'):
+    if ms-sample[_S_MS]>1500 or sample[_S_RID]!=r['id'] or not sample[_S_BC]:
      res=(None,'sample_or_connection_gap')
     else:
      i=bisect.bisect_right(self.booktimes,ms)-1
@@ -612,11 +646,11 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   # Recorder samples arrive at a variable phase within each second. Replaying
   # directly at sample_ms made brief quote transitions eligible in only one of
   # live/history. Both engines now decide at the same mid-second phase.
-  strategy_second=int(recorded_sample['_ms']//1000)
+  strategy_second=int(recorded_sample[_S_MS]//1000)
   ms=strategy_second*1000+STRATEGY_TICK_OFFSET_MS
-  if strategy_second in processed_strategy_seconds or recorded_sample['_ms']>ms:continue
+  if strategy_second in processed_strategy_seconds or recorded_sample[_S_MS]>ms:continue
   processed_strategy_seconds.add(strategy_second)
-  s=dict(recorded_sample);s['_ms']=ms
+  s={'_ms':ms,'target_price':recorded_sample[_S_TGT]}
   elapsed=(ms-r['start']*1000)/1000
   if entry_ms is None:
    if not p['entry_start']<=elapsed<=p['entry_end']:continue
@@ -783,8 +817,8 @@ def validate_downloaded_database(path):
 
 def complete_round(h,r):
  rows=h.by_round.get(r['id'],[])
- buckets={int(row['ts']) for row in rows if r['start']<=row['ts']<r['end']}
- imputed={int(row['ts']) for row in rows if row.get('_imputed') and r['start']<=row['ts']<r['end']}
+ buckets={int(row[_S_TS]) for row in rows if r['start']<=row[_S_TS]<r['end']}
+ imputed={int(row[_S_TS]) for row in rows if row[_S_IMP] and r['start']<=row[_S_TS]<r['end']}
  actual_buckets=buckets-imputed
  expected=set(range(int(r['start']),int(r['end'])))
  reasons=[]
@@ -796,9 +830,9 @@ def complete_round(h,r):
  if r['final'] is None:reasons.append('missing_final')
  bad_target=bad_ref=bad_book=bad_fee=0
  for row in rows:
-  if not r['start']<=row['ts']<r['end']:continue
-  ms=row['_ms']
-  bad_target+=row.get('target_price') is None
+  if not r['start']<=row[_S_TS]<r['end']:continue
+  ms=row[_S_MS]
+  bad_target+=row[_S_TGT] is None
   bad_ref+=h.ref(ms) is None
   bad_book+=h.book(ms)[0] is None
   bad_fee+=h.fee(int(r['market_id']),ms) is None
@@ -934,8 +968,11 @@ def _backtest_worker_shard(task):
   rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
   rounds=[r for r in rounds if r['start']*1000>=cfg.get('_range_start_ms',float('-inf')) and r['end']*1000<=cfg.get('_range_end_ms',float('inf'))]
   rounds=[r for r in rounds if r['id'] in h.by_round and (not cfg['day'] or local(r['start'])[:10]==cfg['day']) and (not cfg['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in cfg['beijing_hours'])]
+  last_p=[0.0]
   def on_prog(done_n,tot_n,inc):
-   if sid==0:prog_q.put(('prog',sid,done_n,tot_n,inc))
+   nt=time.monotonic()
+   if done_n<=1 or done_n==tot_n or nt-last_p[0]>=0.4:
+    last_p[0]=nt;prog_q.put(('prog',sid,done_n,tot_n,inc))
   def on_live(rows,done_n,tot_n):
    prog_q.put(('live',sid,done_n,tot_n,rows))
   coverage,results,cash,risk_events=_simulate_round_loop(h,rounds,cfg,profiles,checkpoint,on_prog,on_live)
@@ -972,6 +1009,9 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
  if use_parallel:
   req_w=int(c.get('parallel_workers') or 0)
   n_workers=req_w if req_w>0 else min(len(c['profiles']),max(2,min(12,(os.cpu_count() or 4)-1)))
+  avail_mb=_avail_ram_mb()
+  if req_w<=0 and avail_mb is not None and avail_mb<n_workers*850.0:
+   n_workers=max(2,min(n_workers,int(avail_mb//850.0)))
   shards=_partition_profile_names(c['profiles'],n_workers)
   n_workers=len(shards)
   if n_workers<2:use_parallel=False
@@ -979,7 +1019,7 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
   import concurrent.futures
   mp_ctx=multiprocessing.get_context('spawn')
   total_est=len(rounds)
-  shard_live={};shard_done={i:0 for i in range(n_workers)}
+  shard_live={};shard_done={i:0 for i in range(n_workers)};shard_tot={}
   worker_cfg=copy.deepcopy(c);worker_cfg['profiles']=[]
   coverage=[];results={};cash={};risk_events={};rounds_meta=[]
   progress('正在启动 %d 核并行回测 %d 个策略（%d 局）…'%(n_workers,len(c['profiles']),total_est))
@@ -990,30 +1030,40 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers,mp_context=mp_ctx) as pool:
     futs=[pool.submit(_backtest_worker_shard,t) for t in tasks]
     last_emit=0.0
-    def _drain_q():
+    def _emit_status(force=False):
      nonlocal last_emit
+     import time as _t
+     now_t=_t.monotonic()
+     if not force and now_t-last_emit<0.25:return
+     if not shard_live and not any(shard_done.values()):return
+     last_emit=now_t
+     disp_tot=max(shard_tot.values()) if shard_tot else total_est
+     active_cnt=sum(1 for v in shard_done.values() if v>0)
+     avg_dn=int(round(sum(shard_done.values())/max(1,n_workers)))
+     min_dn=min(shard_done.values()) if shard_done else 0
+     max_dn=max(shard_done.values()) if shard_done else 0
+     progress('并行(%d核｜%d核运行中) 已分析 %s / %s 局（最慢 %s，最快 %s）'%(n_workers,active_cnt,avg_dn,disp_tot,min_dn,max_dn))
+     if on_live_update and shard_live:
+      on_live_update(list(shard_live.values()),avg_dn,disp_tot,n_workers)
+    def _drain_q():
      while True:
       try:msg=prog_q.get_nowait()
       except queue.Empty:break
       kind=msg[0]
       if kind=='prog':
        _,sid,dn,tn,inc=msg
-       shard_done[sid]=dn
-       if on_live_update is None:
-        progress('并行(%d核) 已分析 %s / %s 局%s'%(n_workers,dn,tn,'（跳过不完整局）' if inc else ''))
+       shard_done[sid]=dn;shard_tot[sid]=tn
       elif kind=='live':
        _,sid,dn,tn,rows=msg
-       shard_done[sid]=dn
+       shard_done[sid]=dn;shard_tot[sid]=tn
        for row in rows:shard_live[row['strategy']]=row
-     import time as _t
-     now_t=_t.monotonic()
-     if shard_live and (now_t-last_emit>=0.25):
-      last_emit=now_t
-      min_dn=min(shard_done.values()) if shard_done else 0
-      progress('并行(%d核) 已分析 %s / %s 局'%(n_workers,min_dn,total_est))
-      if on_live_update:
-       on_live_update(list(shard_live.values()),min_dn,total_est,n_workers)
+     _emit_status(False)
     while not all(f.done() for f in futs):
+     for fut in futs:
+      if fut.done():
+       err=fut.exception()
+       if err is not None:
+        cancel_ev.set();raise err
      if control is not None:
       if control['cancel'].is_set():cancel_ev.set()
       if control['pause'].is_set():pause_ev.set()
@@ -1023,14 +1073,13 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
       msg=prog_q.get(timeout=0.08)
       kind=msg[0]
       if kind=='prog':
-       _,sid,dn,tn,inc=msg;shard_done[sid]=dn
-       if on_live_update is None:progress('并行(%d核) 已分析 %s / %s 局%s'%(n_workers,dn,tn,'（跳过不完整局）' if inc else ''))
+       _,sid,dn,tn,inc=msg;shard_done[sid]=dn;shard_tot[sid]=tn
       elif kind=='live':
-       _,sid,dn,tn,rows=msg;shard_done[sid]=dn
+       _,sid,dn,tn,rows=msg;shard_done[sid]=dn;shard_tot[sid]=tn
        for row in rows:shard_live[row['strategy']]=row
       _drain_q()
      except queue.Empty:pass
-    _drain_q()
+    _drain_q();_emit_status(True)
     for fut in futs:
      sid,res_s,cash_s,risk_s,cov_s,rmeta=fut.result()
      results.update(res_s);cash.update(cash_s);risk_events.update(risk_s)
@@ -1168,9 +1217,9 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
   skipped=complete_round(h,r)
   assert not skipped['complete'] and skipped['missing_seconds']==1
   h.by_round[r['id']]=saved
-  saved_target=saved[10]['target_price'];saved[10]['target_price']=None
+  saved_row=saved[10];saved[10]=saved_row[:_S_TGT]+(None,)+saved_row[_S_TGT+1:]
   assert not complete_round(h,r)['complete']
-  saved[10]['target_price']=saved_target
+  saved[10]=saved_row
   incomplete=dict(r,final=None)
   assert not complete_round(h,incomplete)['complete']
   hold=copy.deepcopy(p);hold['tp']=100
@@ -1554,7 +1603,7 @@ class DesktopApp:
   self.busy=True;self.set_progress('indeterminate','正在读取/刷新数据文件和时间范围…')
   def worker():
    try:self.events.put(('loaded',read_dataset(path)))
-   except Exception as e:self.events.put(('error',str(e)))
+   except Exception as e:self.events.put(('error',_fmt_err(e)))
   threading.Thread(target=worker,daemon=True).start()
 
  def poll(self):
@@ -1839,7 +1888,7 @@ class DesktopApp:
    try:
     write_backtest_export(destination,output_dirs,strategy_files,summary_rows,manifest)
     self.events.put(('export_done',str(destination)))
-   except Exception as error:self.events.put(('export_error',str(error)))
+   except Exception as error:self.events.put(('export_error',_fmt_err(error)))
   threading.Thread(target=worker,daemon=True).start()
 
  def summary_for_result(self,result):
@@ -2127,7 +2176,7 @@ class DesktopApp:
     partial=control.get('partial')
     if partial and Path(partial).is_dir():shutil.rmtree(partial,ignore_errors=True)
     self.events.put(('backtest_cancelled',task_id))
-   except Exception as e:self.events.put(('backtest_error',(task_id,str(e))))
+   except Exception as e:self.events.put(('backtest_error',(task_id,_fmt_err(e))))
   # Normalize the multi-profile keys in one main-thread queue delivery.
   threading.Thread(target=worker,daemon=True).start()
 
