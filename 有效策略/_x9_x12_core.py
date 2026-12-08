@@ -801,6 +801,18 @@ def decide_x_strategy(context: dict, mode: str):
             continue
         if float(ask) - float(bid) > float(p["max_spread"]) + 1e-9:
             continue
+        if p.get("require_spot_alignment"):
+            d_sign = 1.0 if side == "up" else -1.0
+            bz = float(feats.get("basis_z", 0.0)) * d_sign
+            m10 = float(feats.get("mom_10", 0.0)) * d_sign
+            o10 = float(feats.get("ofi_10", 0.0)) * d_sign
+            if (
+                bz < float(p.get("min_align_basis_z", -0.20))
+                or m10 < float(p.get("min_align_mom_10", -0.30))
+                or o10 < float(p.get("min_align_ofi_10", -0.35))
+                or (bz <= 0.0 and m10 <= 0.0 and o10 <= 0.0)
+            ):
+                continue
         c_in = fees.break_even_probability(min(0.99, float(ask) + slip_buf))
         if not finite(c_in) or c_in >= 1.0:
             continue

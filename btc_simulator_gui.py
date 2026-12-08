@@ -990,6 +990,7 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
   while pause.is_set():
    if cancel.wait(.05):raise BacktestCancelled()
  validate(c);path=Path(c['database']).expanduser()
+ if c.get('strategy_folder') and not c.get('_safety_limits'):load_safety(c['strategy_folder'],c)
  checkpoint()
  if not path.is_file():raise ValueError('找不到数据库：'+str(path))
  db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row

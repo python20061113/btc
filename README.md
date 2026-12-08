@@ -88,6 +88,9 @@
 仓库内置 **LGBM 系列**（按系列筛选可见，共 4 个消融策略，与 `X / Y / Z / W / 旧系列` 并列）：
 - `LGBM1_先验纯持有_B0基线`：Student-t 现货去偏解析先验 + 固定下单 + 持有结算
 - `LGBM2_残差纯持有_B1基线`：方案 B 浅树强正则残差 GBDT（`max_depth=2, num_leaves=4, reg_lambda=30`、9 维核心特征、局级等权采样）+ 全局 Platt-Tau 参数化校准 + LCB + 0.25 凯利
+- `LGBM2A_高EV狙击纯持有`：`LGBM2` 精简高赔率狙击变种（`ask ∈ [0.25, 0.78]`、`min_ev=0.065`、`kelly=0.32`）
+- `LGBM2B_中后段精准纯持有`：`LGBM2` 中后段窗口聚焦变种（`120~270s`、`ask ∈ [0.22, 0.80]`、`min_ev=0.045`）
+- `LGBM2C_现货顺势防飞刀`：`LGBM2` 现货基差/动量/订单流同向确认防接飞刀变种（`require_spot_alignment=True`）
 - `LGBM3_Bellman风险中性_M1`：`LGBM2` 定价 + 风险中性有限期 3D Bellman 最优停时提前退出
 - `LGBM4_Bellman风险厌恶_M2`：`LGBM2` 定价 + 日内亏损预算耦合 CARA Bellman 最优停时
 
