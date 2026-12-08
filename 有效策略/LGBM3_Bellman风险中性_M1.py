@@ -73,8 +73,8 @@ STRATEGY = {
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
     "min_hold_seconds": 15.0,
-    "exit_ucb_kappa": 0.60,
-    "bellman_min_advantage": 0.015,
+    "exit_ucb_kappa": 0.50,
+    "bellman_min_advantage": 0.012,
 }
 
 

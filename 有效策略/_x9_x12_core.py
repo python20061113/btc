@@ -873,7 +873,7 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
     if feats is None:
         return None
 
-    exit_kappa = float(p.get("exit_ucb_kappa", 0.60))
+    exit_kappa = float(p.get("exit_ucb_kappa", 0.50))
     pred = model.predict(feats, bundle["p_prior"], bundle["tau"], kappa=exit_kappa, p_mid=bundle["p_mid"])
     p_side = pred["p_ucb_up"] if side == "up" else pred["p_ucb_down"]
     p_side = clamp(p_side, 0.002, 0.998)
@@ -905,7 +905,7 @@ def should_exit_bellman(context: dict, risk_averse: bool = False):
     u_exit = float(_cara_u(b_net, gamma_eff))
     r_exit = (1.0 - q_fail) * u_exit + q_fail * v_cont
 
-    min_advantage = float(p.get("bellman_min_advantage", 0.015))
+    min_advantage = float(p.get("bellman_min_advantage", 0.012))
     if r_exit > v_cont + min_advantage:
         tag = "M2_bellman_cara_exit" if risk_averse else "M1_bellman_rn_exit"
         return f"{tag}(b={b_net:.3f},p={p_side:.3f},eps={eps_now:+.3f})"

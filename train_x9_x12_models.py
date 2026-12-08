@@ -571,7 +571,7 @@ def _train_ensemble(
     num_leaves: int = 4,
     reg_lambda: float = 30.0,
     frames_per_round: int = 4,
-    base_mode: str = "mid",
+    base_mode: str = "prior",
 ):
     feat_names = list(feat_names or _CORE.CORE_MODEL_FEATURES)
     by_round = defaultdict(list)
@@ -678,7 +678,7 @@ def _fit_platt_calibrator(
     feat_names: list[str],
     use_tau_term: bool = True,
     reg_l2: float = 0.5,
-    base_mode: str = "mid",
+    base_mode: str = "prior",
 ) -> dict:
     """Global parametric Platt scaling with optional smooth tau/300 slope interaction."""
     if not cal_samples or not models:
@@ -833,9 +833,9 @@ def _eval_oos_round_pnl(
     model: _CORE.ResidualEnsembleModel,
     tables: dict,
     risk_averse: bool,
-    exit_ucb_kappa: float = 0.60,
+    exit_ucb_kappa: float = 0.50,
     min_hold_seconds: float = 15.0,
-    bellman_min_adv: float = 0.015,
+    bellman_min_adv: float = 0.012,
 ) -> list[dict]:
     """Simulate per-round B1 hold vs Bellman early-exit PnL matching LGBM2~LGBM4 sizing rules."""
     by_r = defaultdict(list)
@@ -982,10 +982,10 @@ def main():
     parser.add_argument("--reg-lambda", type=float, default=30.0, help="L2 leaf regularization (20~50 recommended)")
     parser.add_argument("--frames-per-round", type=int, default=4, help="Random frames sampled per round for each bagged model")
     parser.add_argument("--no-tau-cal", action="store_true", help="Disable tau/300 interaction and use pure 2-param Platt scaling")
-    parser.add_argument("--base-mode", choices=["mid", "prior"], default="mid", help="Base log-odds anchor (mid or prior)")
-    parser.add_argument("--exit-ucb-kappa", type=float, default=0.60, help="UCB multiplier on exit-side probability")
+    parser.add_argument("--base-mode", choices=["mid", "prior"], default="prior", help="Base log-odds anchor (prior or mid)")
+    parser.add_argument("--exit-ucb-kappa", type=float, default=0.50, help="UCB multiplier on exit-side probability")
     parser.add_argument("--min-hold-seconds", type=float, default=15.0, help="Cooldown seconds before Bellman early exit is allowed")
-    parser.add_argument("--bellman-min-adv", type=float, default=0.015, help="Minimum utility advantage threshold to trigger early exit")
+    parser.add_argument("--bellman-min-adv", type=float, default=0.012, help="Minimum utility advantage threshold to trigger early exit")
     parser.add_argument("--bootstrap", type=int, default=1000, help="Round-clustered Block Bootstrap iterations")
     parser.add_argument("--block-rounds", type=int, default=1, help="Block size in rounds for Block Bootstrap")
     parser.add_argument("--force-bellman-eval", action="store_true", help="Print Bellman OOS PnL comparison even when probability gate fails")

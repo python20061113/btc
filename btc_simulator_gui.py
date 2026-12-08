@@ -971,7 +971,7 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
   if len(rounds)<6:use_parallel=False
  if use_parallel:
   req_w=int(c.get('parallel_workers') or 0)
-  n_workers=req_w if req_w>0 else min(len(c['profiles']),max(2,min(6,(os.cpu_count() or 4)-1)))
+  n_workers=req_w if req_w>0 else min(len(c['profiles']),max(2,min(12,(os.cpu_count() or 4)-1)))
   shards=_partition_profile_names(c['profiles'],n_workers)
   n_workers=len(shards)
   if n_workers<2:use_parallel=False
@@ -1403,7 +1403,7 @@ class DesktopApp:
   ttk.Button(strategies,text='全选策略',command=lambda:self.set_all_backtest_strategies(True)).pack(side='left',padx=3)
   ttk.Button(strategies,text='▶ 回测所选策略',style='Accent.TButton',command=self.backtest).pack(side='left',padx=6)
   self.pause_backtest_button=ttk.Button(strategies,text='暂停回测',command=self.toggle_backtest_pause,state='disabled');self.pause_backtest_button.pack(side='left',padx=3)
-  ttk.Checkbutton(strategies,text='多核并行',variable=self.parallel_backtest_var).pack(side='left',padx=(8,4))
+  ttk.Checkbutton(strategies,text='多核并行(%d核)'%max(2,min(12,(os.cpu_count() or 4)-1)),variable=self.parallel_backtest_var).pack(side='left',padx=(8,4))
   ttk.Button(strategies,text='📊 实时看盘',command=lambda:self.notebook.select(self.live_rank_tab)).pack(side='left',padx=3)
   ttk.Button(strategies,text='说明',command=self.help).pack(side='right')
   folder_bar=ttk.Frame(card2_wrap,style='Card.TFrame');folder_bar.pack(fill='x')
