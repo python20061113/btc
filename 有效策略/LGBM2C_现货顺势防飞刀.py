@@ -67,7 +67,7 @@ STRATEGY = {
     "min_ev": 0.045,
     "lcb_kappa": 0.50,
     "kelly_fraction": 0.28,
-    "kelly_bankroll": 100.0,
+    "kelly_bankroll": 25.0,
     "max_stake": 5.00,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,

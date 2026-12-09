@@ -865,7 +865,7 @@ def decide_x_strategy(context: dict, mode: str):
         stake = round(min(float(p["stake"]), safe_cap), 2)
     else:
         kelly_f = best["ev"] / max(1e-6, 1.0 - best["c_in"])
-        raw_stake = float(p.get("kelly_fraction", 0.25)) * kelly_f * float(p.get("kelly_bankroll", 100.0))
+        raw_stake = float(p.get("kelly_fraction", 0.25)) * kelly_f * float(p.get("kelly_bankroll", 25.0))
         stake = round(clamp(raw_stake, min_stake, min(float(p.get("max_stake", 5.0)), safe_cap)), 2)
 
     if stake < min_stake:

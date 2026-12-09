@@ -619,6 +619,22 @@ class PaperSession:
         ready = (cont + 1e-9 >= req_sec) and (clean_rounds >= req_rounds)
         return cont, req_sec, clean_rounds, req_rounds, ready, self.history_stitched
 
+    def daily_risk_status(self):
+        """Return (locked, remaining_risk, daily_limit) based on safety limits and strategy self-lock buffer."""
+        limits = getattr(self.safety, "LIMITS", None) if self.safety else None
+        daily_limit = limits.get("max_daily_loss_usdt") if isinstance(limits, dict) else None
+        if not finite(daily_limit):
+            return False, None, None
+        limit_val = float(daily_limit)
+        remaining = max(0.0, limit_val + float(self.daily_realized))
+        if float(self.daily_realized) <= -limit_val + 1e-9:
+            return True, remaining, limit_val
+        buf = float(self.profile.get("daily_safety_buffer") or 0.0)
+        min_stake = float(self.profile.get("min_stake") or 0.0)
+        if (buf > 0.0 or min_stake > 0.0) and (remaining - buf + 1e-9 < max(min_stake, 0.01)):
+            return True, remaining, limit_val
+        return False, remaining, limit_val
+
     def update(self, snapshot):
         now_ms, round_info = snapshot["now_ms"], snapshot.get("round")
         strategy_second = now_ms // 1000
@@ -999,6 +1015,7 @@ class LiveSimulationPanel:
         self.sessions = {}
         self.selected_strategies = []
         self.warmup_announced_map = {}
+        self.risk_locked_announced_map = {}
         self.active_tab = "log"
         self.selector_window = None
         self.last_rank_refresh = 0.0
@@ -1148,7 +1165,7 @@ class LiveSimulationPanel:
         rank_specs = (
             ("rank", "#", 32, "center"),
             ("name", "策略名称", 155, "w"),
-            ("status", "状态", 52, "center"),
+            ("status", "状态", 64, "center"),
             ("trades", "平仓(胜/负)", 76, "center"),
             ("realized", "已实现", 68, "e"),
             ("unrealized", "浮动", 62, "e"),
@@ -1161,6 +1178,7 @@ class LiveSimulationPanel:
         self.rank_tree.tag_configure("pos", foreground=self.GREEN)
         self.rank_tree.tag_configure("neg", foreground=self.RED)
         self.rank_tree.tag_configure("flat", foreground="#cbd5e1")
+        self.rank_tree.tag_configure("locked", foreground=self.RED)
         rank_scroll = ttk.Scrollbar(self.rank_frame, orient="vertical", command=self.rank_tree.yview)
         self.rank_tree.configure(yscrollcommand=rank_scroll.set)
         self.rank_tree.pack(side="left", fill="both", expand=True)
@@ -1453,8 +1471,10 @@ class LiveSimulationPanel:
             for sess in self.sessions.values():
                 sess.daily_key = today
                 sess.daily_realized = 0.0
+            self.risk_locked_announced_map.clear()
             self.saved_daily = None
             self.save_daily_risk()
+            self.refresh_leaderboard(self.last_snapshot, force=True)
         else:
             try:
                 path = Path(self.cb["risk_path"]());path.parent.mkdir(parents=True, exist_ok=True)
@@ -1534,12 +1554,20 @@ class LiveSimulationPanel:
         history_db = self.cb["history_db"]()
         self.sessions = {}
         self.warmup_announced_map = {}
+        self.risk_locked_announced_map = {}
+        inherited_locked = []
+        inherited_neg = []
         for n, rt in zip(names, runtimes):
             d_pnl = daily_map.get(n, daily_map.get("__legacy__", 0.0) if len(names) == 1 else 0.0)
             sess = PaperSession(rt, preload, d_pnl, daily_key)
             sess.history_db_path = history_db
             self.sessions[n] = sess
             self.warmup_announced_map[n] = False
+            if sess.daily_risk_status()[0]:
+                self.risk_locked_announced_map[n] = True
+                inherited_locked.append((n, sess.daily_realized))
+            elif sess.daily_realized < -1e-9:
+                inherited_neg.append((n, sess.daily_realized))
         self.session = next(iter(self.sessions.values()))
         self.saved_daily = None
         self.save_daily_risk()
@@ -1563,6 +1591,13 @@ class LiveSimulationPanel:
             self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % names[0])
             self.add_log("开始：" + names[0])
             self.add_log("今日风控账本：%+.4f U" % self.session.daily_realized)
+        if inherited_locked:
+            preview = "、".join("%s(%+.2fU)" % (n, p) for n, p in inherited_locked[:6])
+            suffix = "…等共%d个" % len(inherited_locked) if len(inherited_locked) > 6 else ""
+            self.add_log("⚠ 继承今日历史日亏，以下 %d 个策略已触及日额停盘线（不开新仓，可点“重置今日额度”解除）：%s%s" % (len(inherited_locked), preview, suffix))
+        if inherited_neg and len(names) > 1:
+            worst = min(p for _, p in inherited_neg)
+            self.add_log("提示：另有 %d 个策略继承了今日已有亏损（最大 %+.2f U），可按需点“重置今日额度”" % (len(inherited_neg), worst))
         self.add_log("历史预热：%d条；不足时自动等待实时数据补齐" % len(preload))
         if tp_ov is not None or sl_ov is not None:
             parts = []
@@ -1682,6 +1717,7 @@ class LiveSimulationPanel:
         self.feed = self.session = self.last_snapshot = None
         self.sessions = {}
         self.warmup_announced_map = {}
+        self.risk_locked_announced_map = {}
         self.locked = False;self.started_at = None
         self.price_points.clear();self.log.delete(0, "end")
         for item in self.rank_tree.get_children():
@@ -1750,8 +1786,9 @@ class LiveSimulationPanel:
             total = sess.realized + unrl
             win_rate = (sess.wins / len(sess.closed_trades)) if sess.closed_trades else 0.0
             _, _, _, _, ready, _ = sess.warmup_status(now_ms, rstart)
+            risk_locked, _, _ = sess.daily_risk_status()
             pos_str = "—" if not pos else ("%s %.1f" % ("涨" if pos["side"] == "up" else "跌", pos["cost"]))
-            rows.append((total, sess.realized, win_rate, len(sess.closed_trades), name, ready, sess.wins, sess.losses, unrl, pos_str))
+            rows.append((total, sess.realized, win_rate, len(sess.closed_trades), name, ready, sess.wins, sess.losses, unrl, pos_str, risk_locked))
         rows.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
         return rows
 
@@ -1764,7 +1801,7 @@ class LiveSimulationPanel:
         now_ms = snapshot["now_ms"] if snapshot else int(time.time() * 1000)
         rstart = (snapshot.get("round") or {}).get("start") if snapshot else None
         rows = self._ranked_rows(now_ms, rstart)
-        sig = tuple((r[4], round(r[0], 4), r[3], r[5], r[9]) for r in rows)
+        sig = tuple((r[4], round(r[0], 4), r[3], r[5], r[9], r[10]) for r in rows)
         if not force and sig == self.last_rank_sig:
             self.last_rank_refresh = now_m
             return
@@ -1772,10 +1809,11 @@ class LiveSimulationPanel:
         self.last_rank_refresh = now_m
         for item in self.rank_tree.get_children():
             self.rank_tree.delete(item)
-        for idx, (total, realized, _wr, n_tr, name, ready, wins, losses, unrl, pos_str) in enumerate(rows, 1):
-            tag = "pos" if total > 1e-9 else "neg" if total < -1e-9 else "flat"
+        for idx, (total, realized, _wr, n_tr, name, ready, wins, losses, unrl, pos_str, risk_locked) in enumerate(rows, 1):
+            status_text = "日额停盘" if risk_locked else ("就绪" if ready else "预热")
+            tag = "locked" if risk_locked else ("pos" if total > 1e-9 else "neg" if total < -1e-9 else "flat")
             self.rank_tree.insert("", "end", values=(
-                idx, name, "就绪" if ready else "预热", "%d(%d/%d)" % (n_tr, wins, losses),
+                idx, name, status_text, "%d(%d/%d)" % (n_tr, wins, losses),
                 "%+.3f" % realized, "%+.3f" % unrl, "%+.3f" % total, pos_str,
             ), tags=(tag,))
 
@@ -1810,18 +1848,30 @@ class LiveSimulationPanel:
         elapsed = max(0, int(time.time() - self.started_at)) if self.started_at else 0
 
         if len(self.sessions) == 1:
-            sess = next(iter(self.sessions.values()))
+            name = next(iter(self.sessions))
+            sess = self.sessions[name]
             position = sess.position
             position_text = "无持仓" if not position else "%s %.2fU｜浮动 %s" % ("涨" if position["side"] == "up" else "跌", position["cost"], "—" if sess.last_mark is None else "%+.4f" % sess.last_mark)
             self.account_text.set("余额 %.4f U｜已实现 %+.4f U｜今日风控 %+.4f U\n%s｜交易 %d｜%d胜/%d负\n已运行 %02d:%02d｜原始策略数据仅保留最近1小时" %
                 (sess.cash, sess.realized, sess.daily_realized, position_text, sess.trade_count, sess.wins, sess.losses, elapsed // 60, elapsed % 60))
             cont, req_s, c_r, r_r, ready, stitched = sess.warmup_status(snapshot["now_ms"], rstart)
+            risk_locked, _, daily_limit = sess.daily_risk_status()
             p_sec = min(1.0, cont / req_s) if req_s > 0 else 1.0
             p_rnd = min(1.0, c_r / r_r) if r_r > 0 else 1.0
             pct = min(100.0, min(p_sec, p_rnd) * 100.0)
             self.warmup_bar["value"] = pct
             self.warmup_pct.set("%.0f%%" % pct)
-            if ready:
+            if risk_locked:
+                self.warmup_var.set("⚠ 日额停盘（今日风控 %+.2f / -%.2f U，可点“重置今日额度”解除）" % (sess.daily_realized, daily_limit))
+                self.warmup_label.configure(fg=self.RED)
+                self.live_status.set("运行中 · 日额停盘（可点重置今日额度）")
+                if not self.risk_locked_announced_map.get(name):
+                    self.risk_locked_announced_map[name] = True
+                    self.add_log("⚠ 今日风控 %+.2f U 已触及日额停盘线，今日停止开新仓（可点“重置今日额度”解除）" % sess.daily_realized)
+            elif ready:
+                if self.risk_locked_announced_map.get(name):
+                    self.risk_locked_announced_map[name] = False
+                    self.live_status.set("运行中 · 数据已完整对接")
                 tag = "历史库已无缝对接" if stitched else "已满足策略所需窗口"
                 self.warmup_var.set("✓ 数据已完整对接（%s）· 策略正式运行中（已连续 %d 秒）" % (tag, int(cont)))
                 self.warmup_label.configure(fg=self.GREEN)
@@ -1830,6 +1880,7 @@ class LiveSimulationPanel:
                     self.live_status.set("运行中 · 数据已完整对接")
                     self.add_log("✓ %s，数据已完整对接，策略正式开始运行！" % tag)
             else:
+                self.risk_locked_announced_map[name] = False
                 rem_s = max(0, int(math.ceil(req_s - cont)))
                 if r_r > 0 and c_r < r_r:
                     self.warmup_var.set("数据预热中：已连续 %d/%d 秒｜完整局 %d/%d（等待历史库重合对接…）" % (int(cont), int(req_s), c_r, r_r))
@@ -1843,13 +1894,15 @@ class LiveSimulationPanel:
         else:
             rows = self._ranked_rows(snapshot["now_ms"], rstart)
             ready_cnt = sum(1 for r in rows if r[5])
+            locked_cnt = sum(1 for r in rows if r[10])
             total_closed = sum(r[3] for r in rows)
             total_wins = sum(r[6] for r in rows)
             total_losses = sum(r[7] for r in rows)
             sum_total = sum(r[0] for r in rows)
             top1 = rows[0]
-            self.account_text.set("同测 %d 模型｜就绪 %d/%d｜平仓 %d (%d胜/%d负)｜累计总盈亏 %+.4f U\n领跑 #%s (%+.4f U)｜已运行 %02d:%02d" %
-                (len(rows), ready_cnt, len(rows), total_closed, total_wins, total_losses, sum_total, top1[4], top1[0], elapsed // 60, elapsed % 60))
+            lock_seg = ("｜日额停盘 %d" % locked_cnt) if locked_cnt else ""
+            self.account_text.set("同测 %d 模型｜就绪 %d/%d%s｜平仓 %d (%d胜/%d负)｜累计总盈亏 %+.4f U\n领跑 #%s (%+.4f U)｜已运行 %02d:%02d" %
+                (len(rows), ready_cnt, len(rows), lock_seg, total_closed, total_wins, total_losses, sum_total, top1[4], top1[0], elapsed // 60, elapsed % 60))
             self.refresh_leaderboard(snapshot)
 
             pcts = []
@@ -1870,6 +1923,12 @@ class LiveSimulationPanel:
                     self.add_log("✓ [%s] 预热就绪，开始实盘判断" % name)
                 elif not ready and self.warmup_announced_map.get(name):
                     self.warmup_announced_map[name] = False
+                risk_locked, _, _ = sess.daily_risk_status()
+                if risk_locked and not self.risk_locked_announced_map.get(name):
+                    self.risk_locked_announced_map[name] = True
+                    self.add_log("⚠ [%s] 今日风控 %+.2f U 已触及日额停盘线，今日停止开新仓" % (name, sess.daily_realized))
+                elif not risk_locked:
+                    self.risk_locked_announced_map[name] = False
             avg_pct = min(100.0, sum(pcts) / len(pcts)) if pcts else 0.0
             self.warmup_bar["value"] = avg_pct
             self.warmup_pct.set("%d/%d" % (ready_cnt, len(rows)))
