@@ -1358,7 +1358,6 @@ class DesktopApp:
   if not saved_folder or not Path(saved_folder).expanduser().is_dir():
    saved_folder=default_strategy_folder()
   self.strategy_folder=tk.StringVar(value=saved_folder)
-  self.parallel_backtest_var=tk.BooleanVar(value=bool(self.settings.get('parallel_backtest',True)))
   self.tp_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('tp_override')))
   self.sl_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('stop_loss_override')))
   self.backtest_range_start=tk.StringVar(value=self.settings.get('backtest_range_start',''))
@@ -1391,33 +1390,38 @@ class DesktopApp:
   style.configure('Treeview.Heading',font=('Microsoft YaHei UI',10,'bold'),background='#f1f5f9',foreground='#1e293b',padding=(8,7),relief='flat')
   style.map('Treeview',background=[('selected','#dbeafe')],foreground=[('selected','#0f172a')])
   style.configure('Main.TNotebook',background=BG_APP,borderwidth=0,tabmargins=(0,6,0,0))
-  style.configure('Main.TNotebook.Tab',font=('Microsoft YaHei UI',10,'bold'),padding=(18,8),background='#e2e8f0',foreground='#475569',borderwidth=0)
+  style.configure('Main.TNotebook.Tab',font=('Microsoft YaHei UI',10,'bold'),padding=(14,4),background='#e2e8f0',foreground='#475569',borderwidth=0)
   style.map('Main.TNotebook.Tab',foreground=[('selected','#1d4ed8'),('active','#0f172a')],background=[('selected','#ffffff'),('active','#f1f5f9')])
   style.configure('Accent.Horizontal.TProgressbar',troughcolor='#cbd5e1',background='#2563eb',bordercolor='#cbd5e1',lightcolor='#2563eb',darkcolor='#2563eb',thickness=8)
   style.configure('Live.Horizontal.TProgressbar',troughcolor='#1e293b',background='#10b981',bordercolor='#1e293b',lightcolor='#10b981',darkcolor='#10b981',thickness=8)
   style.configure('Real.Horizontal.TProgressbar',troughcolor='#1e293b',background='#10b981',bordercolor='#1e293b',lightcolor='#10b981',darkcolor='#10b981',thickness=8)
 
-  mode_bar=tk.Frame(root,bg='#0f172a',padx=16,pady=10);mode_bar.pack(fill='x')
+  mode_bar=tk.Frame(root,bg='#0f172a',padx=12,pady=5);mode_bar.pack(fill='x')
   brand=tk.Frame(mode_bar,bg='#0f172a');brand.pack(side='left',padx=(0,18))
   tk.Label(brand,text='BTC 5M QUANT',bg='#0f172a',fg='#f8fafc',font=('Segoe UI',13,'bold')).pack(anchor='w')
   tk.Label(brand,text='API v3 · 三盘统一引擎',bg='#0f172a',fg='#64748b',font=('Microsoft YaHei UI',8)).pack(anchor='w')
-  self.history_mode_button=tk.Button(mode_bar,text='历史模拟盘',command=lambda:self.show_mode('history'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=8,bd=0,relief='flat',cursor='hand2',activebackground='#1d4ed8',activeforeground='white');self.history_mode_button.pack(side='left',padx=(0,8))
-  self.live_mode_button=tk.Button(mode_bar,text='实时模拟盘',command=lambda:self.show_mode('live'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=8,bd=0,relief='flat',cursor='hand2',activebackground='#0284c7',activeforeground='white');self.live_mode_button.pack(side='left',padx=8)
-  self.real_mode_button=tk.Button(mode_bar,text='真实交易盘',command=lambda:self.show_mode('real'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=8,bd=0,relief='flat',cursor='hand2',activebackground='#be123c',activeforeground='white');self.real_mode_button.pack(side='left',padx=8)
+  self.history_mode_button=tk.Button(mode_bar,text='历史模拟盘',command=lambda:self.show_mode('history'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=5,bd=0,relief='flat',cursor='hand2',activebackground='#1d4ed8',activeforeground='white');self.history_mode_button.pack(side='left',padx=(0,8))
+  self.live_mode_button=tk.Button(mode_bar,text='实时模拟盘',command=lambda:self.show_mode('live'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=5,bd=0,relief='flat',cursor='hand2',activebackground='#0284c7',activeforeground='white');self.live_mode_button.pack(side='left',padx=8)
+  self.real_mode_button=tk.Button(mode_bar,text='真实交易盘',command=lambda:self.show_mode('real'),font=('Microsoft YaHei UI',12,'bold'),padx=22,pady=5,bd=0,relief='flat',cursor='hand2',activebackground='#be123c',activeforeground='white');self.real_mode_button.pack(side='left',padx=8)
   tk.Label(mode_bar,text='🔒 真实盘默认锁定 · 密钥仅存 Windows 凭据管理器',bg='#1e293b',fg='#cbd5e1',font=('Microsoft YaHei UI',9),padx=10,pady=5).pack(side='right',padx=4)
   tk.Frame(root,bg='#1e293b',height=1).pack(fill='x')
   self.mode_content=tk.Frame(root,bg=BG_APP);self.mode_content.pack(fill='both',expand=True)
   self.history_host=tk.Frame(self.mode_content,bg=BG_APP);self.live_host=tk.Frame(self.mode_content,bg='#091321');self.real_host=tk.Frame(self.mode_content,bg='#091321')
-  outer=ttk.Frame(self.history_host,padding=(12,10,12,8));outer.pack(fill='both',expand=True)
+  outer=ttk.Frame(self.history_host,padding=(8,5,8,4));outer.pack(fill='both',expand=True)
+
+  style.configure('Compact.TButton',font=('Microsoft YaHei UI',9),padding=(8,2))
+  style.configure('CompactAccent.TButton',font=('Microsoft YaHei UI',9,'bold'),padding=(10,2),background='#2563eb',foreground='#ffffff')
+  style.map('CompactAccent.TButton',background=[('active','#1d4ed8'),('disabled','#93c5fd')],foreground=[('disabled','#eff6ff')])
+  style.configure('Compact.TCombobox',padding=(4,1))
 
   # Card 1: Data & Time Controls
-  card1_wrap=tk.Frame(outer,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER_SUB,padx=12,pady=8);card1_wrap.pack(fill='x',pady=(0,8))
+  card1_wrap=tk.Frame(outer,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER_SUB,padx=8,pady=4);card1_wrap.pack(fill='x',pady=(0,4))
   bar=ttk.Frame(card1_wrap,style='Card.TFrame');bar.pack(fill='x')
   ttk.Label(bar,text='数据来源',style='Muted.TLabel').pack(side='left')
   ttk.Button(bar,text='打开本地文件',command=self.choose).pack(side='left',padx=(8,4))
   ttk.Label(bar,textvariable=self.filename,style='Card.TLabel').pack(side='left',padx=10)
   ttk.Button(bar,text='刷新当前文件',command=self.reload).pack(side='right')
-  controls=ttk.Frame(card1_wrap,style='Card.TFrame');controls.pack(fill='x',pady=(7,6))
+  controls=ttk.Frame(card1_wrap,style='Card.TFrame');controls.pack(fill='x',pady=(3,3))
   ttk.Label(controls,text='显示范围',style='Muted.TLabel').pack(side='left');self.period_box=ttk.Combobox(controls,textvariable=self.period,values=['全部时间','单日','单局五分钟'],state='readonly',width=11);self.period_box.pack(side='left',padx=(6,4));self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
   ttk.Button(controls,text='回到全部时间',command=self.show_all_time).pack(side='left',padx=4)
   ttk.Label(controls,text='定位日期',style='Muted.TLabel').pack(side='left',padx=(8,0));self.date_box=ttk.Combobox(controls,textvariable=self.date,state='readonly',width=11);self.date_box.pack(side='left',padx=(6,4));self.date_box.bind('<<ComboboxSelected>>',self.date_changed)
@@ -1446,15 +1450,14 @@ class DesktopApp:
   ttk.Label(range_bar,text='日 / 时 / 5分钟',style='Muted.TLabel').pack(side='left',padx=7)
 
   # Card 2: Strategy & Backtest Controls
-  card2_wrap=tk.Frame(outer,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER_SUB,padx=12,pady=8);card2_wrap.pack(fill='x',pady=(0,8))
-  strategies=ttk.Frame(card2_wrap,style='Card.TFrame');strategies.pack(fill='x',pady=(0,6))
+  card2_wrap=tk.Frame(outer,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER_SUB,padx=8,pady=4);card2_wrap.pack(fill='x',pady=(0,4))
+  strategies=ttk.Frame(card2_wrap,style='Card.TFrame');strategies.pack(fill='x',pady=(0,3))
   self.strategy_select_button=ttk.Button(strategies,text='选择策略',command=self.open_strategy_selector,width=40);self.strategy_select_button.pack(side='left',padx=(0,6))
   self.rebuild_backtest_selector(self.settings['profiles'],initial=True)
   ttk.Button(strategies,text='全选策略',command=lambda:self.set_all_backtest_strategies(True)).pack(side='left',padx=3)
   ttk.Button(strategies,text='▶ 回测所选策略',style='Accent.TButton',command=self.backtest).pack(side='left',padx=6)
   self.pause_backtest_button=ttk.Button(strategies,text='暂停回测',command=self.toggle_backtest_pause,state='disabled');self.pause_backtest_button.pack(side='left',padx=3)
-  ttk.Checkbutton(strategies,text='多核并行(%d核)'%max(2,min(12,(os.cpu_count() or 4)-1)),variable=self.parallel_backtest_var).pack(side='left',padx=(8,4))
-  ttk.Button(strategies,text='📊 实时看盘',command=lambda:self.notebook.select(self.live_rank_tab)).pack(side='left',padx=3)
+  ttk.Button(strategies,text='收益 / 排名',command=lambda:self.notebook.select(self.live_rank_tab)).pack(side='left',padx=3)
   ttk.Button(strategies,text='说明',command=self.help).pack(side='right')
   folder_bar=ttk.Frame(card2_wrap,style='Card.TFrame');folder_bar.pack(fill='x')
   ttk.Label(folder_bar,text='策略目录',style='Muted.TLabel').pack(side='left');ttk.Label(folder_bar,textvariable=self.strategy_folder,style='Card.TLabel').pack(side='left',padx=8)
@@ -1467,29 +1470,37 @@ class DesktopApp:
   ttk.Button(tpsl_bar,text='清空默认',command=lambda:(self.tp_override_var.set(''),self.sl_override_var.set(''))).pack(side='left',padx=2)
   ttk.Label(tpsl_bar,text='留空 = 沿用策略默认（按整仓手续费后净利润计）',style='Muted.TLabel').pack(side='left',padx=8)
 
-  # Metrics Banner + Legend
-  metrics_bar=tk.Frame(outer,bg='#f8fafc',highlightthickness=1,highlightbackground='#cbd5e1');metrics_bar.pack(fill='x',pady=(0,6))
-  tk.Frame(metrics_bar,bg='#2563eb',width=4).pack(side='left',fill='y')
-  metrics_inner=tk.Frame(metrics_bar,bg='#f8fafc',padx=10,pady=6);metrics_inner.pack(side='left',fill='both',expand=True)
-  tk.Label(metrics_inner,textvariable=self.metrics,bg='#f8fafc',fg='#0f172a',font=('Microsoft YaHei UI',10,'bold'),justify='left',anchor='w',wraplength=1200).pack(fill='x')
-  legend=tk.Frame(metrics_inner,bg='#f8fafc');legend.pack(fill='x',pady=(4,0))
-  for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#7c3aed'),('◆ 到期结算','#64748b'),('收益图：● 盈利平仓','#059669'),('● 亏损平仓','#e11d48')]:
-   tk.Label(legend,text=text,bg='#f8fafc',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,16))
+  def compact_controls(parent):
+   for widget in parent.winfo_children():
+    if isinstance(widget,ttk.Button):widget.configure(style='CompactAccent.TButton' if str(widget.cget('style'))=='Accent.TButton' else 'Compact.TButton')
+    elif isinstance(widget,ttk.Combobox):widget.configure(style='Compact.TCombobox')
+    compact_controls(widget)
+  compact_controls(card1_wrap);compact_controls(card2_wrap)
 
   # Pack footer BEFORE notebook with side='bottom' so status & progress bar are never clipped.
-  footer=tk.Frame(outer,bg='#f8fafc',highlightthickness=1,highlightbackground='#cbd5e1',padx=10,pady=6);footer.pack(side='bottom',fill='x',pady=(6,0))
+  footer=tk.Frame(outer,bg='#f8fafc',highlightthickness=1,highlightbackground='#cbd5e1',padx=8,pady=3);footer.pack(side='bottom',fill='x',pady=(3,0))
   status_row=tk.Frame(footer,bg='#f8fafc');status_row.pack(fill='x')
   self.status_label=tk.Label(status_row,textvariable=self.status,bg='#f8fafc',fg='#1e293b',font=('Microsoft YaHei UI',9,'bold'),anchor='w',wraplength=880);self.status_label.pack(side='left',fill='x',expand=True)
   self.progress_text=tk.StringVar(value='就绪')
   tk.Label(status_row,textvariable=self.progress_text,bg='#f8fafc',fg='#475569',font=('Microsoft YaHei UI',9),width=12,anchor='e').pack(side='right',padx=(6,0))
   self.progress_bar=ttk.Progressbar(status_row,style='Accent.Horizontal.TProgressbar',orient='horizontal',length=220,mode='determinate',maximum=100);self.progress_bar.pack(side='right',padx=(10,0))
-  self.cursor=tk.StringVar(value='蓝▲买涨/蓝■卖涨；紫▼买跌/紫■卖跌；灰◆结算。全部时间：滚轮缩放、左键拖动；单局五分钟：滚轮或左右按钮切换整局。')
+  self.cursor=tk.StringVar(value='悬停查看行情或交易详情；滚轮缩放，左键拖动平移，双击进入单局。')
   tk.Label(footer,textvariable=self.cursor,bg='#f8fafc',fg='#475569',font=('Microsoft YaHei UI',9),anchor='w').pack(fill='x',pady=(3,0))
 
   self.notebook=ttk.Notebook(outer,style='Main.TNotebook');self.notebook.pack(fill='both',expand=True)
   self.chart_tab=ttk.Frame(self.notebook);self.notebook.add(self.chart_tab,text='行情曲线')
   self.build_inapp_tabs()
   self.canvas=tk.Canvas(self.chart_tab,background='#ffffff',highlightthickness=1,highlightbackground=BORDER_SUB);self.canvas.pack(fill='both',expand=True)
+  # A normal packed toolbar owns its height; no widgets overlay the canvas.
+  self.chart_controls=ttk.Frame(self.chart_tab,padding=(6,2))
+  self.chart_controls.pack(side='top',fill='x',before=self.canvas)
+  ttk.Label(self.chart_controls,text='查看策略').pack(side='left')
+  self.chart_strategy_box=ttk.Combobox(self.chart_controls,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=30,style='Compact.TCombobox')
+  self.chart_strategy_box.pack(side='left',padx=(6,12))
+  self.chart_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
+  for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#7c3aed'),('◆ 结算','#64748b')]:
+   tk.Label(self.chart_controls,text=text,bg='#edf2f7',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,12))
+  self.trade_strategy_box=self.chart_strategy_box
   self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Motion>',self.hover);self.canvas.bind('<MouseWheel>',self.wheel)
   self.canvas.bind('<Button-4>',lambda e:self.linux_wheel(e,1));self.canvas.bind('<Button-5>',lambda e:self.linux_wheel(e,-1))
   self.canvas.bind('<ButtonPress-1>',self.drag_start);self.canvas.bind('<B1-Motion>',self.drag_move);self.canvas.bind('<ButtonRelease-1>',self.drag_end)
@@ -1535,7 +1546,7 @@ class DesktopApp:
 
  def help(self):
   from tkinter import messagebox
-  messagebox.showinfo('使用说明','1. 点击“打开本地文件”读取任意SQLite/CSV。树莓派采集数据会通过可靠增量通道自动写入主机的 E:\\预测数据\\BTC五分钟_当前长期数据.sqlite，本软件只读取本地文件。\n2. 数据文件可以放在任何位置，也可直接拖入窗口。若窗口以管理员权限运行，普通资源管理器可能不能向其拖放。\n3. 行情显示支持全部时间、单日和单局五分钟。全部时间与单日模式可用滚轮围绕鼠标缩放、按住左键拖动平移；双击行情进入对应一局。\n4. 图一：参考价绿、现货灰、目标线黄虚线；图二：涨绿跌红，买入实线、卖出虚线；图三：所选策略累计已知净收益。\n5. 点击顶部“策略”按钮打开常驻选择窗口，可连续勾选多个策略；最后点击的策略用于当前查看，回测只运行勾选项目。窗口内和顶部都可一键全选。\n6. 内部统一采用300秒采样覆盖、目标价和最终价齐全的局；缺失时刻禁止交易，不倒填当时未知的目标价。\n7. 数据断线不填造；不确定局单列，不算成盈利。CSV缺少完整盘口，只能看曲线。\n\n'+HELP)
+  messagebox.showinfo('使用说明','1. 点击“打开本地文件”读取任意SQLite/CSV。树莓派采集数据会通过可靠增量通道自动写入主机的 E:\\预测数据\\BTC五分钟_当前长期数据.sqlite，本软件只读取本地文件。\n2. 数据文件可以放在任何位置，也可直接拖入窗口。若窗口以管理员权限运行，普通资源管理器可能不能向其拖放。\n3. 行情显示支持全部时间、单日和单局五分钟。全部时间与单日模式可用滚轮围绕鼠标缩放、按住左键拖动平移；双击行情进入对应一局。\n4. 图一：参考价绿、现货灰、目标线黄虚线；图二：涨绿跌红，买入实线、卖出虚线。曲线顶部切换查看策略，买卖与结算标记显示在BTC价格图上。\n5. 点击顶部“策略”按钮打开常驻选择窗口，可连续勾选多个策略；最后点击的策略用于当前查看，回测只运行勾选项目。窗口内和顶部都可一键全选。\n6. 内部统一采用300秒采样覆盖、目标价和最终价齐全的局；缺失时刻禁止交易，不倒填当时未知的目标价。\n7. 数据断线不填造；不确定局单列，不算成盈利。CSV缺少完整盘口，只能看曲线。\n\n'+HELP)
 
  def backtest_active(self):
   return self.backtest_cancel_event is not None
@@ -2129,11 +2140,6 @@ class DesktopApp:
    if not quiet:messagebox.showerror('策略文件错误',str(error))
    return False
 
- def summary_selected(self,event=None):
-  selected=self.summary_tree.selection()
-  if not selected:return
-  values=self.summary_tree.item(selected[0],'values')
-  if values and values[0]!=self.strategy.get():self.strategy.set(values[0]);self.show_result()
 
  def save_settings(self):
   try:CONFIG.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -2151,7 +2157,7 @@ class DesktopApp:
    sl_ov=parse_optional_positive_float(self.sl_override_var.get(),'自定义止损')
   except ValueError as error:messagebox.showerror('止盈止损无效',str(error));return
   self.settings['tp_override']=tp_ov;self.settings['stop_loss_override']=sl_ov
-  self.settings['parallel_backtest']=bool(self.parallel_backtest_var.get()) if hasattr(self,'parallel_backtest_var') else True
+  self.settings['parallel_backtest']=True
   self.settings['backtest_range_start']=self.backtest_range_start.get().strip();self.settings['backtest_range_end']=self.backtest_range_end.get().strip();self.save_settings()
   if not self.reload_strategies():return
   selected=set(self.selected_backtest_names())
@@ -2159,7 +2165,7 @@ class DesktopApp:
   c=copy.deepcopy(self.settings);raw_selected=[p for p in c['profiles'] if p['name'] in selected]
   key_by_name={p['name']:self.key(p) for p in raw_selected}
   profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in raw_selected];c['profiles']=profiles
-  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov;c['parallel_backtest']=bool(self.parallel_backtest_var.get()) if hasattr(self,'parallel_backtest_var') else True
+  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov;c['parallel_backtest']=True
   c.update(database=self.dataset['path'],output=str(Path(self.dataset['path']).parent/'simulation_results'),day='',beijing_hours=[],coverage_mode='window')
   if range_start is None:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
@@ -2207,23 +2213,17 @@ class DesktopApp:
   if not self.dataset:
    c.create_text(w/2,height/2,text='将 BTC 采集数据库拖到这里\n或点击左上角“打开数据文件”\n\n自动识别时间 · 小时/天/周切换 · 策略比较',justify='center',font=('Microsoft YaHei',18),fill='#66788b');return
   self.plot_times=getattr(self,'plot_times',None) or [r['_t'] for r in self.dataset['rows']];rows=self.series_rows();span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
-  top=42;axes=[]
+  top=26
+  result=self.cache.get(self.strategy.get());valid_result=self._result_matches(self.strategy.get(),result)
   btc_definition=('BTC价格：参考价绿 / 现货灰 / 目标黄虚线',[('reference_price','#148d73',None),('spot_price','#9aa3b0',None),('target_price','#c68a17',(4,3))],False)
-  definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True),('累计已实现收益：每笔平仓/结算一个点，不连线（不确定局不计入）',[],False)]
-  panel=(height-70)/len(definitions)
-  self.plot_axes=[]
+  definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True)]
+  available=max(80,height-top-28)
+  weights=[1.0] if len(definitions)==1 else [.62,.38]
+  self.plot_axes=[];offset=0
   for idx,(label,series,prob) in enumerate(definitions):
-   y0=top+idx*panel;y1=y0+panel-34;c.create_text(left,y0-12,text=label,anchor='w',fill='#3e526a',font=('Microsoft YaHei',10))
+   panel=available*weights[idx];y0=top+offset;y1=y0+panel-30;offset+=panel
+   c.create_text(left,y0-12,text=label,anchor='w',fill='#3e526a',font=('Microsoft YaHei',10))
    vals=[r[k] for r in rows for k,_,_ in series if r.get(k) is not None]
-   result=self.cache.get(self.strategy.get());valid_result=self._result_matches(self.strategy.get(),result)
-   equity=[]
-   if idx==2 and valid_result and any(t['status']=='closed' for t in result['trades']):
-    total=0;equity=[]
-    for t in result['trades']:
-     if t['status']=='closed' and t['exit_time']:
-      timestamp=self.parse_time(t['exit_time']);total+=float(t['pnl'])
-      if self.start<=timestamp<=self.end:equity.append((timestamp,total,float(t['pnl']),t['round_id']))
-    vals=[v[1] for v in equity]
    lo,hi=(0.,1.) if prob else (min(vals),max(vals)) if vals else (0.,1.)
    if lo==hi:lo-=1;hi+=1
    if not prob:pad=(hi-lo)*.08;lo-=pad;hi+=pad
@@ -2235,35 +2235,26 @@ class DesktopApp:
    # Every five minutes when zoomed in; thin boundary lines at wider scales.
    step=300*max(1,math.ceil(span/300/150));boundary=math.ceil(self.start/step)*step
    for t in range(int(boundary),int(self.end)+1,int(step)):c.create_line(xp(t),y0,xp(t),y1,fill='#eef0f4',dash=(2,4))
-   if idx==2:
-    if equity:
-     for timestamp,cumulative,trade_profit,rid in equity:
-      x,y=xp(timestamp),yp(cumulative);color='#198d70' if trade_profit>=0 else '#d2596b'
-      item=c.create_oval(x-3,y-3,x+3,y+3,fill=color,outline='white')
-      self.marker_tooltips[item]='平仓/结算 '+local(timestamp)+' | 本局净盈亏 %.4f USDT | 累计已知净收益 %.4f USDT | %s'%(trade_profit,cumulative,rid)
-    else:c.create_text((left+right)/2,(y0+y1)/2,text='当前时间范围没有已实现收益点',fill='#9aa4af')
-   else:
-    for key,color,dash in series:self.draw_series(rows,key,color,dash,xp,yp,left,right)
-    if idx==0 and valid_result:
-     for mark in self.strategy_marks(result):
-      t=mark['time'];i=bisect.bisect_right(self.plot_times,t)-1
-      if not self.start<=t<=self.end or i<0:continue
-      row=self.dataset['rows'][i]
-      if (row['round_id']!=mark['round_id'] and mark['kind']!='settlement') or t-row['_t']>2:continue
-      v=row.get('reference_price')
-      if v is None:continue
-      x,y=xp(t),yp(v);kind=mark['kind']
-      color='#2d65ba' if mark['side']=='up' else '#8b56b3'
-      if kind=='buy':
-       item=c.create_polygon(*( (x,y-5,x-4,y+3,x+4,y+3) if mark['side']=='up' else (x,y+5,x-4,y-3,x+4,y-3) ),fill=color,outline='white')
-      elif kind=='settlement':item=c.create_polygon(x,y-4,x-4,y,x,y+4,x+4,y,fill='#777',outline='white')
-      else:item=c.create_rectangle(x-3,y-3,x+3,y+3,fill=color,outline='white')
-      self.marker_tooltips[item]=mark['label']
+   for key,color,dash in series:self.draw_series(rows,key,color,dash,xp,yp,left,right)
+   if idx==0 and valid_result:
+    for mark in self.strategy_marks(result):
+     t=mark['time'];i=bisect.bisect_right(self.plot_times,t)-1
+     if not self.start<=t<=self.end or i<0:continue
+     row=self.dataset['rows'][i]
+     if (row['round_id']!=mark['round_id'] and mark['kind']!='settlement') or t-row['_t']>2:continue
+     v=row.get('reference_price')
+     if v is None:continue
+     x,y=xp(t),yp(v);kind=mark['kind']
+     color='#2d65ba' if mark['side']=='up' else '#8b56b3'
+     if kind=='buy':
+      item=c.create_polygon(*( (x,y-5,x-4,y+3,x+4,y+3) if mark['side']=='up' else (x,y+5,x-4,y-3,x+4,y-3) ),fill=color,outline='white')
+     elif kind=='settlement':item=c.create_polygon(x,y-4,x-4,y,x,y+4,x+4,y,fill='#777',outline='white')
+     else:item=c.create_rectangle(x-3,y-3,x+3,y+3,fill=color,outline='white')
+     self.marker_tooltips[item]=mark['label']
   # A shared time axis labels dates as the selected range grows.
   for j in range(7):
    t=self.start+span*j/6;x=left+pw*j/6;label=local(t)[11:] if span<=86400 else local(t)[5:16]
    c.create_text(x,height-14,text=label,fill='#657588',font=('Consolas',9))
-  c.create_text(left,top-27,text=local(self.start)+' — '+local(self.end)+'  北京时间',anchor='w',fill='#495e74')
 
  def strategy_marks(self,result):
   cache_key=(str(result['output']),self.strategy.get())
@@ -2326,7 +2317,17 @@ class DesktopApp:
 
  def build_inapp_tabs(self):
   tk,ttk=self.tk,self.ttk
-  self.live_rank_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.live_rank_tab,text='实时排名/看盘')
+  self.summary_tab=ttk.Frame(self.notebook,padding=10);self.live_rank_tab=self.summary_tab
+  self.notebook.add(self.summary_tab,text='收益汇总 / 动态排名')
+  summary_bar=ttk.Frame(self.summary_tab);summary_bar.pack(fill='x',pady=(0,7))
+  ttk.Label(summary_bar,text='汇总日期').pack(side='left')
+  self.summary_period_box=ttk.Combobox(summary_bar,textvariable=self.summary_period,values=['全部'],state='readonly',width=13)
+  self.summary_period_box.pack(side='left',padx=(7,10));self.summary_period_box.bind('<<ComboboxSelected>>',self.summary_period_changed)
+  ttk.Label(summary_bar,text='这里只切换统计展示，不会重新回测或改变交易记录。').pack(side='left')
+  self.export_backtest_button=ttk.Button(summary_bar,text='导出回测数据',command=self.export_backtest_data)
+  self.export_backtest_button.pack(side='right')
+  self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
+  ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
   lr_bar=ttk.Frame(self.live_rank_tab);lr_bar.pack(fill='x',pady=(0,7))
   ttk.Label(lr_bar,text='系列筛选').pack(side='left')
   self.live_rank_series_var=tk.StringVar(value='全部系列')
@@ -2338,27 +2339,14 @@ class DesktopApp:
   lr_sort.pack(side='left',padx=(4,12));lr_sort.bind('<<ComboboxSelected>>',lambda _e:self.update_live_rank_view())
   self.live_rank_info=tk.StringVar(value='点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
   ttk.Label(lr_bar,textvariable=self.live_rank_info,wraplength=760).pack(side='left',fill='x',expand=True)
-  lr_cols=('rank','series','strategy','risk','pnl','win_rate','wl','drawdown','progress')
-  self.live_rank_tree=self.make_tree(self.live_rank_tab,lr_cols,['排名','系列','策略名称','风控','当前净收益(U)','胜率','平仓(胜/负)','最大回撤(U)','回测进度'],[55,95,240,85,115,80,105,110,95])
+  lr_cols=('rank','series','strategy','risk','pnl','win_rate','wl','drawdown','progress','eligible','excluded','uncertain')
+  self.live_rank_tree=self.make_tree(self.live_rank_tab,lr_cols,['排名','系列','策略名称','风控','已知净收益(U)','胜率','平仓(胜/负)','最大回撤(U)','计算进度','纳入局','排除局','不确定局'],[55,95,240,85,115,80,105,110,95,75,75,85])
   self.live_rank_tree.tag_configure('pos',foreground='#059669')
   self.live_rank_tree.tag_configure('neg',foreground='#e11d48')
   self.live_rank_tree.tag_configure('liquidated',foreground='#c62828')
   self.live_rank_tree.bind('<Double-1>',self.live_rank_selected)
   self._live_rank_rows=[];self._live_rank_meta=(0,0,1)
-  self.summary_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.summary_tab,text='收益汇总')
-  summary_bar=ttk.Frame(self.summary_tab);summary_bar.pack(fill='x',pady=(0,7))
-  ttk.Label(summary_bar,text='汇总日期').pack(side='left')
-  self.summary_period_box=ttk.Combobox(summary_bar,textvariable=self.summary_period,values=['全部'],state='readonly',width=13)
-  self.summary_period_box.pack(side='left',padx=(7,10));self.summary_period_box.bind('<<ComboboxSelected>>',self.summary_period_changed)
-  ttk.Label(summary_bar,text='这里只切换统计展示，不会重新回测或改变交易记录。').pack(side='left')
-  self.export_backtest_button=ttk.Button(summary_bar,text='导出回测数据',command=self.export_backtest_data)
-  self.export_backtest_button.pack(side='right')
-  self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
-  ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
-  cols=('strategy','risk','eligible','excluded','pnl','closed','wins','losses','unknown','drawdown')
-  self.summary_tree=self.make_tree(self.summary_tab,cols,['策略','风控状态','纳入局','排除局','已知净收益','平仓局','盈利局','亏损局','不确定局','已实现最大回撤'],[210,100,75,75,110,75,75,75,85,145])
-  self.summary_tree.tag_configure('liquidated',foreground='#c62828')
-  self.summary_tree.bind('<<TreeviewSelect>>',self.summary_selected)
+  self.summary_tree=self.live_rank_tree
   self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
   trade_bar=ttk.Frame(self.trade_tab);trade_bar.pack(fill='x',pady=(0,8))
   ttk.Label(trade_bar,text='按系列').pack(side='left')
@@ -2371,9 +2359,7 @@ class DesktopApp:
   self.trade_category_box=ttk.Combobox(trade_bar,textvariable=self.trade_category_filter,values=['全部类型']+list(CATEGORY_ORDER),state='readonly',width=20)
   self.trade_category_box.pack(side='left',padx=(4,8))
   self.trade_category_box.bind('<<ComboboxSelected>>',lambda _e:self.refresh_trade_strategy_box())
-  ttk.Label(trade_bar,text='查看策略').pack(side='left')
-  self.trade_strategy_box=ttk.Combobox(trade_bar,textvariable=self.strategy,values=[p['name'] for p in self.settings['profiles']],state='readonly',width=30);self.trade_strategy_box.pack(side='left',padx=6)
-  self.trade_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
+  ttk.Label(trade_bar,textvariable=self.strategy).pack(side='left',padx=6)
   cols=('round','start','side','entry','exit','cost','returned','pnl','status','reason')
   self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','单局净盈亏','状态','退出/跳过原因'],[210,145,60,145,145,70,90,90,100,180])
   self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')
@@ -2404,6 +2390,7 @@ class DesktopApp:
 
  def update_live_rank_view(self):
   if not hasattr(self,'live_rank_tree'):return
+  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
   self.live_rank_tree.delete(*self.live_rank_tree.get_children())
   raw_rows=list(getattr(self,'_live_rank_rows',[]) or [])
   sf=self.live_rank_series_var.get() if hasattr(self,'live_rank_series_var') else '全部系列'
@@ -2423,9 +2410,7 @@ class DesktopApp:
    self.live_rank_info.set('点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
    return
   mode_txt=('%d核并行'%nw) if nw>1 else '单核串行'
-  leader=rows[0] if rows else None
-  lead_txt=('｜领跑 #%d：%s (%s U)'%(1,leader['strategy'],self.display_num(leader['known_net_profit']))) if leader else ''
-  self.live_rank_info.set('实时看盘｜%s｜进度 %d / %d 局｜显示 %d/%d 个模型%s'%(mode_txt,done,tot,len(rows),len(raw_rows),lead_txt))
+  self.live_rank_info.set(('动态排名｜%s｜进度 %d / %d 局｜显示 %d/%d 个模型'%(mode_txt,done,tot,len(rows),len(raw_rows))) if self.busy else ('最终汇总｜%s｜显示 %d/%d 个策略｜双击查看买卖标记'%(self.summary_period.get(),len(rows),len(raw_rows))))
   for idx,r in enumerate(rows,1):
    pnl=r['known_net_profit']
    wr='—' if r['win_rate'] is None else ('%.1f%%'%(r['win_rate']*100.0))
@@ -2433,22 +2418,25 @@ class DesktopApp:
    prog='%d/%d'%(r['done_rounds'],r['total_rounds']) if r['total_rounds'] else '—'
    tag=('liquidated',) if r['risk_status']=='单日爆仓' else ('pos',) if (pnl is not None and pnl>1e-9) else ('neg',) if (pnl is not None and pnl<-1e-9) else ()
    pnl_s=('+' if pnl is not None and pnl>0 else '')+self.display_num(pnl)
-   self.live_rank_tree.insert('','end',values=['#%d'%idx,r['series_short'],r['strategy'],r['risk_status'],pnl_s,wr,wl,self.display_num(r['max_realized_drawdown']),prog],tags=tag)
+   self.live_rank_tree.insert('','end',values=['#%d'%idx,r['series_short'],r['strategy'],r['risk_status'],pnl_s,wr,wl,self.display_num(r['max_realized_drawdown']),prog,r.get('eligible_complete_rounds','—'),r.get('excluded_incomplete_rounds','—'),r.get('uncertain_rounds','—')],tags=tag)
 
  def refresh_inapp(self):
   if not hasattr(self,'summary_tree'):return
   self.update_summary_periods()
-  for tree in (self.summary_tree,self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
-  rows_out=[]
-  for name,r in self.cache.items():
-   if not self._result_matches(name,r):continue
-   s=self.summary_for_result(r)
-   pnl_v=s.get('known_net_profit')
-   rows_out.append((pnl_v if pnl_v is not None else float('-inf'),name,s))
-  rows_out.sort(key=lambda item:item[0],reverse=True)
-  for _,name,s in rows_out:
-   tag=('liquidated',) if s.get('risk_status')=='单日爆仓' else ()
-   self.summary_tree.insert('', 'end',values=[name,s.get('risk_status','正常'),s['eligible_complete_rounds'],s['excluded_incomplete_rounds'],self.display_num(s['known_net_profit']),s['closed_rounds'],s['winning_rounds'],s['losing_rounds'],s['uncertain_rounds'],self.display_num(s['max_realized_drawdown'])],tags=tag)
+  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
+  for tree in (self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
+  if not self.busy:
+   rows=[]
+   for name,result in self.cache.items():
+    if not self._result_matches(name,result):continue
+    summary=self.summary_for_result(result)
+    profile=next((p for p in self.settings['profiles'] if p['name']==name),{'name':name})
+    meta=classify_strategy(profile)
+    total=int((summary.get('eligible_complete_rounds') or 0)+(summary.get('excluded_incomplete_rounds') or 0))
+    closed=summary.get('closed_rounds',0)
+    rows.append(dict(summary,strategy=name,series_short=meta.get('series_short','旧系列'),series_label=meta.get('series_label','旧系列'),win_rate=summary.get('winning_rounds',0)/closed if closed else None,done_rounds=total,total_rounds=total))
+   self._live_rank_rows=rows
+   self.update_live_rank_view()
   cur_name=self.strategy.get()
   result=self.cache.get(cur_name)
   if self._result_matches(cur_name,result):
