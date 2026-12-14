@@ -638,12 +638,15 @@ class PredictRealClient:
         price_wei = int(round(lp * WEI))
         sdk_side = Side.BUY if action == "buy" else Side.SELL
         if action == "buy":
-            qty_wei = int(round((float(value_or_shares) / lp) * WEI))
+            # Floor quantity to 1e14 (0.0001 share) so (price_wei * qty_wei) / 1e18 is always an exact integer
+            raw_qty_wei = int((float(value_or_shares) / lp) * WEI)
+            qty_wei = max(10**16, (raw_qty_wei // 10**14) * 10**14)
         else:
             req_wei = int(round(float(value_or_shares) * WEI))
             qty_wei = self._sellable_shares_wei(market_id, outcome["onChainId"], req_wei)
             if qty_wei <= 0:
                 raise PredictAPIError("insufficient_shares_balance: 可卖份额不足", safe_to_skip=True)
+            qty_wei = (qty_wei // 10**14) * 10**14
         helper = LimitHelperInput(side=sdk_side, price_per_share_wei=price_wei, quantity_wei=qty_wei)
         amounts = self.builder.get_limit_order_amounts(helper)
         order = self.builder.build_order("LIMIT", BuildOrderInput(
@@ -664,23 +667,44 @@ class PredictRealClient:
         }
         return data, amounts, market
 
-    def place_limit_order(self, market_id, logical_side, action, value_or_shares, limit_price, round_end=None, ttl_seconds=12.0, cancel_remaining=20.0, post_only=True):
+    def place_limit_order(self, market_id, logical_side, action, value_or_shares, limit_price, round_end=None, ttl_seconds=12.0, cancel_remaining=20.0, post_only=True, cancel_on_spot_shock_sigma=None, place_spot=None, place_sigma=None):
         if not self.jwt:
             self.authenticate()
         if round_end is not None and time.time() + float(cancel_remaining) >= float(round_end):
             raise PredictAPIError("距离关盘不足以覆盖Maker限价挂单保护期", safe_to_skip=True)
+        if self.execution_allowed is not None and not self.execution_allowed():
+            raise PredictAPIError("真实执行已停止，未提交Maker挂单", safe_to_skip=True)
         data, amounts, market = self._prepare_limit_order(market_id, logical_side, action, value_or_shares, limit_price, post_only=post_only)
         if self.audit:
             self.audit.write("order", "准备提交Maker限价单(Post-Only)", market_id=int(market_id), side=logical_side,
                              action=action, requested=float(value_or_shares), limit_price=float(limit_price))
         created = self.request("POST", "/orders", {"data": data}, auth=True)["data"]
         order_hash = created["orderHash"]
-        deadline = time.time() + max(2.0, float(ttl_seconds))
+        started_t = time.time()
+        deadline = started_t + max(2.0, float(ttl_seconds))
         if round_end is not None:
             deadline = min(deadline, float(round_end) - max(5.0, float(cancel_remaining)))
         final = None
+        cancel_reason = None
         while time.time() < deadline:
-            time.sleep(0.35)
+            if self.execution_allowed is not None and not self.execution_allowed():
+                cancel_reason = "STOPPED"
+                break
+            # Real-time Binance spot shock check (adverse-selection protection while resting)
+            if cancel_on_spot_shock_sigma and place_spot is not None and place_sigma and self.market_source is not None:
+                try:
+                    snap = self.market_source(market_id)
+                    sp_now = ((snap or {}).get("spot") or {}).get("price")
+                    if sp_now is not None:
+                        d_sign = 1.0 if logical_side == "up" else -1.0
+                        age_s = max(1.0, time.time() - started_t)
+                        adv = -(float(sp_now) - float(place_spot)) * d_sign
+                        if adv >= float(cancel_on_spot_shock_sigma) * float(place_sigma) * (age_s ** 0.5):
+                            cancel_reason = "ADVERSE_SPOT_SHOCK"
+                            break
+                except Exception:
+                    pass
+            time.sleep(0.30)
             result = self.request("GET", "/orders/%s" % urllib.parse.quote(order_hash, safe=""), auth=True, allow_not_found=True)
             if result is None:
                 continue
@@ -702,17 +726,23 @@ class PredictRealClient:
         filled_wei = int((final or {}).get("amountFilled", 0) or 0)
         filled = filled_wei / WEI
         if filled <= 0:
+            tag = cancel_reason or status or "LIMIT_TTL_CANCELLED"
             if self.audit:
                 self.audit.write("liquidity", "Maker限价单未成交并已撤回", level="INFO", market_id=int(market_id),
-                                 side=logical_side, action=action, status=status or "TIMEOUT", order_hash=order_hash)
-            raise PredictAPIError("真实订单未成交：%s" % (status or "LIMIT_TTL_CANCELLED"), safe_to_skip=True)
-        actual_cost = filled * (int(amounts.price_per_share) / WEI) if action == "buy" else int(amounts.maker_amount) / WEI
-        return {
-            "order_id": created.get("orderId"), "order_hash": order_hash, "status": status or "PARTIAL_FILLED",
-            "filled_shares": filled, "gross_filled_shares": filled, "market_id": int(market_id),
-            "logical_side": logical_side, "action": action, "maker_amount": actual_cost,
-            "taker_amount": filled, "fees_usdt": 0.0, "executed_ms": int(time.time() * 1000),
-        }
+                                 side=logical_side, action=action, status=tag, order_hash=order_hash)
+            raise PredictAPIError("真实订单未成交：%s" % tag, safe_to_skip=True)
+        try:
+            totals = self._matched_amounts(order_hash, action, filled_wei)
+            return dict(totals, order_id=created.get("orderId"), order_hash=order_hash, status=status or "PARTIAL_FILLED",
+                        market_id=int(market_id), logical_side=logical_side, action=action)
+        except Exception:
+            actual_cost = filled * (int(amounts.price_per_share) / WEI) if action == "buy" else int(amounts.maker_amount) / WEI
+            return {
+                "order_id": created.get("orderId"), "order_hash": order_hash, "status": status or "PARTIAL_FILLED",
+                "filled_shares": filled, "gross_filled_shares": filled, "market_id": int(market_id),
+                "logical_side": logical_side, "action": action, "maker_amount": actual_cost,
+                "taker_amount": filled, "fees_usdt": 0.0, "executed_ms": int(time.time() * 1000),
+            }
 
     def _matched_amounts(self,order_hash,action,filled_wei):
         deadline=time.monotonic()+10
@@ -1312,9 +1342,11 @@ class RealTradingPanel:
                 result=self.client.place_limit_order(
                     mid,side,"buy",amount,lp,round_info["end"],
                     ttl_seconds=float(event.get("ttl_seconds",12.0)),
-                    cancel_remaining=float(event.get("cancel_remaining",20.0)),post_only=True)
+                    cancel_remaining=float(event.get("cancel_remaining",20.0)),post_only=True,
+                    cancel_on_spot_shock_sigma=event.get("cancel_on_spot_shock_sigma"),
+                    place_spot=event.get("place_spot"),place_sigma=event.get("place_sigma"))
                 self.ledger.add(rid,mid,side,"limit_buy",amount,result=result)
-                return {"kind":"buy","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":0.0,"executed_ms":result.get("executed_ms"),"result":result}
+                return {"kind":"buy","order_type":"limit_post_only","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":result.get("fees_usdt",0.0),"executed_ms":result.get("executed_ms"),"result":result}
             if action=="buy":
                 refusal=self.actual_risk_refusal(event,round_info)
                 if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
@@ -1381,6 +1413,12 @@ class RealTradingPanel:
         if kind in ("buy","sell","flip"):self._account_version+=1
         if kind=="buy":
             self.actual_positions[result["side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target"),"market_id":result.get("market_id") or result.get("result",{}).get("market_id"),"fees_usdt":result.get("fees_usdt"),"paper_state":copy.deepcopy(self.session.position) if self.session else None}
+            if self.session and result.get("order_type")=="limit_post_only":
+                rid=result.get("round_id")
+                safety_reentry = bool((getattr(self.session.safety, "LIMITS", None) or {}).get("allow_reentry", False))
+                if rid and not (safety_reentry and self.session.profile.get("allow_reentry")):
+                    self.session.traded_rounds.add(rid)
+                self.session.position={"fees_usdt":result.get("fees_usdt",0.0),"round_id":rid,"side":result["side"],"shares":result["shares"],"cost":result["cost"],"proceeds":0.0,"flipped":False,"entry_ms":result.get("executed_ms") or int(time.time()*1000),"target":result.get("target"),"end_ms":int(float(result["end"])*1000) if result.get("end") else 0,"hold_to_settlement":True,"metadata":{"order_type":"limit_post_only"}}
             self.remote_balance=max(0.0,self.remote_balance-result["cost"])
             self.round_spend[result["round_id"]]=self.round_spend.get(result["round_id"],0)+result["cost"]
             self.add_log("真实买入成交：%s %.4f份，成本%.4fU"%("涨" if result["side"]=="up" else "跌",result["shares"],result["cost"]))

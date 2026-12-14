@@ -479,7 +479,7 @@ def make_live_panel(Base, PaperSession, timezone):
                             strategy_started=time.perf_counter()
                             for event in session.update(snapshot):
                                 self.store.record_event(self.paper_session_id,name,event)
-                                if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel'):
+                                if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel','limit_place','limit_cancel'):
                                     self.messages.put(('paper_event','[%s] %s'%(name,event['text'])))
                             # Only current-round reentry guards belong in RAM.
                             current=(snapshot.get('round') or {}).get('id')

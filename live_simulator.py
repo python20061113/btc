@@ -991,15 +991,16 @@ class PaperSession:
             if remaining_s <= float(plan.get("cancel_remaining", 20.0)):
                 return output
             if self.settings.get("real_limit_direct"):
-                safety_reentry = bool((getattr(self.safety, "LIMITS", None) or {}).get("allow_reentry", False))
-                if not (safety_reentry and self.profile.get("allow_reentry")):
-                    self.traded_rounds.add(round_info["id"])
+                spot_now = (snapshot.get("spot") or {}).get("price")
+                st_feat = self.statistical_features(now_ms, info.get("reference")) if info.get("reference") is not None else {}
                 output.append(self.event(
                     "limit_buy",
                     "Maker限价挂单(Post-Only)：买%s %.2f USDT @ %.4f" % ("涨" if side == "up" else "跌", amount, plan["limit_price"]),
                     side=side, amount=amount, limit_price=float(plan["limit_price"]),
                     ttl_seconds=float(plan.get("ttl_seconds", 12.0)),
                     cancel_remaining=float(plan.get("cancel_remaining", 20.0)),
+                    cancel_on_spot_shock_sigma=plan.get("cancel_on_spot_shock_sigma"),
+                    place_spot=spot_now, place_sigma=st_feat.get("volatility_per_s") or 3.0,
                     hold_to_settlement=bool(plan.get("hold_to_settlement", True)),
                     reason=plan.get("reason"), round_id=round_info["id"],
                 ))
