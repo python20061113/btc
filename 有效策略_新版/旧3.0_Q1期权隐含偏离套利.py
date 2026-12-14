@@ -21,9 +21,9 @@ STRATEGY = {
     "source_family": "Q1_期权隐含偏离套利",
     "category": "定价/现货",
     "mode": "momentum",
-    "stake": 5.00,
+    "stake": 2.0,
     "entry_start": 120,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -40,8 +40,11 @@ STRATEGY = {
     "continuous_lookback_seconds": 180,
     "z_diff_threshold": 0.80,
     "vol_window": 180,
-    "daily_safety_buffer": 0.50,
-    "min_stake": 0.60,
+    "daily_safety_buffer": 0.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -69,12 +72,12 @@ def decide(context):
     target = context.get("target")
     remaining = context.get("remaining")
     price = context.get("price")
-    if not all(_finite(x) for x in (ref, target, remaining)) or remaining <= 5.0 or price is None:
+    if not all(_finite(x) for x in (ref, target, remaining)) or remaining < 35.0 or price is None:
         return None
 
     ua = context.get("up_ask")
     ub = context.get("up_bid")
-    if not _finite(ua) or not _finite(ub) or ua < ub or (ua - ub) > p["max_spread"]:
+    if not _finite(ua) or not _finite(ub) or ua < ub or (ua - ub) > p["max_spread"] + 1e-9:
         return None
     mid_up = 0.5 * (ua + ub)
     if not (0.04 < mid_up < 0.96):
@@ -95,10 +98,10 @@ def decide(context):
     bid = context.get(side + "_bid")
     if not _finite(ask) or not _finite(bid):
         return None
-    if not (p["min_entry_ask"] <= ask <= p["max_entry_ask"]) or (ask - bid) > p["max_spread"]:
+    if not (p["min_entry_ask"] <= ask <= p["max_entry_ask"]) or (ask - bid) > p["max_spread"] + 1e-9:
         return None
 
-    stake = round(min(float(p["stake"]), safe_budget, float(max_order)), 2)
+    stake = math.floor((min(float(p["stake"]), safe_budget, float(max_order)) + 1e-9) * 100.0) / 100.0
     if stake < float(p["min_stake"]):
         return None
 
@@ -108,3 +111,19 @@ def decide(context):
         "hold_to_settlement": True,
         "reason": f"Q1_v3_zd={z_diff:+.2f}_ask={ask:.2f}_s={stake:.2f}",
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

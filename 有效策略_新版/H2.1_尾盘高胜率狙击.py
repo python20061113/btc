@@ -12,9 +12,9 @@ ENABLED = True
 STRATEGY = {
     "name": "H2.1_尾盘高胜率狙击",
     "mode": "momentum",
-    "stake": 2.5,
-    "entry_start": 255,
-    "entry_end": 287,
+    "stake": 2.0,
+    "entry_start": 225,
+    "entry_end": 265,
     "lookback": 10,
     "trend_lookback": 120,
     "min_speed": 0.0,
@@ -34,14 +34,16 @@ STRATEGY = {
     "category": "动量狙击",
     "version": "2.1",
     "source_family": "H2_EndgameSniper",
-    "min_stake": 1.5,
-    "max_stake": 4.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.02,
     "depth_multiplier": 1.2,
     "family_principle": "临近交割高确定性与盘口倾斜狙击",
     "engine_revision": "255-287s适配平台10s买单护栏+OBI/OFI共振+保守胜率>=90%持有结算",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SCALE_T4 = math.sqrt(2.0)
@@ -64,7 +66,7 @@ def decide(context):
     rem = context.get("remaining")
     ref = context.get("reference")
     target = context.get("target")
-    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 12.0:
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -146,3 +148,19 @@ def decide(context):
         "reason": f"H2.1_sniper_p={p_cons:.3f}_edge={edge:+.3f}_ask={ask:.2f}",
         "metadata": {"p_cons": round(p_cons, 4), "edge": round(edge, 4)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

@@ -21,7 +21,7 @@ STRATEGY = {
     "source_family": "X6_稳态共振_v15精修",
     "category": "趋势/路径",
     "mode": "momentum",
-    "stake": 1.40,
+    "stake": 2.0,
     "entry_start": 165,
     "entry_end": 205,
     "lookback": 15,
@@ -51,10 +51,13 @@ STRATEGY = {
     # 分层仓位与保护止损
     "strict_stake": 3.00,
     "std_stake": 1.40,
-    "min_stake": 1.00,
-    "daily_safety_buffer": 0.50,
+    "min_stake": 1.0,
+    "daily_safety_buffer": 0.5,
     "cross_confirm_seconds": 3.0,
     "cross_exit_max_bid": 0.18,
+    "max_stake": 4.0,
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SCALE_T4 = math.sqrt(2.0)
@@ -145,7 +148,7 @@ def decide(context):
     target = context.get("target")
     price = context.get("price")
     fees = context.get("fees")
-    if not all(_finite(x) for x in (elapsed, remaining, ref, target)) or remaining <= 5.0 or price is None or fees is None:
+    if not all(_finite(x) for x in (elapsed, remaining, ref, target)) or remaining < 35.0 or price is None or fees is None:
         return None
     if float(elapsed) < float(p["entry_start"]):
         return None
@@ -204,18 +207,18 @@ def decide(context):
 
     slope_60 = price.slope(60)
     if _finite(slope_60) and float(slope_60) * direction < 0:
-        rstate["v15_blocked"] = True
         return None
 
-    spot_price = context.get("spot_price")
-    if _finite(spot_price) and (float(spot_price) - float(target)) * direction <= 0:
+    spot_view = context.get("spot")
+    fair_sp = price.fair_spot(spot_view, window_seconds=60, min_samples=12, max_age_ms=2000) if (spot_view is not None and hasattr(price, "fair_spot")) else None
+    if _finite(fair_sp) and (float(fair_sp) - float(target)) * direction <= 0:
         return None
 
     ask = context.get(side + "_ask")
     bid = context.get(side + "_bid")
-    if not _finite(ask) or not _finite(bid) or ask < bid:
+    if not _finite(ask) or not _finite(bid) or not (0.0 < float(bid) <= float(ask) < 1.0):
         return None
-    if not (p["min_entry_ask"] <= float(ask) <= p["max_entry_ask"]) or (float(ask) - float(bid)) > float(p["max_spread"]):
+    if not (p["min_entry_ask"] <= float(ask) <= p["max_entry_ask"]) or (float(ask) - float(bid)) > float(p["max_spread"]) + 1e-9:
         return None
 
     be_prob = fees.break_even_probability(float(ask))
@@ -235,7 +238,7 @@ def decide(context):
 
     is_strict = (rstate["v15_crossings"] <= 2 and edge >= 0.02)
     desired = float(p["strict_stake"]) if is_strict else float(p["std_stake"])
-    stake = round(min(desired, max_order, safe_budget, 5.0), 2)
+    stake = math.floor((min(desired, max_order, safe_budget, 5.0) + 1e-9) * 100.0) / 100.0
     if stake < min_stake:
         return None
 
@@ -280,13 +283,30 @@ def should_exit(context):
     slope_15 = price.slope(15)
     continuing = (_finite(imp_5) and float(imp_5) * direction < 0) or (_finite(slope_15) and float(slope_15) * direction < 0)
 
-    spot_price = context.get("spot_price")
+    spot_view = context.get("spot")
+    fair_sp = price.fair_spot(spot_view, window_seconds=60, min_samples=12, max_age_ms=2000) if (spot_view is not None and hasattr(price, "fair_spot")) else None
     target = context.get("target")
     spot_ok_to_exit = True
-    if _finite(spot_price) and _finite(target):
-        spot_ok_to_exit = (float(spot_price) - float(target)) * direction <= 0.0
+    if _finite(fair_sp) and _finite(target):
+        spot_ok_to_exit = (float(fair_sp) - float(target)) * direction <= 0.0
 
     bid = context.get(side + "_bid")
     if continuing and spot_ok_to_exit and _finite(bid) and float(bid) <= float(p["cross_exit_max_bid"]):
         return "X6_confirmed_collapse_stop"
     return None
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

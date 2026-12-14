@@ -206,14 +206,16 @@ def setup(root, name, version, json_name, json_sha, cfg):
     task = cfg["task"]
     horizon = int(cfg.get("horizon", 0))
     entry_start = int(cfg.get("entry_start", 165))
-    entry_end = int(cfg.get("entry_end", 256))
+    entry_end = min(265, int(cfg.get("entry_end", 256)))
     min_ask = float(cfg.get("min_ask", 0.48))
     max_ask = float(cfg.get("max_ask", 0.82))
     thr = float(cfg["threshold"])
     penalty = float(cfg.get("penalty", 0.0))
-    min_stake = float(cfg.get("min_stake", 1.0))
-    max_stake = float(cfg.get("max_stake", 2.0))
-    dynamic = bool(cfg.get("dynamic", False))
+    min_stake = max(1.0, float(cfg.get("min_stake", 1.0)))
+    max_stake = min(4.0, float(cfg.get("max_stake", 4.0)))
+    kelly_fraction = float(cfg.get("kelly_fraction", 0.25))
+    kelly_bankroll = float(cfg.get("kelly_bankroll", 40.0))
+    dynamic = bool(cfg.get("dynamic", True))
     buf = float(cfg.get("daily_safety_buffer", 0.5))
 
     profile = dict(
@@ -223,9 +225,11 @@ def setup(root, name, version, json_name, json_sha, cfg):
         category="短线价差" if horizon else "趋势/路径",
         source_family="ML_WF_" + task,
         mode="momentum" if horizon else "late_hold",
-        stake=float(cfg.get("stake", min_stake)),
+        stake=float(cfg.get("stake", 2.0)),
         min_stake=min_stake,
         max_stake=max_stake,
+        kelly_fraction=kelly_fraction,
+        kelly_bankroll=kelly_bankroll,
         daily_safety_buffer=buf,
         depth_multiplier=1.4,
         entry_start=entry_start,
@@ -259,14 +263,17 @@ def setup(root, name, version, json_name, json_sha, cfg):
             return None
         rid = (c.get("round") or {}).get("start")
         el = c.get("elapsed")
-        if not _finite(rid) or rid < banks[0]["start"] or not _finite(el):
+        rem = c.get("remaining")
+        if not _finite(rid) or rid < banks[0]["start"] or not _finite(el) or not _finite(rem):
+            return None
+        if float(rem) < 35.0:
             return None
         sec = int(el)
         if sec not in TICKS or not (entry_start <= el <= entry_end):
             return None
 
         session = (c.get("state") or {}).get("session")
-        if session is not None and session.get("_mlwf_sent") == rid:
+        if session is not None and session.get("_mlwf_sent") == (rid, sec):
             return None
         bank = next((b for b in reversed(banks) if b["start"] <= rid), None)
         if bank is None:
@@ -307,12 +314,8 @@ def setup(root, name, version, json_name, json_sha, cfg):
             limits.append(qa * ask / 1.4)
             if horizon:
                 limits.append(qb * cost / 1.4)
-            if dynamic:
-                kelly_f = 0.25 * edge / max(0.08, 1.0 - cost)
-                ratio = _clip(kelly_f / 0.12, 0.0, 1.0)
-                desired = min_stake + (max_stake - min_stake) * ratio
-            else:
-                desired = float(cfg.get("stake", min_stake))
+            kelly_f = kelly_fraction * max(0.0, edge) / max(0.08, 1.0 - cost)
+            desired = max(min_stake, min(max_stake, kelly_f * kelly_bankroll))
             amt = math.floor((min(desired, *limits) + 1e-9) * 100.0) / 100.0
             if amt < min_stake:
                 continue
@@ -320,13 +323,14 @@ def setup(root, name, version, json_name, json_sha, cfg):
                 continue
             if best is None or edge > best[0]:
                 meta = dict(edge=round(edge, 6), pred=round(pred, 6), sd=round(sd, 6),
+                            kelly_f=round(kelly_f, 4), unified_kelly=True,
                             decision_second=sec, horizon=horizon, model_from=bank["start"])
                 best = (edge, dict(side=side, amount=amt, hold_to_settlement=not horizon,
                                    reason=f"{name}_edge={edge:+.3f}_ask={ask:.2f}", metadata=meta))
         if best is None:
             return None
         if session is not None:
-            session["_mlwf_sent"] = rid
+            session["_mlwf_sent"] = (rid, sec)
         return best[1]
 
     def should_exit(context):

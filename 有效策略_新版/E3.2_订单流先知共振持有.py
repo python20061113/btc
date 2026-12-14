@@ -16,7 +16,7 @@ _SCALE_T4 = math.sqrt(2.0)
 STRATEGY = {
     "name": "E3.2_订单流先知共振持有",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 135,
     "entry_end": 260,
     "lookback": 15,
@@ -38,14 +38,16 @@ STRATEGY = {
     "category": "盘口/短线",
     "version": "3.2",
     "source_family": "E3_OFI_Q1_3.2",
-    "min_stake": 1.25,
-    "max_stake": 4.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.015,
     "depth_multiplier": 1.25,
     "family_principle": "盘口订单流与先知隐含Z共振",
     "engine_revision": "E3.1多窗OFI+Q1隐含先知同向/强OBI认证+[1.25-2.0U]持有到期",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -66,7 +68,7 @@ def decide(context):
     rem = context.get("remaining")
     ref = context.get("reference")
     target = context.get("target")
-    if not all(_finite(v) for v in (el, rem, ref, target)) or rem <= 15.0:
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -158,3 +160,19 @@ def decide(context):
         "reason": f"E3.2_ofi={ofi10:+.2f}_obi={obi:+.2f}_amt={amount:.2f}",
         "metadata": {"ofi10": round(float(ofi10), 3), "obi": round(float(obi), 3), "edge": round(edge, 4)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

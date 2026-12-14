@@ -6,11 +6,30 @@
 from __future__ import annotations
 
 import datetime as _dt
+import importlib.util as _ilu
 import json
 import math
 import statistics
 import time
 from pathlib import Path
+
+_PS_MOD = None
+
+
+def _get_path_stability_mod():
+    global _PS_MOD
+    if _PS_MOD is not None:
+        return _PS_MOD
+    ps_path = Path(__file__).resolve().with_name("_path_stability_factor.py")
+    if not ps_path.is_file():
+        return None
+    spec = _ilu.spec_from_file_location("_btc_path_stability_factor", str(ps_path))
+    if spec is None or spec.loader is None:
+        return None
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _PS_MOD = mod
+    return mod
 
 import numpy as np
 try:
@@ -359,9 +378,12 @@ def extract_features(context: dict, prior_df: float = 5.0):
     obi = (float(up_bsz) - float(up_asz)) / tot_sz if tot_sz > 0 else 0.0
 
     ofi_10 = book_view.order_flow_imbalance("up", window_seconds=10, normalized=True) if book_view is not None else 0.0
+    ofi_10_down = book_view.order_flow_imbalance("down", window_seconds=10, normalized=True) if book_view is not None else -ofi_10
     ofi_30 = book_view.order_flow_imbalance("up", window_seconds=30, normalized=True) if book_view is not None else 0.0
     if not finite(ofi_10):
         ofi_10 = 0.0
+    if not finite(ofi_10_down):
+        ofi_10_down = -ofi_10
     if not finite(ofi_30):
         ofi_30 = 0.0
 
@@ -398,6 +420,7 @@ def extract_features(context: dict, prior_df: float = 5.0):
         "microprice_dev": microprice_dev,
         "obi": obi,
         "ofi_10": float(ofi_10),
+        "ofi_10_down": float(ofi_10_down),
         "ofi_30": float(ofi_30),
         "prior_minus_mid": p_prior - p_mid,
         "prior_minus_ask_up": p_prior - float(up_ask),
@@ -536,19 +559,21 @@ class ResidualEnsembleModel:
             p1 = sigmoid(l_base + 1.0 * d_logit)
             p2 = sigmoid(l_base + 0.8 * d_logit + 0.08 * feats["split_sign"] * (1.0 if feats["z_spot"] > 0 else -1.0))
             preds = [p0, p1, p2]
+            p_mean = sum(preds) / len(preds)
+            var = sum((p - p_mean) ** 2 for p in preds) / len(preds)
         else:
             x_vec = [float(feats.get(fn, 0.0)) for fn in self.feature_names]
-            preds = []
+            raw_preds = []
             for m_trees in self.models:
                 raw_delta = 0.0
                 for tr in m_trees:
                     raw_delta += _eval_tree(tr, x_vec)
-                p_raw = sigmoid(l_base + clamp(raw_delta, -2.5, 2.5))
-                p_cal = _apply_calibrator(p_raw, tau, self.calibrator, self.calibrators)
-                preds.append(clamp(p_cal, 0.002, 0.998))
-
-        p_mean = sum(preds) / len(preds)
-        var = sum((p - p_mean) ** 2 for p in preds) / len(preds)
+                raw_preds.append(clamp(sigmoid(l_base + clamp(raw_delta, -2.5, 2.5)), 0.002, 0.998))
+            # Apply calibrator ONCE on the ensemble mean (matching _fit_platt_calibrator, avoiding Jensen bias)
+            p_mean_raw = sum(raw_preds) / len(raw_preds)
+            p_mean = clamp(_apply_calibrator(p_mean_raw, tau, self.calibrator, self.calibrators), 0.002, 0.998)
+            cal_members = [clamp(_apply_calibrator(pr, tau, self.calibrator, self.calibrators), 0.002, 0.998) for pr in raw_preds]
+            var = sum((p - p_mean) ** 2 for p in cal_members) / len(cal_members)
         p_std = math.sqrt(max(0.0, var))
         p_lcb_up = clamp(p_mean - kappa * p_std, 0.002, 0.998)
         p_lcb_down = clamp((1.0 - p_mean) - kappa * p_std, 0.002, 0.998)
@@ -819,6 +844,16 @@ def decide_x_strategy(context: dict, mode: str):
 
     slip_buf = float(p.get("slippage_buffer", 0.01))
     min_ev = float(p.get("min_ev", 0.040))
+    stab_mult = 1.0
+    if p.get("use_path_stability"):
+        ps_mod = _get_path_stability_mod()
+        ps = ps_mod.compute_path_stability(context, window_seconds=150.0, band_sigma_mult=0.35) if ps_mod is not None else None
+        if ps is not None:
+            if ps["is_choppy"]:
+                min_ev += float(p.get("choppy_extra_ev", 0.020))
+                stab_mult = float(p.get("choppy_stake_mult", 0.70))
+            elif ps["is_stable"]:
+                stab_mult = float(p.get("stable_stake_mult", 1.15))
     best = None
     for side, p_side in (("up", p_up), ("down", p_down)):
         ask = context.get(side + "_ask")
@@ -834,7 +869,7 @@ def decide_x_strategy(context: dict, mode: str):
             d_sign = 1.0 if side == "up" else -1.0
             bz = float(feats.get("basis_z", 0.0)) * d_sign
             m10 = float(feats.get("mom_10", 0.0)) * d_sign
-            o10 = float(feats.get("ofi_10", 0.0)) * d_sign
+            o10 = float(feats.get("ofi_10", 0.0)) if side == "up" else float(feats.get("ofi_10_down", -feats.get("ofi_10", 0.0)))
             if (
                 bz < float(p.get("min_align_basis_z", -0.20))
                 or m10 < float(p.get("min_align_mom_10", -0.30))
@@ -862,15 +897,18 @@ def decide_x_strategy(context: dict, mode: str):
         return None
 
     if mode == "B0":
-        stake = round(min(float(p["stake"]), safe_cap), 2)
+        stake = math.floor((min(float(p["stake"]), safe_cap) + 1e-9) * 100.0) / 100.0
     else:
-        kelly_f = best["ev"] / max(1e-6, 1.0 - best["c_in"])
-        raw_stake = float(p.get("kelly_fraction", 0.25)) * kelly_f * float(p.get("kelly_bankroll", 25.0))
-        stake = round(clamp(raw_stake, min_stake, min(float(p.get("max_stake", 5.0)), safe_cap)), 2)
+        kelly_f = best["ev"] / max(0.08, 1.0 - best["c_in"])
+        raw_stake = float(p.get("kelly_fraction", 0.25)) * kelly_f * float(p.get("kelly_bankroll", 40.0)) * stab_mult
+        cap_stake = min(float(p.get("max_stake", 4.0)), safe_cap)
+        if best["ask_sz"] is not None and best["ask_sz"] > 0:
+            cap_stake = min(cap_stake, best["ask_sz"] * best["ask"] / 1.25)
+        stake = math.floor((clamp(raw_stake, min_stake, cap_stake) + 1e-9) * 100.0) / 100.0
 
-    if stake < min_stake:
+    if stake < min_stake or stake > safe_cap + 1e-9:
         return None
-    if best["ask_sz"] is not None and best["ask_sz"] * best["ask"] < 1.5 * stake:
+    if best["ask_sz"] is not None and best["ask_sz"] * best["ask"] < 1.25 * stake:
         return None
 
     hold_flag = mode in ("B0", "B1")

@@ -11,7 +11,7 @@ ENABLED = True
 STRATEGY = {
     "name": "B6.0_前半程路径双层稳态",
     "mode": "momentum",
-    "stake": 0.25,
+    "stake": 2.0,
     "entry_start": 180,
     "entry_end": 185,
     "lookback": 15,
@@ -41,7 +41,7 @@ STRATEGY = {
     "fallback_min_lead_multiple": 1.25,
     "strict_max_ask": 0.80,
     "strict_stake": 2.0,
-    "fallback_stake": 0.25,
+    "fallback_stake": 1.0,
     "hold_to_settlement": False,
     "cross_confirm_seconds": 3.0,
     "cross_exit_max_bid": 0.15,
@@ -49,14 +49,16 @@ STRATEGY = {
     "category": "趋势/路径",
     "version": "6.0",
     "source_family": "07_v14",
-    "min_stake": 0.25,
-    "max_stake": 2.0,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.2,
     "family_principle": "路径稳定与趋势延续",
     "engine_revision": "迁移07_v14前半程路径双层稳态并接入v3账户额度与深度护栏",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -196,7 +198,7 @@ def decide(context):
     lead_ratio = abs(distance) / max(state["near_band"], 1e-9)
     ask = context.get(side + "_ask")
     bid = context.get(side + "_bid")
-    if not _finite(ask) or not _finite(bid) or ask < bid or ask - bid > p["max_spread"]:
+    if not _finite(ask) or not _finite(bid) or not (0.0 < bid <= ask < 1.0) or ask - bid > p["max_spread"] + 1e-9:
         return None
     slope_60 = context["price"].slope(60)
     slope_30 = context["price"].slope(30)
@@ -225,7 +227,6 @@ def decide(context):
     elif strict_signal and safe_budget + 1e-9 >= float(p["min_stake"]):
         desired, tier = float(p["strict_stake"]), "strict_scaled"
     else:
-        state["screen_blocked"] = True
         return None
 
     amount = math.floor((min(desired, safe_budget) + 1e-9) * 100) / 100
@@ -286,3 +287,19 @@ def should_exit(context):
     if continuing and _finite(chosen_bid) and chosen_bid <= p["cross_exit_max_bid"]:
         return "cross_and_market_collapse_stop"
     return None
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

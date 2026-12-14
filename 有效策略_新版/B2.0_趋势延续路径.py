@@ -41,14 +41,17 @@ STRATEGY = {'name': 'B2.0_趋势延续路径',
  'version': '2.0',
  'source_family': '01',
  'min_stake': 1.0,
- 'max_stake': 2.0,
+ 'max_stake': 4.0,
  'daily_safety_buffer': 0.5,
  'allow_reentry': False,
  'slippage_buffer': 0.01,
  'depth_multiplier': 1.5,
  'validation_status': '候选，未通过盈利验收',
  'family_principle': '路径稳定与趋势延续',
- 'engine_revision': '独立趋势分支：价格相对TWAP、短长动量及方差比共同确认'}
+ 'engine_revision': '独立趋势分支：价格相对TWAP、短长动量及方差比共同确认',
+ 'kelly_fraction': 0.25,
+ 'kelly_bankroll': 40.0,
+}
 
 
 def _finite(value):
@@ -72,7 +75,7 @@ def _quote(context, side, low, high):
     p = context["params"]
     if not max(low, p["min_entry_ask"]) <= ask <= min(high, p["max_entry_ask"]):
         return None
-    if ask - bid > p["max_spread"]:
+    if ask - bid > p["max_spread"] + 1e-9:
         return None
     fees = context.get("fees")
     if fees is None:
@@ -206,7 +209,7 @@ def _variance_ratio(price_view, window_seconds=120):
 def decide(context):
     p = context["params"]
     elapsed, remaining = context.get("elapsed"), context.get("remaining")
-    if not all(_finite(x) for x in (elapsed, remaining)) or remaining <= 0:
+    if not all(_finite(x) for x in (elapsed, remaining)) or remaining < 35.0:
         return None
     if not p["entry_start"] <= elapsed <= p["entry_end"]:
         return None
@@ -386,3 +389,19 @@ def decide(context):
     decision['metadata']=metadata
     decision['reason']=STRATEGY['name']+' | '+str(decision.get('reason','signal'))
     return decision
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

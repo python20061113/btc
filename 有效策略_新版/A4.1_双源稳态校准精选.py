@@ -12,7 +12,7 @@ ENABLED = True
 STRATEGY = {
     "name": "A4.1_双源稳态校准精选",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 155,
     "entry_end": 250,
     "lookback": 15,
@@ -35,13 +35,15 @@ STRATEGY = {
     "version": "4.1",
     "source_family": "A4_Regime_Steady",
     "min_stake": 1.0,
-    "max_stake": 4.5,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.2,
     "family_principle": "终值概率与盘口定价锚",
     "engine_revision": "在双源t4定价基础上叠加60s路径稳态过滤与美盘严选降仓",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SCALE_T4 = math.sqrt(2.0)
@@ -79,7 +81,7 @@ def decide(context):
     rem = context.get("remaining")
     ref = context.get("reference")
     target = context.get("target")
-    if not all(_finite(v) for v in (el, rem, ref, target)) or rem <= 15.0:
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -163,5 +165,21 @@ def decide(context):
         "amount": amount,
         "hold_to_settlement": True,
         "reason": f"A4.1_{'US' if is_us else 'AE'}_edge={edge:+.3f}_ask={ask:.2f}",
-        "metadata": {"edge": round(edge, 4), "sigma": round(sigma, 4), "above60": round(pm[1], 3)},
+        "metadata": {"edge": round(edge, 4), "sigma": round(sigma, 4), "above60": round(pm[1], 3), "cap_mult": 0.75 if is_us else 1.0},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

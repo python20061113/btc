@@ -12,7 +12,7 @@ ENABLED = True
 STRATEGY = {
     "name": "H3.1_GBM厚尾公允折价精选",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 120,
     "entry_end": 260,
     "lookback": 15,
@@ -35,13 +35,15 @@ STRATEGY = {
     "version": "3.1",
     "source_family": "H3_FatTail_Fav",
     "min_stake": 1.0,
-    "max_stake": 4.5,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.02,
     "depth_multiplier": 1.3,
     "family_principle": "正态与厚尾双保险公允定价折价捕捉",
     "engine_revision": "min(GBM,t4)保守定价+热门区折价>=0.055+60s稳态+1/4凯利",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SQRT2 = 1.4142135623730951
@@ -68,7 +70,7 @@ def decide(context):
     rem = context.get("remaining")
     ref = context.get("reference")
     target = context.get("target")
-    if not all(_finite(v) for v in (el, rem, ref, target)) or rem <= 15.0 or ref <= 0 or target <= 0:
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 35.0 or ref <= 0 or target <= 0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -155,3 +157,19 @@ def decide(context):
         "reason": f"H3.1_disc={p_cons-float(ask):+.3f}_edge={edge:+.3f}_amt={amount:.2f}",
         "metadata": {"p_cons": round(p_cons, 4), "edge": round(edge, 4)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

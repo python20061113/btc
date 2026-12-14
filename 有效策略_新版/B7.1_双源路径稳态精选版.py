@@ -12,7 +12,7 @@ ENABLED = True
 STRATEGY = {
     "name": "B7.1_双源路径稳态精选版",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 165,
     "entry_end": 215,
     "lookback": 15,
@@ -44,14 +44,16 @@ STRATEGY = {
     "category": "趋势/路径",
     "version": "7.1",
     "source_family": "07_v14_Kelly_7.1",
-    "min_stake": 1.5,
-    "max_stake": 5.0,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.2,
     "family_principle": "路径稳定与趋势延续",
     "engine_revision": "B7.0升级：低波防锯(sig>=0.35)+热门带[0.54,0.80]+1/4凯利[1.5-2.5U]",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SCALE_T4 = math.sqrt(2.0)
@@ -108,7 +110,7 @@ def decide(context):
     rem = context.get("remaining")
     target = context.get("target")
     reference = context.get("reference")
-    if not all(_finite(v) for v in (elapsed, rem, target, reference)) or rem <= 20.0:
+    if not all(_finite(v) for v in (elapsed, rem, target, reference)) or rem < 35.0:
         return None
     if not p["entry_start"] <= elapsed <= p["entry_end"]:
         return None
@@ -161,7 +163,6 @@ def decide(context):
         return None
     slope_60 = pv.slope(60)
     if slope_60 is None or slope_60 * direction < 0:
-        state["screen_blocked"] = True
         return None
 
     ask = context.get(side + "_ask")
@@ -200,3 +201,19 @@ def decide(context):
         "reason": f"B7.1_edge={edge:+.3f}_amt={amount:.2f}_ask={ask:.2f}",
         "metadata": {"sigma": round(sigma, 3), "edge": round(edge, 4)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

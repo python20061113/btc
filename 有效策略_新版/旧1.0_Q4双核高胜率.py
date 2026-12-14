@@ -22,9 +22,9 @@ STRATEGY = {
     "source_family": "Q4_Q1V2与v13高胜率双核",
     "category": "定价/现货",
     "mode": "momentum",
-    "stake": 2.50,
+    "stake": 2.0,
     "entry_start": 120,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -62,8 +62,11 @@ STRATEGY = {
     "v13_max_spread": 0.04,
     "v13_stake": 3.00,
     # API v3 unified risk control
-    "daily_safety_buffer": 0.50,
-    "min_stake": 0.60,
+    "daily_safety_buffer": 0.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -123,7 +126,7 @@ def decide(context):
     ref = context.get("reference")
     target = context.get("target")
     price = context.get("price")
-    if not all(_finite(x) for x in (elapsed, remaining, ref, target)) or remaining <= 5.0 or price is None:
+    if not all(_finite(x) for x in (elapsed, remaining, ref, target)) or remaining < 35.0 or price is None:
         return None
 
     # 引擎 B：v13 前半程稳态单边（180~185s，单笔 3.00U）
@@ -166,16 +169,16 @@ def decide(context):
                 side = "up" if dist > 0 else "down"
                 slope_60 = price.slope(60)
                 if slope_60 is not None and ((side == "up" and slope_60 < 0) or (side == "down" and slope_60 > 0)):
-                    rstate["v13_blocked"] = True
+                    pass
                 else:
                     ask = context.get(side + "_ask")
                     bid = context.get(side + "_bid")
                     if (
                         _finite(ask) and _finite(bid)
                         and p["v13_ask_min"] <= ask <= p["v13_ask_max"]
-                        and ask >= bid and (ask - bid) <= p["v13_max_spread"]
+                        and 0.0 < bid <= ask < 1.0 and (ask - bid) <= p["v13_max_spread"] + 1e-9
                     ):
-                        stake = round(min(float(p["v13_stake"]), safe_budget, max_order), 2)
+                        stake = math.floor((min(float(p["v13_stake"]), safe_budget, max_order) + 1e-9) * 100.0) / 100.0
                         if stake >= min_stake:
                             return {
                                 "side": side,
@@ -187,7 +190,7 @@ def decide(context):
     # 引擎 A：Q1_V2 期权隐含偏离（120~275s，ask ∈ [0.55, 0.80]，单笔 2.50U）
     ua = context.get("up_ask")
     ub = context.get("up_bid")
-    if _finite(ua) and _finite(ub) and ua >= ub and (ua - ub) <= p["q1_max_spread"]:
+    if _finite(ua) and _finite(ub) and ua >= ub and (ua - ub) <= p["q1_max_spread"] + 1e-9:
         mid_up = 0.5 * (ua + ub)
         if 0.04 < mid_up < 0.96:
             sig = price.realized_volatility(window_seconds=int(p["q1_vol_window"]), min_samples=20)
@@ -202,9 +205,9 @@ def decide(context):
                     if (
                         _finite(ask) and _finite(bid)
                         and p["q1_ask_min"] <= ask <= p["q1_ask_max"]
-                        and (ask - bid) <= p["q1_max_spread"]
+                        and (ask - bid) <= p["q1_max_spread"] + 1e-9
                     ):
-                        stake = round(min(float(p["q1_stake"]), safe_budget, max_order), 2)
+                        stake = math.floor((min(float(p["q1_stake"]), safe_budget, max_order) + 1e-9) * 100.0) / 100.0
                         if stake >= min_stake:
                             return {
                                 "side": side,
@@ -214,3 +217,19 @@ def decide(context):
                             }
 
     return None
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

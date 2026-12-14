@@ -24,9 +24,9 @@ STRATEGY = {
     "source_family": "X1_三层定价_现货领跑EV",
     "category": "定价/现货",
     "mode": "momentum",
-    "stake": 2.50,
+    "stake": 2.0,
     "entry_start": 90,
-    "entry_end": 270,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -52,10 +52,10 @@ STRATEGY = {
     "min_basis_shock_sigma": 0.15,
     "depth_multiplier": 2.0,
     "kelly_fraction": 0.25,
-    "kelly_bankroll": 25.0,
-    "max_stake": 4.50,
-    "min_stake": 1.00,
-    "daily_safety_buffer": 0.50,
+    "kelly_bankroll": 40.0,
+    "max_stake": 4.0,
+    "min_stake": 1.0,
+    "daily_safety_buffer": 0.5,
 }
 
 _SQRT_5 = math.sqrt(5.0)
@@ -120,7 +120,7 @@ def decide(context):
     spot_view = context.get("spot")
     if (
         not all(_finite(x) for x in (ref, target, remaining, spot_price))
-        or remaining <= 5.0
+        or remaining < 35.0
         or price is None
         or fees is None
         or spot_view is None
@@ -159,9 +159,9 @@ def decide(context):
             continue
         ask = context.get(side + "_ask")
         bid = context.get(side + "_bid")
-        if not _finite(ask) or not _finite(bid) or ask < bid:
+        if not _finite(ask) or not _finite(bid) or not (0.0 < bid <= ask < 1.0):
             continue
-        if not (p["min_entry_ask"] <= ask <= p["max_entry_ask"]) or (ask - bid) > p["max_spread"]:
+        if not (p["min_entry_ask"] <= ask <= p["max_entry_ask"]) or (ask - bid) > p["max_spread"] + 1e-9:
             continue
 
         mid = 0.5 * (float(ask) + float(bid))
@@ -177,9 +177,9 @@ def decide(context):
         if edge < float(p["min_edge"]):
             continue
 
-        kelly_f = float(p["kelly_fraction"]) * edge / max(1e-6, 1.0 - float(be_eff))
-        raw_stake = kelly_f * float(p["kelly_bankroll"])
-        stake = round(min(float(p["max_stake"]), max_order, safe_budget, raw_stake), 2)
+        kelly_f = float(p["kelly_fraction"]) * edge / max(0.08, 1.0 - float(be_eff))
+        raw_stake = max(min_stake, kelly_f * float(p["kelly_bankroll"]))
+        stake = math.floor((min(float(p["max_stake"]), max_order, safe_budget, raw_stake) + 1e-9) * 100.0) / 100.0
         if stake < min_stake:
             continue
 
@@ -214,3 +214,19 @@ def decide(context):
             "sigma_eff": round(sigma_eff, 3),
         },
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

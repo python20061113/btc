@@ -206,15 +206,17 @@ def setup(root, name, version, json_name, json_sha, cfg):
     ae_only = bool(cfg.get("ae_only", False))
     ae_thr = float(cfg.get("ae_thr", 0.015))
     us_thr = float(cfg.get("us_thr", 0.035))
-    ae_stake = float(cfg.get("ae_stake", 1.5))
-    us_stake = float(cfg.get("us_stake", 1.0))
+    ae_stake = min(4.0, float(cfg.get("ae_stake", 4.0)))
+    us_stake = min(4.0, float(cfg.get("us_stake", 3.0)))
+    kelly_fraction = float(cfg.get("kelly_fraction", 0.25))
+    kelly_bankroll = float(cfg.get("kelly_bankroll", 40.0))
     us_max_vr = float(cfg.get("us_max_vr", 1.6))
     min_fill = float(cfg.get("min_fill", 0.45))
     penalty = float(cfg.get("penalty", 0.25))
     min_ask = float(cfg.get("min_ask", 0.52))
     max_ask = float(cfg.get("max_ask", 0.80))
     entry_start = int(cfg.get("entry_start", 150))
-    entry_end = int(cfg.get("entry_end", 256))
+    entry_end = min(265, int(cfg.get("entry_end", 256)))
     buf = float(cfg.get("daily_safety_buffer", 0.5))
 
     profile = dict(
@@ -224,9 +226,11 @@ def setup(root, name, version, json_name, json_sha, cfg):
         category="波幅/决策树",
         source_family="G_WF_ResMid",
         mode="late_hold",
-        stake=ae_stake,
+        stake=2.0,
         min_stake=1.0,
-        max_stake=max(ae_stake, us_stake),
+        max_stake=4.0,
+        kelly_fraction=kelly_fraction,
+        kelly_bankroll=kelly_bankroll,
         daily_safety_buffer=buf,
         depth_multiplier=1.3,
         entry_start=entry_start,
@@ -260,7 +264,10 @@ def setup(root, name, version, json_name, json_sha, cfg):
             return None
         rid = (c.get("round") or {}).get("start")
         el = c.get("elapsed")
-        if not _finite(rid) or rid < banks[0]["start"] or not _finite(el):
+        rem = c.get("remaining")
+        if not _finite(rid) or rid < banks[0]["start"] or not _finite(el) or not _finite(rem):
+            return None
+        if float(rem) < 35.0:
             return None
         sec = int(el)
         if sec not in TICKS or not (entry_start <= el <= entry_end):
@@ -271,7 +278,7 @@ def setup(root, name, version, json_name, json_sha, cfg):
             return None
 
         state = (c.get("state") or {}).get("round")
-        if state is not None and state.get("_gwf_sent") == rid:
+        if state is not None and state.get("_gwf_sent") == (rid, sec):
             return None
         bank = next((b for b in reversed(banks) if b["start"] <= rid), None)
         if bank is None:
@@ -304,9 +311,9 @@ def setup(root, name, version, json_name, json_sha, cfg):
                 continue
             qa = float(c[side + "_ask_size"])
             cap = ae_stake if is_ae else us_stake
-            kelly_f = 0.25 * edge / max(0.08, 1.0 - cost)
-            fill_w = _clip((fill - 0.45) / 0.45, 0.30, 1.0)
-            desired = 1.0 + (cap - 1.0) * _clip(kelly_f / 0.10, 0.0, 1.0) * fill_w
+            cap_mult = 1.0 if is_ae else max(0.5, us_stake / max(1.0, ae_stake))
+            kelly_f = kelly_fraction * max(0.0, edge) / max(0.08, 1.0 - cost)
+            desired = max(1.0, min(cap, kelly_f * kelly_bankroll * cap_mult))
             limits = [desired, cap, avail]
             if _finite(max_ord):
                 limits.append(float(max_ord))
@@ -318,13 +325,14 @@ def setup(root, name, version, json_name, json_sha, cfg):
                 continue
             if best is None or edge > best[0]:
                 meta = dict(edge=round(edge, 6), prob=round(prob, 6), fill=round(fill, 4),
-                            sd=round(sd, 6), decision_second=sec, model_from=bank["start"])
+                            sd=round(sd, 6), kelly_f=round(kelly_f, 4), unified_kelly=True,
+                            decision_second=sec, model_from=bank["start"])
                 best = (edge, dict(side=side, amount=amt, hold_to_settlement=True,
                                    reason=f"{name}_{'AE' if is_ae else 'US'}_edge={edge:+.3f}_ask={ask:.2f}", metadata=meta))
         if best is None:
             return None
         if state is not None:
-            state["_gwf_sent"] = rid
+            state["_gwf_sent"] = (rid, sec)
         return best[1]
 
     return profile, decide

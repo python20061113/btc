@@ -12,7 +12,7 @@ ENABLED = True
 STRATEGY = {
     "name": "D6.0_现货急跳惯性接力",
     "mode": "momentum",
-    "stake": 1.5,
+    "stake": 2.0,
     "entry_start": 90,
     "entry_end": 255,
     "lookback": 15,
@@ -39,13 +39,15 @@ STRATEGY = {
     "version": "6.0",
     "source_family": "Edge2_SpotJump",
     "min_stake": 1.0,
-    "max_stake": 2.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.5,
     "family_principle": "突破与信息传导接力",
     "engine_revision": "基于全库验证的币安现货1-2秒急跳(>=25U)动量惯性，叠加热门校准区[0.45,0.80]与持仓到期免双边费",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -92,7 +94,7 @@ def decide(context):
     ref = context.get("reference")
     if not all(_finite(x) for x in (elapsed, remaining, target, ref)):
         return None
-    if not p["entry_start"] <= elapsed <= p["entry_end"] or remaining <= 10.0:
+    if not p["entry_start"] <= elapsed <= p["entry_end"] or remaining < 35.0:
         return None
 
     rstate = context["state"]["round"]
@@ -166,3 +168,19 @@ def decide(context):
             "rv180": round(rv180, 3) if _finite(rv180) else None,
         },
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

@@ -12,7 +12,7 @@ ENABLED = True
 STRATEGY = {
     "name": "H2.0_动量狙击凯利熔断",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 120,
     "entry_end": 260,
     "lookback": 15,
@@ -35,13 +35,15 @@ STRATEGY = {
     "version": "2.0",
     "source_family": "H2_MomentumKelly",
     "min_stake": 1.0,
-    "max_stake": 5.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.02,
     "depth_multiplier": 1.3,
     "family_principle": "中尾盘强动量+凯利调仓与连亏熔断",
     "engine_revision": "距线>=50U/z>=1.25+盘口顺向+1/4凯利+因果连亏3次冷却3局",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 _SQRT2 = 1.4142135623730951
@@ -55,26 +57,27 @@ def _gauss_cdf(x):
     return 0.5 * (1.0 + math.erf(x / _SQRT2))
 
 
-def _update_loss_streak(session, pv, cur_start):
+def _update_loss_streak(session, cur_start, total_pnl):
     if session is None:
         return 0, 0.0
     last = session.get("_h20_last_entry")
     streak = int(session.get("_h20_streak", 0))
     cooldown_until = float(session.get("_h20_cooldown_until", 0.0))
     if last and cur_start >= float(last["end_ts"]):
-        final_p = pv.value_at_ms(int(float(last["end_ts"]) * 1000), max_age_ms=5000)
         session["_h20_last_entry"] = None
-        if _finite(final_p) and _finite(last["target"]):
-            won = (final_p > last["target"]) if last["side"] == "up" else (final_p < last["target"])
-            if won:
-                streak = 0
-            else:
-                streak += 1
-                if streak >= 3:
-                    cooldown_until = float(last["end_ts"]) + 3 * 300.0
+        base_pnl = last.get("base_pnl")
+        if _finite(total_pnl) and _finite(base_pnl):
+            delta = float(total_pnl) - float(base_pnl)
+            if abs(delta) > 1e-6:
+                if delta > 0.0:
                     streak = 0
-            session["_h20_streak"] = streak
-            session["_h20_cooldown_until"] = cooldown_until
+                else:
+                    streak += 1
+                    if streak >= 3:
+                        cooldown_until = float(last["end_ts"]) + 3 * 300.0
+                        streak = 0
+                session["_h20_streak"] = streak
+                session["_h20_cooldown_until"] = cooldown_until
     return streak, cooldown_until
 
 
@@ -87,7 +90,7 @@ def decide(context):
     ref = context.get("reference")
     target = context.get("target")
     cur_start = (context.get("round") or {}).get("start")
-    if not all(_finite(v) for v in (el, rem, ref, target, cur_start)) or rem <= 15.0:
+    if not all(_finite(v) for v in (el, rem, ref, target, cur_start)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -102,7 +105,8 @@ def decide(context):
         return None
 
     session = (context.get("state") or {}).get("session")
-    _, cooldown_until = _update_loss_streak(session, pv, float(cur_start))
+    acct_pre = context.get("account") or {}
+    _, cooldown_until = _update_loss_streak(session, float(cur_start), acct_pre.get("total_realized_pnl"))
     if float(cur_start) < cooldown_until:
         return None
 
@@ -176,7 +180,7 @@ def decide(context):
         session["_h20_last_entry"] = {
             "round_start": float(cur_start),
             "end_ts": float(cur_start) + 300.0,
-            "target": float(target),
+            "base_pnl": float(acct.get("total_realized_pnl")) if _finite(acct.get("total_realized_pnl")) else None,
             "side": side,
         }
 
@@ -187,3 +191,19 @@ def decide(context):
         "reason": f"H2.0_mom_pi={pi_t:.3f}_ev={ev:+.3f}_amt={amount:.2f}",
         "metadata": {"pi_t": round(pi_t, 4), "ev": round(ev, 4), "kelly_f": round(kelly_f, 4)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

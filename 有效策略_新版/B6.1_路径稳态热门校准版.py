@@ -48,13 +48,15 @@ STRATEGY = {
     "version": "6.1",
     "source_family": "07_v14",
     "min_stake": 1.0,
-    "max_stake": 2.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.15,
     "family_principle": "路径稳定与趋势延续",
     "engine_revision": "剔除0.48以下高估冷门区、移除0.25U低质扩展仓并增加极高波插针过滤",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -167,14 +169,13 @@ def decide(context):
     direction = 1 if side == "up" else -1
     ask = context.get(side + "_ask")
     bid = context.get(side + "_bid")
-    if not _finite(ask) or not _finite(bid) or ask < bid or ask - bid > p["max_spread"]:
+    if not _finite(ask) or not _finite(bid) or not (0.0 < bid <= ask < 1.0) or ask - bid > p["max_spread"] + 1e-9:
         return None
     if not (p["min_entry_ask"] <= ask <= p["strict_max_ask"]):
         return None
 
     slope_60 = context["price"].slope(60)
     if slope_60 is None or slope_60 * direction < 0:
-        state["screen_blocked"] = True
         return None
 
     safe_budget = _safe_budget(context, p)
@@ -233,3 +234,19 @@ def should_exit(context):
     if continuing and _finite(chosen_bid) and chosen_bid <= p["cross_exit_max_bid"]:
         return "cross_and_market_collapse_stop"
     return None
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

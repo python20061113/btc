@@ -15,9 +15,9 @@ _NORM_INV = statistics.NormalDist().inv_cdf
 STRATEGY = {
     "name": "B6.3_路径稳态先知双核版",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 120,
-    "entry_end": 270,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -46,14 +46,16 @@ STRATEGY = {
     "category": "趋势/路径",
     "version": "6.3",
     "source_family": "B6_DualCore_6.3",
-    "min_stake": 1.5,
-    "max_stake": 4.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.015,
     "depth_multiplier": 1.2,
     "family_principle": "路径稳态与盘口先知正交双核",
     "engine_revision": "Q1隐含Z先知(2.0U) + B6.1路径稳态(2.0U) 双核正交互补",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -111,7 +113,7 @@ def decide(context):
     rem = context.get("remaining")
     target = context.get("target")
     ref = context.get("reference")
-    if not all(_finite(v) for v in (el, rem, target, ref)) or rem <= 15.0:
+    if not all(_finite(v) for v in (el, rem, target, ref)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -209,3 +211,19 @@ def decide(context):
                                 "metadata": {"engine": "B61"},
                             }
     return None
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

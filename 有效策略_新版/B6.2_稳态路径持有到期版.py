@@ -10,7 +10,7 @@ ENABLED = True
 STRATEGY = {
     "name": "B6.2_稳态路径持有到期版",
     "mode": "momentum",
-    "stake": 1.5,
+    "stake": 2.0,
     "entry_start": 180,
     "entry_end": 185,
     "lookback": 15,
@@ -45,13 +45,15 @@ STRATEGY = {
     "version": "6.2",
     "source_family": "07_v14",
     "min_stake": 1.0,
-    "max_stake": 2.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.01,
     "depth_multiplier": 1.5,
     "family_principle": "路径稳定与趋势延续",
     "engine_revision": "在B6.1严格路径稳态+热门校准[0.50,0.80]基础上改用持有到期结算，避免盘中洗盘砍仓",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -164,14 +166,13 @@ def decide(context):
     direction = 1 if side == "up" else -1
     ask = context.get(side + "_ask")
     bid = context.get(side + "_bid")
-    if not _finite(ask) or not _finite(bid) or ask < bid or ask - bid > p["max_spread"]:
+    if not _finite(ask) or not _finite(bid) or not (0.0 < bid <= ask < 1.0) or ask - bid > p["max_spread"] + 1e-9:
         return None
     if not (p["min_entry_ask"] <= ask <= p["strict_max_ask"]):
         return None
 
     slope_60 = context["price"].slope(60)
     if slope_60 is None or slope_60 * direction < 0:
-        state["screen_blocked"] = True
         return None
 
     safe_budget = _safe_budget(context, p)
@@ -194,3 +195,19 @@ def decide(context):
             "slope_60": round(slope_60, 5),
         },
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()

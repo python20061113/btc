@@ -15,9 +15,9 @@ _NORM_INV = statistics.NormalDist().inv_cdf
 STRATEGY = {
     "name": "A2.1_隐含偏离双源护栏版",
     "mode": "momentum",
-    "stake": 2.5,
+    "stake": 2.0,
     "entry_start": 120,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -39,14 +39,16 @@ STRATEGY = {
     "category": "定价/现货",
     "version": "2.1",
     "source_family": "Q1_Guard_2.1",
-    "min_stake": 1.5,
-    "max_stake": 4.5,
+    "min_stake": 1.0,
+    "max_stake": 4.0,
     "daily_safety_buffer": 0.5,
     "allow_reentry": False,
     "slippage_buffer": 0.02,
     "depth_multiplier": 1.25,
     "family_principle": "隐含Z偏离先知跟随与双源防逆向",
     "engine_revision": "Q1隐含Z偏离+低波过滤(sig>=0.30)+现货3s防反杀+2.0U减震持有到期",
+    "kelly_fraction": 0.25,
+    "kelly_bankroll": 40.0,
 }
 
 
@@ -62,7 +64,7 @@ def decide(context):
     rem = context.get("remaining")
     ref = context.get("reference")
     target = context.get("target")
-    if not all(_finite(v) for v in (el, rem, ref, target)) or rem <= 15.0:
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 35.0:
         return None
     if not p["entry_start"] <= el <= p["entry_end"]:
         return None
@@ -128,3 +130,19 @@ def decide(context):
         "reason": f"A2.1_zdiff={z_diff:+.2f}_sig={float(sig):.2f}_ask={ask:.2f}",
         "metadata": {"z_opt": round(z_opt, 3), "z_chain": round(z_chain, 3), "z_diff": round(z_diff, 3)},
     }
+
+# [UNIFIED_FAIR_KELLY_HOOK]
+def _attach_unified_fair_kelly():
+    import importlib.util as _ilu, sys as _sys
+    from pathlib import Path as _Path
+    _fk_path = _Path(__file__).resolve().with_name("_fair_kelly.py")
+    _mod = _sys.modules.get("_btc_new_fair_kelly")
+    if _mod is None or getattr(_mod, "__file__", None) != str(_fk_path):
+        _spec = _ilu.spec_from_file_location("_btc_new_fair_kelly", str(_fk_path))
+        _mod = _ilu.module_from_spec(_spec)
+        _sys.modules["_btc_new_fair_kelly"] = _mod
+        _spec.loader.exec_module(_mod)
+    return _mod.wrap_fair_strategy(decide, STRATEGY)
+
+
+decide = _attach_unified_fair_kelly()
