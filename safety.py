@@ -1,53 +1,146 @@
 # -*- coding: utf-8 -*-
-"""程序内置的通用资金、风险与模拟设置。
-本文件与两个主程序一起打包，不属于用户选择的交易策略文件夹。
-None表示关闭该限制；不会默认添加固定金额止损。
+"""统一安全规则文件：公共工具、模拟盘规则、真实盘规则分区负责。
+规则集中管理，账户余额和盈亏账本仍独立。内置规则修改后须重新打包重启。
 """
-SETTINGS = {
-    "initial_cash": 100.0,               # 每个策略独立的初始资金，USDT
-    "latency_ms": 1000,                  # 已按真实盘实测（orderbook + POST /orders）校准为 1000ms
-    "signal_max_age_seconds": 2,         # 信号最多使用多旧的采样
-    "fee_bps_override": None,            # None=使用记录费率；200=200bps，非固定本金2%
+import math
+
+# 一、模拟盘（历史回放和实时模拟）
+PAPER_SETTINGS = {
+    "initial_cash": 100.0, "latency_ms": 1000,
+    "signal_max_age_seconds": 2, "fee_bps_override": None,
+    "slippage_bps": 200,
+}
+PAPER_LIMITS = {
+    "max_order_usdt": 5.0, "max_round_gross_usdt": 5.0,
+    "max_round_loss_usdt": None, "max_daily_loss_usdt": 5.0,
+    "max_total_loss_usdt": None, "allow_flip": True, "allow_reentry": True,
 }
 
-LIMITS = {
-    "max_order_usdt": 5.0,               # 单次买入绝不超过5 USDT
-    "max_round_gross_usdt": 10.0,        # 允许原仓最多5 + 一次换边最多5；仍禁止无限加仓
-    "max_round_loss_usdt": None,         # 整仓即时净亏损达到此值，要求平仓
-    "max_daily_loss_usdt": 7.0,          # 北京时间单日净亏损达到7 USDT(约人民币50元)即当日爆仓
-    "max_total_loss_usdt": None,         # 不按整个回测累计亏损限制，只看每天
-    "allow_flip": True,                  # 已开启：允许策略执行一次换边买入
-    "allow_reentry": True,               # 安全总开关：是否允许策略单局平仓后再次进场（仍受单局/单日硬上限约束）
+# 二、真实盘（保留现用账户的单笔5、单局5、日亏损停盘5 USDT）
+REAL_LIMITS = {
+    "max_order_usdt": 5.0, "max_round_gross_usdt": 5.0,
+    "max_round_loss_usdt": None, "max_daily_loss_usdt": 5.0,
+    "max_total_loss_usdt": None, "allow_flip": True, "allow_reentry": True,
 }
+REAL_EXECUTION = {"slippage_bps": 200}
 
-def check_order(context):
-    """允许买入返回None；拒绝返回原因。context不含未来数据。"""
-    amount = context["amount"]
-    if amount > context["available_cash"] + 1e-9:
+def entry_budget_status(profile, account):
+    """Explain the strategy's admission budget before decide() can return None."""
+    cash = max(0.0, float(account.get('available_cash') or 0.0))
+    cap = account.get('max_order_usdt')
+    usable = min(cash, float(cap)) if _finite(cap) else cash
+    strategy_cap = profile.get('max_stake')
+    if _finite(strategy_cap):usable = min(usable, strategy_cap)
+    remaining = account.get('daily_remaining_risk')
+    buffer = max(0.0, float(profile.get('daily_safety_buffer', 0.0)))
+    if _finite(remaining):usable = min(usable, max(0.0, remaining-buffer))
+    minimum = max(0.0, float(profile.get('min_stake', 0.0)))
+    blocked = usable <= 1e-9 or usable+1e-9 < minimum
+    reason = 'daily_budget' if blocked and _finite(remaining) and remaining-buffer <= usable+1e-9 else 'cash_budget' if blocked else ''
+    text = '额度不足：可投入 %.4fU，最低 %.4fU' % (usable, minimum) if blocked else '可投入 %.4fU' % usable
+    if _finite(remaining):text += '｜日剩余额度 %.4fU，安全余量 %.4fU' % (remaining, buffer)
+    return dict(blocked=blocked, reason=reason, available=usable, minimum=minimum,
+                daily_remaining=remaining, buffer=buffer, text=text)
+
+# 原模拟引擎接口的兼容别名，只指向模拟盘规则。
+SETTINGS = PAPER_SETTINGS
+LIMITS = PAPER_LIMITS
+
+# 三、公共工具（不保存任何账户状态）
+def _finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+def _check(context, limits, initial_cash=None):
+    amount, cash = context.get("amount"), context.get("available_cash")
+    spent, daily = context.get("round_gross_spent"), context.get("daily_realized_pnl")
+    total = context.get("total_realized_pnl")
+    if not all(_finite(v) for v in (amount, cash, spent, daily, total)) or amount <= 0:
+        return "invalid_risk_state"
+    if amount > cash + 1e-9:
         return "insufficient_cash"
-    cap = LIMITS["max_order_usdt"]
-    if cap is not None and amount > cap:
+    cap = limits["max_order_usdt"]
+    if cap is not None and amount > cap + 1e-9:
         return "max_order_usdt"
-    cap = LIMITS["max_round_gross_usdt"]
-    if cap is not None and context["round_gross_spent"] + amount > cap:
+    cap = limits["max_round_gross_usdt"]
+    if cap is not None and spent + amount > cap + 1e-9:
         return "max_round_gross_usdt"
-    if context["action"] == "flip_buy" and not LIMITS["allow_flip"]:
+    if context.get("action") == "flip_buy" and not limits["allow_flip"]:
         return "flip_disabled"
-    cap = LIMITS["max_daily_loss_usdt"]
-    if cap is not None and context["daily_realized_pnl"] <= -cap + 1e-9:
+    cap = limits["max_daily_loss_usdt"]
+    if cap is not None and daily <= -cap + 1e-9:
         return "daily_loss_limit"
-    cap = LIMITS["max_total_loss_usdt"]
-    # Do not reserve a hypothetical full loss before entry. Once realized loss
-    # or capital isolated by an unresolved position reaches the line, the
-    # account is already liquidated and all later orders are rejected.
-    if cap is not None and (context["total_realized_pnl"] <= -cap + 1e-9 or context["available_cash"] <= SETTINGS["initial_cash"] - cap + 1e-9):
+    cap = limits["max_total_loss_usdt"]
+    if cap is not None and (total <= -cap + 1e-9 or
+            (_finite(initial_cash) and cash <= initial_cash-cap+1e-9)):
         return "total_loss_limit"
     return None
 
-
-def force_exit(context):
-    """返回退出原因或None；只提出平仓要求，不假设缺失盘口能够成交。"""
-    cap = LIMITS["max_round_loss_usdt"]
-    if cap is not None and context["net_profit"] <= -cap:
+def _exit(context, limits):
+    cap, pnl = limits["max_round_loss_usdt"], context.get("net_profit")
+    if cap is not None and _finite(pnl) and pnl <= -cap:
         return "safety_round_loss"
     return None
+
+# 四、模拟盘入口
+def check_order(context):
+    return _check(context, PAPER_LIMITS, PAPER_SETTINGS["initial_cash"])
+
+def force_exit(context):
+    return _exit(context, PAPER_LIMITS)
+
+# 五、真实盘入口
+def real_execution_defaults():
+    return {"max_order_usdt": REAL_LIMITS["max_order_usdt"],
+            "max_round_usdt": REAL_LIMITS["max_round_gross_usdt"],
+            "daily_loss_limit": REAL_LIMITS["max_daily_loss_usdt"],
+            "slippage_bps": REAL_EXECUTION["slippage_bps"]}
+
+def market_order_metadata_allows(market):
+    from execution_model import market_status_allows_trading
+    return (market_status_allows_trading(market.get('status'))
+            and market_status_allows_trading(market.get('tradingStatus')))
+
+def check_real_order(context):
+    reason = _check(context, REAL_LIMITS)
+    if reason:
+        return reason
+    return None if context.get("market_ready", False) else "market_data_unavailable"
+
+def real_refusal_message(reason):
+    messages = {
+        "invalid_risk_state": "真实风控数据无效，拒绝买入",
+        "insufficient_cash": "真实账户可用余额不足",
+        "max_order_usdt": f"超过单笔{REAL_LIMITS['max_order_usdt']}U硬上限",
+        "max_round_gross_usdt": f"超过单局{REAL_LIMITS['max_round_gross_usdt']}U硬上限",
+        "daily_loss_limit": f"达到单日亏损{REAL_LIMITS['max_daily_loss_usdt']}U停盘线",
+        "total_loss_limit": "达到真实账户累计亏损停盘线",
+        "flip_disabled": "真实盘未开启换边",
+        "market_data_unavailable": "行情或盘口不完整",
+    }
+    return messages.get(reason, reason)
+
+class RealSignalSafety:
+    """供共用信号引擎使用；真实风控始终读取真实账户和账本。"""
+    LIMITS = REAL_LIMITS
+
+    def __init__(self, account_provider):
+        self.account_provider = account_provider
+
+    def check_order(self, context):
+        actual = dict(self.account_provider())
+        actual.update(amount=context.get("amount"), action=context.get("action", "entry_buy"))
+        return check_real_order(actual)
+
+    def force_exit(self, context):
+        return _exit(context, REAL_LIMITS)
+
+
+class LivePaperSafety:
+    """Live estimates use real order/round/daily caps, with their own account."""
+    LIMITS = REAL_LIMITS
+
+    def check_order(self, context):
+        return _check(context, REAL_LIMITS)
+
+    def force_exit(self, context):
+        return _exit(context, REAL_LIMITS)

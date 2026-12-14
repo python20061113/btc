@@ -1,0 +1,148 @@
+# -*- coding: utf-8 -*-
+"""H2.1_尾盘高胜率狙击
+源自图二“狙击模式 (Endgame Sniper Mode)”的平台适配版：
+1. 适配平台 10 秒交割保护（PRE_CLOSE_BUY_GUARD_MS=10000），入场窗锁定 255-287s（剩余 >= 12s）；
+2. 要求保守胜率 >= 90%、预言机与去偏现货双源同侧、订单簿买方失衡 OBI >= 0.15 或 10s OFI >= 0.10；
+3. 在低费率高胜率区 [0.76, 0.93] 验证含费正边际 >= +1.5% 后入场持有结算。
+"""
+import math
+
+ENABLED = True
+
+STRATEGY = {
+    "name": "H2.1_尾盘高胜率狙击",
+    "mode": "momentum",
+    "stake": 2.5,
+    "entry_start": 255,
+    "entry_end": 287,
+    "lookback": 10,
+    "trend_lookback": 120,
+    "min_speed": 0.0,
+    "min_impulse": 0.0,
+    "min_distance": 0.0,
+    "min_entry_ask": 0.76,
+    "max_entry_ask": 0.93,
+    "max_spread": 0.03,
+    "tp": None,
+    "stop_loss": None,
+    "exit_remaining": 0,
+    "flip_multiple": 0.0,
+    "flip_min_impulse": 9999.0,
+    "continuous_lookback_seconds": 120,
+    "min_clean_rounds": 0,
+    "series": "H",
+    "category": "动量狙击",
+    "version": "2.1",
+    "source_family": "H2_EndgameSniper",
+    "min_stake": 1.5,
+    "max_stake": 4.5,
+    "daily_safety_buffer": 0.5,
+    "allow_reentry": False,
+    "slippage_buffer": 0.02,
+    "depth_multiplier": 1.2,
+    "family_principle": "临近交割高确定性与盘口倾斜狙击",
+    "engine_revision": "255-287s适配平台10s买单护栏+OBI/OFI共振+保守胜率>=90%持有结算",
+}
+
+_SCALE_T4 = math.sqrt(2.0)
+
+
+def _finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _t4_cdf(x):
+    s = x / math.sqrt(x * x + 4.0)
+    return 0.5 + 0.75 * (s - (s ** 3) / 3.0)
+
+
+def decide(context):
+    if not (context.get("data_quality") or {}).get("ready", False) or context.get("position"):
+        return None
+    p = context["params"]
+    el = context.get("elapsed")
+    rem = context.get("remaining")
+    ref = context.get("reference")
+    target = context.get("target")
+    if not all(_finite(v) for v in (el, rem, ref, target)) or rem < 12.0:
+        return None
+    if not p["entry_start"] <= el <= p["entry_end"]:
+        return None
+
+    pv = context.get("price")
+    sp = context.get("spot")
+    book = context.get("book")
+    fees = context.get("fees")
+    if pv is None or sp is None or book is None or fees is None:
+        return None
+    if not pv.has_continuous(120) or not sp.has_continuous(60):
+        return None
+
+    fair_sp = pv.fair_spot(sp, window_seconds=60, min_samples=12, max_age_ms=2000)
+    if not _finite(fair_sp):
+        return None
+    d_ref = float(ref) - float(target)
+    d_sp = float(fair_sp) - float(target)
+    if d_ref * d_sp <= 0.0:
+        return None
+
+    side = "up" if d_ref > 0.0 else "down"
+    direction = 1.0 if side == "up" else -1.0
+
+    chg3 = sp.change(3)
+    if _finite(chg3) and float(chg3) * direction < -5.0:
+        return None
+
+    ask = context.get(side + "_ask")
+    bid = context.get(side + "_bid")
+    depth = context.get(side + "_ask_size")
+    if not all(_finite(v) for v in (ask, bid, depth)) or not 0 < bid <= ask < 1:
+        return None
+    if not (p["min_entry_ask"] <= ask <= p["max_entry_ask"]) or ask - bid > p["max_spread"] + 1e-9:
+        return None
+
+    obi = book.imbalance(side)
+    ofi10 = book.order_flow_imbalance(side, window_seconds=10, normalized=True)
+    if not ((_finite(obi) and float(obi) >= 0.15) or (_finite(ofi10) and float(ofi10) >= 0.10)):
+        return None
+
+    rv120 = pv.realized_volatility(window_seconds=120, min_samples=15)
+    rv30 = pv.realized_volatility(window_seconds=30, min_samples=8)
+    if not _finite(rv120) or not _finite(rv30):
+        return None
+    sigma = max(float(rv120), float(rv30))
+    if not (0.10 <= sigma <= 7.0):
+        return None
+
+    cons_dist = min(abs(d_ref), abs(d_sp))
+    p_cons = _t4_cdf(cons_dist / (sigma * math.sqrt(float(rem))) * _SCALE_T4)
+    if p_cons < 0.90:
+        return None
+
+    be = fees.break_even_probability(float(ask))
+    if not _finite(be):
+        return None
+    edge = p_cons - float(be)
+    if edge < 0.015:
+        return None
+
+    kelly_f = 0.25 * edge / max(0.06, 1.0 - float(be))
+    desired = float(p["min_stake"]) + (float(p["max_stake"]) - float(p["min_stake"])) * min(1.0, kelly_f / 0.14)
+    acct = context.get("account") or {}
+    limits = [desired, float(p["max_stake"])]
+    for k in ("available_cash", "max_order_usdt"):
+        if _finite(acct.get(k)):
+            limits.append(float(acct[k]))
+    if _finite(acct.get("daily_remaining_risk")):
+        limits.append(max(0.0, float(acct["daily_remaining_risk"]) - float(p["daily_safety_buffer"])))
+    amount = math.floor((min(limits) + 1e-9) * 100.0) / 100.0
+    if amount < float(p["min_stake"]) or float(depth) * float(ask) < float(p["depth_multiplier"]) * amount:
+        return None
+
+    return {
+        "side": side,
+        "amount": amount,
+        "hold_to_settlement": True,
+        "reason": f"H2.1_sniper_p={p_cons:.3f}_edge={edge:+.3f}_ask={ask:.2f}",
+        "metadata": {"p_cons": round(p_cons, 4), "edge": round(edge, 4)},
+    }

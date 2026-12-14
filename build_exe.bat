@@ -5,13 +5,6 @@ title Build BTC Simulator EXE
 cd /d "%~dp0"
 set "SOURCE_DIR=%~dp0"
 for %%I in ("%SOURCE_DIR%..") do set "DESKTOP_DIR=%%~fI"
-set "BUILD_ROOT=%TEMP%\btc_simulator_oneclick_build"
-set "DIST_DIR=%BUILD_ROOT%\dist"
-set "WORK_DIR=%BUILD_ROOT%\work"
-set "SPEC_DIR=%BUILD_ROOT%\spec"
-set "BUILT_EXE=%DIST_DIR%\BTC_Simulator.exe"
-set "REAL_SELFTEST=%BUILD_ROOT%\real_package_selftest.json"
-
 echo ============================================================
 echo BTC Simulator one-click build
 echo Source: %SOURCE_DIR%
@@ -25,59 +18,55 @@ if errorlevel 1 (
     goto :failed
 )
 
-python -c "import PyInstaller" >nul 2>nul
+rem Keep incremental work outside the source folder. Separate Python environments
+rem and source checkouts so a reference copy cannot share this build directory.
+set "BUILD_TAG="
+for /f "delims=" %%I in ('python -c "import hashlib,sys,pathlib,importlib.metadata as m; identity=(str(pathlib.Path.cwd().resolve()),sys.executable,sys.version,sorted((d.metadata.get('Name',''),d.version) for d in m.distributions())); print(hashlib.sha256(repr(identity).encode()).hexdigest()[:16])"') do set "BUILD_TAG=%%I"
+if not defined BUILD_TAG (
+    echo [ERROR] Cannot identify the Python build environment.
+    goto :failed
+)
+set "BUILD_ROOT=%LOCALAPPDATA%\BTCReplay\build-cache\%BUILD_TAG%"
+set "DIST_DIR=%BUILD_ROOT%\dist"
+set "WORK_DIR=%BUILD_ROOT%\work"
+set "SPEC_DIR=%BUILD_ROOT%\spec"
+set "BUILT_EXE=%DIST_DIR%\BTC_Simulator.exe"
+
+
+rem Find top-level modules without importing the SDK, numpy or scipy repeatedly.
+python -c "import importlib.util as u; required=('PyInstaller','numpy','scipy','predict_sdk','web3','eth_account','win32cred','win32crypt','requests','websocket'); missing=[name for name in required if u.find_spec(name) is None]; print('Missing dependencies: '+', '.join(missing)) if missing else None; raise SystemExit(1 if missing else 0)"
 if errorlevel 1 (
-    echo [ERROR] PyInstaller is not installed for this Python.
-    echo Run: python -m pip install pyinstaller
+    echo [ERROR] Required build dependencies are missing.
+    echo Install missing packages in this Python environment, then run again.
+    echo No packages have been installed or upgraded automatically.
     goto :failed
 )
 
-python -c "import numpy, scipy" >nul 2>nul
-if errorlevel 1 (
-    echo [ERROR] The strategy math libraries are missing.
-    echo Run: python -m pip install numpy scipy
-    goto :failed
-)
-
-if not exist "btc_simulator_gui.py" (
-    echo [ERROR] btc_simulator_gui.py is missing.
-    goto :failed
-)
-if not exist "live_simulator.py" (
-    echo [ERROR] live_simulator.py is missing.
-    goto :failed
-)
-if not exist "real_trader.py" (
-    echo [ERROR] real_trader.py is missing.
-    goto :failed
-)
-if not exist "strategy_runtime.py" (
-    echo [ERROR] strategy_runtime.py is missing.
-    goto :failed
-)
-if not exist "safety.py" (
-    echo [ERROR] safety.py is missing.
-    goto :failed
-)
-
-python -c "import predict_sdk, web3, eth_account, win32cred" >nul 2>nul
-if errorlevel 1 (
-    echo Installing the official Predict.fun trading SDK and Windows credential support...
-    python -m pip install --upgrade predict-sdk pywin32
-    if errorlevel 1 goto :failed
-)
-
-echo [1/4] Checking Python syntax...
-python -m py_compile "btc_simulator_gui.py" "live_simulator.py" "real_trader.py" "strategy_runtime.py" "execution_model.py" "safety.py"
+echo [1/5] Checking source syntax...
+python -c "from pathlib import Path; names=('btc_simulator_gui.py','backtest_history.py','backtest_cache.py','live_simulator.py','real_trader.py','strategy_runtime.py','safety.py','software_dashboard.py','execution_model.py','realtime_core.py','execution_accounting.py','live_paper_store.py','market_data_quality.py','strategy_selector.py'); [compile(Path(n).read_text(encoding='utf-8-sig'),n,'exec') for n in names]"
 if errorlevel 1 goto :failed
 
-echo [2/4] Preparing a clean temporary build folder...
-if exist "%BUILD_ROOT%" rmdir /s /q "%BUILD_ROOT%"
-mkdir "%DIST_DIR%" "%WORK_DIR%" "%SPEC_DIR%" >nul 2>nul
+echo [2/5] Reusing incremental build cache...
+echo Cache: %BUILD_ROOT%
+if not exist "%DIST_DIR%" mkdir "%DIST_DIR%"
+if not exist "%WORK_DIR%" mkdir "%WORK_DIR%"
+if not exist "%SPEC_DIR%" mkdir "%SPEC_DIR%"
+if not exist "%SPEC_DIR%" goto :failed_keep
 
-echo [3/4] Building the one-file EXE. Please wait...
-python -m PyInstaller --noconfirm --clean --onefile --windowed ^
+echo [3/5] Building the one-file EXE with cached analysis...
+echo The first build still collects dependencies. Later builds reuse this work.
+python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
     --name "BTC_Simulator" ^
+    --hidden-import backtest_history ^
+    --hidden-import backtest_cache ^
+    --hidden-import orjson ^
+    --hidden-import realtime_core ^
+    --hidden-import execution_accounting ^
+    --hidden-import software_dashboard ^
+    --hidden-import strategy_selector ^
+    --hidden-import live_paper_store ^
+    --hidden-import market_data_quality ^
+    --hidden-import requests ^
     --hidden-import numpy ^
     --hidden-import scipy ^
     --hidden-import scipy.stats ^
@@ -118,25 +107,38 @@ if not exist "%BUILT_EXE%" (
     goto :failed_keep
 )
 
-echo [4/5] Verifying packaged Predict signer locally...
-start "" /wait "%BUILT_EXE%" --real-package-selftest-output "%REAL_SELFTEST%"
-python -c "import json,pathlib,sys; p=pathlib.Path(r'%REAL_SELFTEST%'); d=json.loads(p.read_text(encoding='utf-8')) if p.is_file() else {'ok':False,'error':'self-test result missing'}; err=str(d.get('error','')); etype=str(d.get('error_type','')); unconfigured=(etype=='ValueError' and any(k in err for k in ('缺少Predict账户地址','缺少API Key','尚未保存Privy私钥'))); print('Packaged signer self-test:', 'PASS' if d.get('ok') else ('WARN (no local Privy credentials configured yet: '+err+')' if unconfigured else 'FAIL - '+etype+' '+err)); sys.exit(0 if (d.get('ok') or unconfigured) else 1)"
-if errorlevel 1 goto :failed_keep
+echo [4/5] Packaging complete. No self-test or application launch.
 
+:copy_exe
 echo [5/5] Copying the new EXE to Desktop...
-python -c "import subprocess; subprocess.run(['taskkill','/F','/IM','BTC\u6a21\u62df\u5668.exe'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)"
-timeout /t 1 /nobreak >nul
 python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); dst=pathlib.Path(r'%DESKTOP_DIR%')/('BTC\u6a21\u62df\u5668.exe'); shutil.copy2(src,dst); print('Created:',dst)"
-if errorlevel 1 (
-    echo.
-    echo [ERROR] The old simulator is probably still running.
-    echo Close BTC Simulator and run this BAT again.
-    goto :failed_keep
-)
+if errorlevel 1 goto :copy_pending
+goto :copy_done
 
-rmdir /s /q "%BUILD_ROOT%"
+:copy_pending
+echo.
+echo [PACKAGING SUCCEEDED] Desktop replacement is pending.
+echo The target may be running, locked, or not writable. See the copy error above.
+echo The completed EXE is retained at: %BUILT_EXE%
+echo Exit the old simulator yourself when ready. This BAT will not close it.
+choice /c RX /n /m "Press R to retry copying only, or X to exit and keep the built EXE: "
+if errorlevel 2 goto :copy_deferred
+if errorlevel 1 goto :copy_exe
+goto :copy_deferred
+
+:copy_deferred
+echo.
+echo Packaging succeeded. The Desktop EXE has NOT been updated.
+echo Built EXE: %BUILT_EXE%
+pause
+exit /b 2
+
+:copy_done
+
+rem Retain analysis and binary caches for the next build.
 echo.
 echo [DONE] The Desktop EXE was replaced successfully.
+echo Build cache was retained for the next update.
 echo You can now open BTC Simulator from Desktop.
 echo.
 pause

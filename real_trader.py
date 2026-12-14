@@ -7,6 +7,13 @@ orders and append-only audit records.  Secrets never enter those records.
 from __future__ import annotations
 
 import json
+import copy
+import requests
+import re
+import uuid
+from execution_accounting import actual_match_totals
+from execution_model import resolved_payout_factors
+import safety as central_safety
 import os
 import queue
 import sqlite3
@@ -16,25 +23,17 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import asdict
+from realtime_core import SharedFeed, record_real_latency, AccountExecutionLease
 from datetime import datetime
 from pathlib import Path
 
-from live_simulator import API_BASE, LiveFeed, PaperSession, TZ, finite, levels
-from strategy_runtime import (SERIES_ORDER, SERIES_LABELS, CATEGORY_ORDER, filter_profiles,
-                              parse_optional_positive_float, apply_manual_tp_sl)
+from live_simulator import API_BASE, PaperSession, TZ, finite, levels
 
 
 API_CREDENTIAL = "BTC5M/Predict/Mainnet/APIKey"
 KEY_CREDENTIAL = "BTC5M/Predict/Mainnet/WalletPrivateKey"
 WEI = 10**18
-DEFAULTS = {
-    "max_order_usdt": 5.0,
-    "max_round_usdt": 5.0,
-    "daily_loss_limit": 7.0,
-    "slippage_bps": 100,
-    "tp_override": None,
-    "stop_loss_override": None,
-}
+DEFAULTS = central_safety.real_execution_defaults()
 
 
 class RealAuditLog:
@@ -46,16 +45,24 @@ class RealAuditLog:
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
+        self._secret_values = ()
 
-    @classmethod
-    def clean(cls, value, field=""):
-        if any(word in str(field).lower() for word in cls.SECRET_WORDS):
+    def register_secrets(self, *values):
+        with self.lock:
+            self._secret_values = tuple(set(self._secret_values).union(str(v) for v in values if v and len(str(v)) >= 8))
+
+    def clean(self, value, field=""):
+        if any(word in str(field).lower() for word in self.SECRET_WORDS):
             return "[REDACTED]"
         if isinstance(value, dict):
-            return {str(k): cls.clean(v, k) for k, v in value.items()}
+            return {str(k): self.clean(v, k) for k, v in value.items()}
         if isinstance(value, (list, tuple)):
-            return [cls.clean(v, field) for v in value]
-        if isinstance(value, (str, int, float, bool)) or value is None:
+            return [self.clean(v, field) for v in value]
+        if isinstance(value, str):
+            for secret in self._secret_values:value=value.replace(secret, '[REDACTED]')
+            value=re.sub(r'(?i)Bearer\s+[^\s,;"<>]+', 'Bearer [REDACTED]', value)
+            return value[:4000]
+        if isinstance(value, (int, float, bool)) or value is None:
             return value
         return str(value)
 
@@ -63,11 +70,11 @@ class RealAuditLog:
         now = datetime.now(TZ)
         record = {
             "time": now.isoformat(), "level": str(level),
-            "category": str(category), "message": str(message),
+            "category": str(category), "message": self.clean(str(message)),
             "details": self.clean(details),
         }
         day = now.strftime("%Y-%m-%d")
-        readable = "%s [%s] [%s] %s" % (now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], level, category, message)
+        readable = "%s [%s] [%s] %s" % (now.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3], level, category, record["message"])
         if details:
             readable += " | " + json.dumps(record["details"], ensure_ascii=False, separators=(",", ":"))
         with self.lock:
@@ -78,7 +85,10 @@ class RealAuditLog:
                 with path.open("a", encoding="utf-8", newline="\n") as stream:
                     stream.write(line + "\n")
                     stream.flush()
-                    os.fsync(stream.fileno())
+                    # Observation logs must not add two forced disk flushes
+                    # before every decision/submission. Receipts/errors stay durable.
+                    if category not in ('decision_timing','network','strategy','order_signal','order') or level in ('WARNING','ERROR','CRITICAL'):
+                        os.fsync(stream.fileno())
 
 
 class CredentialStore:
@@ -223,7 +233,11 @@ class CredentialStore:
 
 
 class PredictAPIError(RuntimeError):
-    pass
+    def __init__(self, message, *, http_status=None, api_error=None, safe_to_skip=False):
+        super().__init__(message)
+        self.http_status=http_status
+        self.api_error=api_error
+        self.safe_to_skip=bool(safe_to_skip)
 
 
 class PredictRealClient:
@@ -235,6 +249,7 @@ class PredictRealClient:
         self.predict_account = predict_account.strip()
         self.jwt = ""
         self.audit = audit
+        if audit:audit.register_secrets(api_key.strip(), private_key.strip())
         self._market_cache = {}
         self.builder = OrderBuilder.make(
             ChainId.BNB_MAINNET,
@@ -244,51 +259,43 @@ class PredictRealClient:
         signer = getattr(self.builder, "_signer", None)
         self.signer_address = getattr(signer, "address", "")
 
+        self._http_local=threading.local()
+        self._metadata_cache={}
+        self.market_source=None
+        self.market_restriction=None
+        self.execution_allowed=None
+        self._diagnostic_gate=threading.Lock()
+
     def request(self, method, path, body=None, auth=False, allow_not_found=False):
-        started = time.monotonic()
-        headers = {"x-api-key": self.api_key, "User-Agent": "BTC5MRealTrader/1.0"}
+        started=time.monotonic()
+        headers={'x-api-key':self.api_key,'User-Agent':'BTC5MRealTrader/1.0'}
         if auth:
-            if not self.jwt:
-                raise PredictAPIError("尚未取得钱包JWT")
-            headers["Authorization"] = "Bearer " + self.jwt
-        data = None
-        if body is not None:
-            headers["Content-Type"] = "application/json; charset=utf-8"
-            data = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        req = urllib.request.Request(API_BASE + "/v1" + path, data=data, headers=headers, method=method)
+            if not self.jwt:raise PredictAPIError('尚未取得钱包JWT')
+            headers['Authorization']='Bearer '+self.jwt
+        session=getattr(self._http_local,'session',None)
+        if session is None:
+            session=requests.Session()
+            # Preserve environment proxies, reuse TLS connections per worker,
+            # and never automatically retry an order POST.
+            session.trust_env=True
+            self._http_local.session=session
         try:
-            with urllib.request.urlopen(req, timeout=15) as response:
-                result = json.load(response)
-                status = getattr(response, "status", 200)
-            if self.audit:
-                self.audit.write("network", "Predict API请求完成", method=method, path=path,
-                                 status=status, elapsed_ms=round((time.monotonic()-started)*1000))
-        except urllib.error.HTTPError as error:
-            if allow_not_found and error.code == 404:
+            response=session.request(method,API_BASE+'/v1'+path,json=body,headers=headers,timeout=(4,12))
+            if allow_not_found and response.status_code==404:
+                if self.audit:self.audit.write('network','订单状态暂未可见',method=method,path=path,status=404,attempt_id=getattr(self._http_local,'attempt_id',None))
                 return None
-            try:
-                result = json.loads(error.read().decode("utf-8", "replace"))
-                message = "%s: %s" % (result.get("error", error.code), result.get("message", "请求失败"))
-            except Exception:
-                message = "HTTP %s" % error.code
-            category = "region_or_permission" if error.code == 403 else "authentication" if error.code == 401 else "rate_limit" if error.code == 429 else "http"
-            if self.audit:
-                self.audit.write(category, "Predict API请求失败", level="ERROR", method=method, path=path,
-                                 status=error.code, error=message, elapsed_ms=round((time.monotonic()-started)*1000))
-            hint = "（可能是地区、账户或接口权限限制）" if error.code == 403 else ""
-            raise PredictAPIError(message + hint) from None
-        except Exception as error:
-            message = "网络请求失败：%s: %s" % (type(error).__name__, str(error)[:180])
-            if self.audit:
-                self.audit.write("network", message, level="ERROR", method=method, path=path,
-                                 elapsed_ms=round((time.monotonic()-started)*1000))
-            raise PredictAPIError(message) from None
-        if isinstance(result, dict) and result.get("success") is False:
-            message = "%s: %s" % (result.get("error", "API错误"), result.get("message", "请求失败"))
-            if self.audit:
-                self.audit.write("api", "Predict API返回失败", level="ERROR", method=method, path=path, error=message)
-            raise PredictAPIError(message)
-        return result
+            try:result=response.json()
+            except ValueError:
+                if self.audit:self.audit.write('network_error','Predict返回非JSON',level='ERROR',method=method,path=path,status=response.status_code,attempt_id=getattr(self._http_local,'attempt_id',None))
+                raise PredictAPIError('Predict API返回非JSON，HTTP %s'%response.status_code)
+            if self.audit:self.audit.write('network','Predict API请求完成',method=method,path=path,status=response.status_code,elapsed_ms=round((time.monotonic()-started)*1000),attempt_id=getattr(self._http_local,'attempt_id',None))
+            if not response.ok or not result.get('success',False):
+                if self.audit:self.audit.write('network_error','Predict拒绝请求',level='ERROR',method=method,path=path,status=response.status_code,attempt_id=getattr(self._http_local,'attempt_id',None),server=self.server_summary(result))
+                raise PredictAPIError('%s: %s'%(result.get('error',response.status_code),str(result.get('message',''))[:250]),http_status=response.status_code,api_error=result.get('error'))
+            return result
+        except requests.RequestException as error:
+            if self.audit:self.audit.write('network','Predict请求异常',level='ERROR',method=method,path=path,error_type=type(error).__name__,elapsed_ms=round((time.monotonic()-started)*1000),attempt_id=getattr(self._http_local,'attempt_id',None))
+            raise PredictAPIError('Predict网络请求失败：'+type(error).__name__) from error
 
     def authenticate(self):
         message = self.request("GET", "/auth/message")["data"]["message"]
@@ -299,7 +306,55 @@ class PredictRealClient:
             "signature": signature,
         })
         self.jwt = result["data"]["token"]
+        if self.audit:self.audit.register_secrets(self.jwt)
         return True
+
+    @staticmethod
+    def server_summary(value, depth=0):
+        # Never persist signed orders, headers or arbitrary response bodies.
+        allowed={'success','status','code','error','message','reason','cancelReason','cancellationReason',
+                 'failureReason','rejectionReason','errorCode','errorMessage','type','detail','description','cancellationReasonCode','trace','timestamp',
+                 'orderHash','orderId','amountFilled','createdAt','updatedAt','cancelledAt','executedAt'}
+        if depth>4:return '[TRUNCATED]'
+        if isinstance(value,dict):
+            return {str(k):PredictRealClient.server_summary(v,depth+1) for k,v in value.items()
+                    if k in allowed or k in ('data','errors','details') and isinstance(v,(dict,list))}
+        if isinstance(value,list):return [PredictRealClient.server_summary(v,depth+1) for v in value[:20]]
+        return value[:2000] if isinstance(value,str) else value if isinstance(value,(int,float,bool,type(None))) else str(value)[:200]
+
+    def diagnose_rejected_order(self, order_hash, market_id, logical_side, action, attempt_id):
+        # Read-only follow-up runs off the real order queue, never delays submission.
+        if not self.audit:return
+        if not self._diagnostic_gate.acquire(blocking=False):
+            self.audit.write('order_diagnostic','撤单补查未启动：已有补查进行中',order_hash=order_hash,attempt_id=attempt_id)
+            return
+        def run():
+            self._http_local.attempt_id=attempt_id
+            def capture(stage, operation):
+                started=time.monotonic()
+                try:
+                    value=operation()
+                    self.audit.write('order_diagnostic','撤单后只读核对',order_hash=order_hash,attempt_id=attempt_id,stage=stage,
+                                     observed_ms=int(time.time()*1000),elapsed_ms=round((time.monotonic()-started)*1000),result=value,
+                                     note='事后观测，不能倒推下单时的余额、授权或盘口')
+                    return value
+                except Exception as error:
+                    self.audit.write('order_diagnostic','撤单补查失败',level='WARNING',order_hash=order_hash,attempt_id=attempt_id,stage=stage,error_type=type(error).__name__,error=str(error))
+            try:
+                if order_hash:capture('order_detail',lambda:self.server_summary(self.request('GET','/orders/'+urllib.parse.quote(order_hash,safe=''),auth=True)))
+                capture('wallet_balance',lambda:{'available_usdt':self.builder.balance_of('USDT',self.predict_account)/WEI})
+                def approvals():
+                    market=self.request('GET','/markets/%s'%int(market_id))['data']
+                    return [{'step_id':str(c.step.id),'satisfied':bool(c.satisfied)} for c in self.approval_status(market)]
+                capture('approval_read_only',approvals)
+            finally:
+                session=getattr(self._http_local,'session',None)
+                if session:session.close()
+                self._diagnostic_gate.release()
+        thread=threading.Thread(target=run,name='BTC-order-diagnostic',daemon=True)
+        try:thread.start()
+        except Exception:
+            self._diagnostic_gate.release()
 
     def sync_account(self):
         if not self.jwt:
@@ -355,7 +410,7 @@ class PredictRealClient:
         try:
             positions = self.request("GET", "/positions?isResolved=false&includeLost=false&first=100", auth=True).get("data", [])
         except Exception:
-            return max(0, int(requested_wei * 0.995))
+            raise PredictAPIError('insufficient_shares_balance: 无法确认实际净份额，稍后重试')
         tid = str(token_id)
         for pos in positions:
             try:
@@ -373,8 +428,23 @@ class PredictRealClient:
 
     def _prepare_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps):
         from predict_sdk import (BuildOrderInput, MarketHelperInput, MarketHelperValueInput, Side)
-        market = self.market(market_id)
-        raw_book = self.request("GET", "/markets/%s/orderbook" % int(market_id))["data"]
+        prepare_started=time.monotonic()
+        snapshot=self.market_source(market_id) if self.market_source else None
+        metadata_source='shared_market'
+        info=(snapshot or {}).get('round') or {}
+        market=copy.deepcopy(info.get('market_details'))
+        if not market:
+            metadata_source='metadata_cache'
+            cached=self._metadata_cache.get(int(market_id))
+            market=copy.deepcopy(cached[1]) if cached and time.monotonic()-cached[0]<5 else None
+        if market is None:
+            metadata_source='REST'
+            market=self.request('GET','/markets/%s'%int(market_id))['data']
+        self._metadata_cache[int(market_id)]=(time.monotonic(),copy.deepcopy(market))
+        if snapshot and snapshot.get('connected') and snapshot.get('book'):
+            raw_book=snapshot['book']
+        else:raw_book=self.request('GET','/markets/%s/orderbook'%int(market_id))['data']
+        book_source='shared_market' if snapshot and snapshot.get('connected') and snapshot.get('book') else 'REST'
         outcomes = market.get("outcomes") or []
         yes = next((item for item in outcomes if int(item.get("indexSet", 0)) == 1), None)
         no = next((item for item in outcomes if int(item.get("indexSet", 0)) == 2), None)
@@ -384,9 +454,14 @@ class PredictRealClient:
         yes_up = yes_name in ("up", "涨", "上涨")
         wants_yes = (logical_side == "up") == yes_up
         outcome = yes if wants_yes else no
+        if snapshot and not snapshot.get('tradable',True):
+            raise PredictAPIError('market_order_unavailable: 当前市场暂停撮合或禁止市价成交')
+        if not central_safety.market_order_metadata_allows(market):
+            raise PredictAPIError('market_order_unavailable: 市场状态不接受市价成交')
         book = self._side_book(raw_book, wants_yes, market.get("decimalPrecision", 4))
         if (action == "buy" and not book.asks) or (action == "sell" and not book.bids):
             raise PredictAPIError("真实盘口深度不足")
+        metadata_ms=round((time.monotonic()-prepare_started)*1000)
         sdk_side = Side.BUY if action == "buy" else Side.SELL
         if action == "buy":
             helper = MarketHelperValueInput(side=Side.BUY, value_wei=int(round(float(value_or_shares) * WEI)),
@@ -402,6 +477,7 @@ class PredictRealClient:
             amounts = self.builder.get_market_order_amounts(helper, book)
         except Exception as exc:
             raise PredictAPIError("真实盘口深度不足：%s" % exc) from exc
+        signing_started=time.monotonic()
         order = self.builder.build_order("MARKET", BuildOrderInput(
             side=sdk_side, token_id=outcome["onChainId"], maker_amount=amounts.maker_amount,
             taker_amount=amounts.taker_amount, fee_rate_bps=market["feeRateBps"],
@@ -414,6 +490,23 @@ class PredictRealClient:
                 "pricePerShare": str(amounts.price_per_share), "strategy": "MARKET",
                 "slippageBps": str(amounts.slippage_bps), "isMinAmountOut": bool(amounts.is_min_amount_out),
                 "isFillOrKill": True, "selfTradePrevention": "CANCEL_TAKER"}
+        # Signed amount ratio is the enforceable minimum-output ratio, not a promised fill.
+        maker=int(amounts.maker_amount);taker=int(amounts.taker_amount)
+        ratio=(maker/taker if action=='buy' and taker else taker/maker if maker else None)
+        side_levels=book.asks if action=='buy' else book.bids
+        within=[(float(price),float(qty)) for price,qty in side_levels
+                if ratio is not None and (float(price)<=ratio if action=='buy' else float(price)>=ratio)]
+        diagnostic=dict(market_id=int(market_id),side=logical_side,action=action,requested=float(value_or_shares),
+                        metadata_source=metadata_source,book_source=book_source,book_timestamp_ms=raw_book.get('updateTimestampMs'),
+                        snapshot_id=(snapshot or {}).get('_snapshot_id'),observed_ms=int(time.time()*1000),
+                        best_ask=float(book.asks[0][0]) if book.asks else None,best_bid=float(book.bids[0][0]) if book.bids else None,
+                        signed_amount_ratio=ratio,maker_amount_wei=str(maker),taker_amount_wei=str(taker),
+                        price_per_share_raw=str(amounts.price_per_share),slippage_bps=int(slippage_bps),is_fill_or_kill=True,
+                        limit_depth_shares=sum(q for _,q in within),limit_depth_usdt=sum(p*q for p,q in within),
+                        levels=[{'price':float(p),'shares':float(q)} for p,q in side_levels[:10]],
+                        metadata_and_book_ms=metadata_ms,signing_ms=round((time.monotonic()-signing_started)*1000),
+                        prepare_ms=round((time.monotonic()-prepare_started)*1000),note='盘口为观测值，不保证到达撮合时仍可成交')
+        self._http_local.order_diagnostic=diagnostic
         return data, amounts, market
 
     @staticmethod
@@ -429,46 +522,130 @@ class PredictRealClient:
                 pass
         return max(0, int(delay))
 
-    def place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None):
+    def place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None):
+        attempt_id=uuid.uuid4().hex
+        started=time.monotonic()
+        self._http_local.attempt_id=attempt_id
+        self._http_local.order_diagnostic={}
+        self._http_local.order_hash=None
+        self._http_local.order_stage='authentication'
+        try:
+            return self._place_market_order(market_id,logical_side,action,value_or_shares,slippage_bps,round_end,signal_ms,max_signal_age_ms)
+        except Exception as error:
+            # Only this exact explicit 400 rejection proves no order was accepted.
+            # Network timeouts/unknown responses must retain the existing lock-stop.
+            if isinstance(error,PredictAPIError) and self._http_local.order_stage in ('authentication','preparation','pre_submit_checks'):
+                error.safe_to_skip=True
+            if (isinstance(error,PredictAPIError) and error.http_status==400
+                    and error.api_error=='create_order_market_orders_disabled'):
+                if self.market_restriction:self.market_restriction(market_id,error.api_error)
+                self._http_local.order_stage='market_order_rejected'
+            if self._http_local.order_stage=='submission' and not self._http_local.order_hash:
+                self.diagnose_rejected_order(None,market_id,logical_side,action,attempt_id)
+            if self.audit:self.audit.write('order_failure','真实下单未完成',level='WARNING' if isinstance(error,PredictAPIError) else 'ERROR',attempt_id=attempt_id,
+                                           order_hash=self._http_local.order_hash,market_id=int(market_id),side=logical_side,action=action,
+                                           source_ms=signal_ms,elapsed_ms=round((time.monotonic()-started)*1000),error_type=type(error).__name__,error=str(error),
+                                           preparation=self._http_local.order_diagnostic,stage=self._http_local.order_stage,account_context=getattr(self._http_local,'account_context',None))
+            raise
+        finally:self._http_local.attempt_id=None
+
+    def _place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None):
         if not self.jwt:
             self.authenticate()
+        self._http_local.order_stage='preparation'
         data, amounts, market = self._prepare_market_order(market_id, logical_side, action, value_or_shares, slippage_bps)
         if self.audit:
             self.audit.write("order", "准备提交真实市价单", market_id=int(market_id), side=logical_side,
                              action=action, requested=float(value_or_shares), slippage_bps=int(slippage_bps))
+        self._http_local.order_stage='pre_submit_checks'
         delay_ms = self.speed_bump_ms(market)
         if action == "buy" and round_end is not None and time.time() + delay_ms / 1000 + 10 >= float(round_end):
             raise PredictAPIError("距离关盘不足以覆盖%d秒真实撮合延迟" % round(delay_ms / 1000))
+        if action=='buy' and signal_ms is not None and max_signal_age_ms is not None and int(time.time()*1000)-int(signal_ms)>max_signal_age_ms:
+            raise PredictAPIError('信号已过期，真实指令未提交')
+        if self.execution_allowed is not None and not self.execution_allowed():
+            raise PredictAPIError('真实执行已停止，未提交指令')
+        self._http_local.order_stage='submission'
+        submit_started=time.monotonic()
+        submit_ms=int(time.time()*1000)
         created = self.request("POST", "/orders", {"data": data}, auth=True)["data"]
         order_hash = created["orderHash"]
+        self._http_local.order_hash=order_hash
+        post_ms=round((time.monotonic()-submit_started)*1000)
+        if self.audit:self.audit.write('order_submission','真实订单已接收',attempt_id=self._http_local.attempt_id,order_hash=order_hash,
+                                       submit_ms=submit_ms,source_ms=signal_ms,signal_to_submit_ms=submit_ms-int(signal_ms) if signal_ms is not None else None,
+                                       post_ms=post_ms,speed_bump_ms=delay_ms,preparation=self._http_local.order_diagnostic,account_context=getattr(self._http_local,'account_context',None),server=self.server_summary(created))
         final = None
+        poll_count=0;last_status=None
+        self._http_local.order_stage='status_confirmation'
         # BTC up/down markets can impose a long taker speed bump.  A fixed
         # 10-second poll would incorrectly cancel perfectly healthy orders.
         wait_seconds = min(90, max(15, delay_ms / 1000 + 20))
-        for _ in range(int(wait_seconds * 2)):
-            time.sleep(0.5)
+        status_deadline=time.monotonic()+wait_seconds
+        while time.monotonic()<status_deadline:
+            time.sleep(0.2)
             result = self.request("GET", "/orders/%s" % urllib.parse.quote(order_hash, safe=""), auth=True, allow_not_found=True)
             if result is None:
                 continue
             final = result.get("data", result)
+            poll_count+=1
+            current_status=str(final.get('status','')).upper()
+            if current_status!=last_status:
+                if self.audit:self.audit.write('order_status','订单状态变更',attempt_id=self._http_local.attempt_id,order_hash=order_hash,
+                                               previous=last_status,current=current_status,poll_count=poll_count,server=self.server_summary(final))
+                last_status=current_status
             if str(final.get("status", "")).upper() in ("FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"):
                 break
         if final is None or str(final.get("status", "")).upper() not in ("FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"):
             self.request("POST", "/orders/remove-by-hash", {"data": {"hashes": [order_hash]}}, auth=True)
             raise PredictAPIError("订单状态超时，已请求撤单；必须重新核对账户")
         status = str(final.get("status", "")).upper()
+        if self.audit:self.audit.write('order_terminal','订单最终状态',attempt_id=self._http_local.attempt_id,order_hash=order_hash,
+                                       market_id=int(market_id),status=status,poll_count=poll_count,
+                                       submit_to_terminal_ms=round((time.monotonic()-submit_started)*1000),server=self.server_summary(final))
         filled = int(final.get("amountFilled", 0) or 0) / WEI
-        if status != "FILLED" or filled <= 0:
+        if filled <= 0:
             if self.audit:
                 self.audit.write("liquidity", "真实订单未成交", level="WARNING", market_id=int(market_id),
-                                 side=logical_side, action=action, status=status, filled=filled, order_hash=order_hash)
-            raise PredictAPIError("真实订单未成交：%s" % status)
-        return {
-            "order_id": created.get("orderId"), "order_hash": order_hash, "status": status,
-            "filled_shares": filled, "market_id": int(market_id), "logical_side": logical_side,
-            "action": action, "maker_amount": int(amounts.maker_amount) / WEI,
-            "taker_amount": int(amounts.taker_amount) / WEI,
-        }
+                                 side=logical_side, action=action, status=status, filled=filled, order_hash=order_hash,server_reason=final.get('reason') or final.get('cancelReason') or final.get('error'))
+            reason=final.get('reason') or final.get('cancelReason') or final.get('cancellationReason') or final.get('failureReason') or final.get('error') or '交易所未返回具体原因'
+            self.diagnose_rejected_order(order_hash,market_id,logical_side,action,self._http_local.attempt_id)
+            raise PredictAPIError("真实订单未成交：%s；%s；订单%s" % (status,str(reason)[:250],order_hash),safe_to_skip=True)
+        # FILLED is not a receipt for net shares or net collateral.
+        # Reconcile after execution, never add this query to the submit path.
+        self._http_local.order_stage='receipt_reconciliation'
+        reconcile_started=time.monotonic()
+        totals=self._matched_amounts(order_hash,action,int(final.get('amountFilled',0) or 0))
+        if self.audit:self.audit.write('order_timing','订单与回执阶段耗时',attempt_id=self._http_local.attempt_id,order_hash=order_hash,
+                                       post_ms=post_ms,submit_to_terminal_ms=round((reconcile_started-submit_started)*1000),
+                                       receipt_ms=round((time.monotonic()-reconcile_started)*1000),source_ms=signal_ms,executed_ms=totals.get('executed_ms'))
+        return dict(totals,order_id=created.get('orderId'),order_hash=order_hash,status=status,
+                    market_id=int(market_id),logical_side=logical_side,action=action)
+
+    def _matched_amounts(self,order_hash,action,filled_wei):
+        deadline=time.monotonic()+10
+        while True:
+            rows=[];cursor=None;seen=set()
+            while True:
+                if time.monotonic()>=deadline:
+                    raise PredictAPIError('成交明细查询超时；必须核对账户后再继续')
+                params={'orderHashes':order_hash,'first':150}
+                if cursor:params['after']=cursor
+                page=self.request('GET','/orders/matches?'+urllib.parse.urlencode(params))
+                rows.extend(page.get('data') or [])
+                cursor=page.get('cursor')
+                if not cursor:break
+                if cursor in seen:
+                    raise PredictAPIError('成交明细分页游标重复；必须核对账户后再继续')
+                seen.add(cursor)
+            totals=actual_match_totals(rows,order_hash,action)
+            if totals and totals['gross_filled_wei']>=filled_wei:
+                if self.audit:self.audit.write('fill_receipt','真实撮合净额已核对',order_hash=order_hash,**totals)
+                return totals
+            if time.monotonic()>=deadline:
+                if self.audit:self.audit.write('reconciliation','订单已成交，净份额与费用尚未核对；暂停新指令',level='ERROR',order_hash=order_hash,filled_wei=str(filled_wei))
+                raise PredictAPIError('订单已成交但明细未齐，必须核对净份额和手续费后再继续')
+            time.sleep(0.3)
 
     def approval_status(self, market):
         from predict_sdk import ApprovalScope, Side
@@ -580,6 +757,16 @@ class RealLedger:
         return self.daily_pnl()
 
 
+    def risk_snapshot(self):
+        day = datetime.now(TZ).strftime("%Y-%m-%d")
+        db = self.connect()
+        try:
+            row = db.execute("SELECT COALESCE(SUM(CASE WHEN day=? THEN realized_pnl ELSE 0 END),0), COALESCE(SUM(realized_pnl),0) FROM daily_risk", (day,)).fetchone()
+            return {"daily_realized_pnl": float(row[0]), "total_realized_pnl": float(row[1])}
+        finally:
+            db.close()
+
+
 class RealTradingPanel:
     BG, CARD, BORDER, TEXT, MUTED = "#0b1220", "#111c2d", "#1e293b", "#f1f5f9", "#94a3b8"
     GREEN, RED, ACCENT = "#10b981", "#f43f5e", "#38bdf8"
@@ -591,6 +778,25 @@ class RealTradingPanel:
         self.connected = False
         self.approvals_ready = False
         self.execution_busy = False
+        self._main_thread = threading.get_ident()
+        self._ui_warning_lock=threading.Lock()
+        self._ui_warning_times={}
+        self._state_lock = threading.RLock()
+        self._engine_stop = threading.Event()
+        self._engine_thread = None
+        self._account_version=0
+        self._settlement_busy=False
+        self._cancellation_busy=False
+        self._start_pending=False
+        self._start_cancelled=False
+        self._decision_metrics={'count':0,'sum_us':0,'max_us':0,'last_log':time.monotonic()}
+        self._last_display_error=None
+        self._execution_queue=queue.Queue()
+        self._execution_thread=None
+        self._settlement_queue=queue.Queue()
+        self._settlement_thread=None
+        self._closing=threading.Event()
+        self._execution_lease=None
         self.last_snapshot = None
         self.last_market_state = None
         self._market_issue_since = None
@@ -614,17 +820,17 @@ class RealTradingPanel:
     def load_config(self):
         try:
             data = json.loads(Path(self.cb["config_path"]()).read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, ValueError):
             data = {}
-        out = dict(DEFAULTS)
-        out.update({key: data[key] for key in DEFAULTS if key in data})
+        # 限额唯一来源为safety.py，不接受旧账户JSON里过期的风险字段覆盖。
+        out = central_safety.real_execution_defaults()
         out["predict_account"] = str(data.get("predict_account", ""))
         return out
 
     def save_config(self):
         path = Path(self.cb["config_path"]());path.parent.mkdir(parents=True, exist_ok=True)
         temp = path.with_suffix(path.suffix + ".tmp")
-        temp.write_text(json.dumps(self.config, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.write_text(json.dumps({k: v for k, v in self.config.items() if k not in DEFAULTS}, ensure_ascii=False, indent=2), encoding="utf-8")
         temp.replace(path)
 
     def label(self, parent, text="", variable=None, size=11, color=None, bold=False, **pack):
@@ -641,44 +847,9 @@ class RealTradingPanel:
         self.label(header, variable=self.status, size=11, color=self.RED, side="right")
 
         control = tk.Frame(self.parent, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=16, pady=11);control.pack(fill="x", padx=22, pady=(0, 10))
-        left_pick = tk.Frame(control, bg=self.CARD);left_pick.pack(side="left")
-        filter_row = tk.Frame(left_pick, bg=self.CARD);filter_row.pack(fill="x", pady=(0, 4))
-        self.label(filter_row, "按系列", size=9, color=self.MUTED, side="left")
-        self.filter_series_var = tk.StringVar(value="全部系列")
-        self.filter_series_box = ttk.Combobox(filter_row, textvariable=self.filter_series_var,
-                                              values=["全部系列"] + [SERIES_LABELS[c] for c in SERIES_ORDER],
-                                              state="readonly", width=18)
-        self.filter_series_box.pack(side="left", padx=(4, 8))
-        self.filter_series_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
-        self.label(filter_row, "按类型", size=9, color=self.MUTED, side="left")
-        self.filter_category_var = tk.StringVar(value="全部类型")
-        self.filter_category_box = ttk.Combobox(filter_row, textvariable=self.filter_category_var,
-                                                values=["全部类型"] + list(CATEGORY_ORDER),
-                                                state="readonly", width=18)
-        self.filter_category_box.pack(side="left", padx=(4, 0))
-        self.filter_category_box.bind("<<ComboboxSelected>>", lambda _e: self.refresh_profiles())
         self.strategy_var = tk.StringVar()
-        self.strategy_box = ttk.Combobox(left_pick, textvariable=self.strategy_var, state="readonly", width=34, height=10)
+        self.strategy_box = ttk.Combobox(control, textvariable=self.strategy_var, state="readonly", width=30, height=10)
         self.strategy_box.pack(side="left", padx=(0, 8))
-        tpsl_row = tk.Frame(left_pick, bg=self.CARD);tpsl_row.pack(fill="x", pady=(5, 0))
-        self.label(tpsl_row, "自定义止盈(U)", size=9, color=self.MUTED, side="left")
-        _tp0 = self.config.get("tp_override")
-        _sl0 = self.config.get("stop_loss_override")
-        self.tp_override_var = tk.StringVar(value="" if _tp0 is None else ("%g" % float(_tp0)))
-        self.tp_override_entry = tk.Entry(tpsl_row, textvariable=self.tp_override_var, width=7, bg="#0b1322", fg=self.TEXT,
-                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
-                                          font=("Microsoft YaHei UI", 9))
-        self.tp_override_entry.pack(side="left", padx=(4, 8))
-        self.label(tpsl_row, "自定义止损(U)", size=9, color=self.MUTED, side="left")
-        self.sl_override_var = tk.StringVar(value="" if _sl0 is None else ("%g" % float(_sl0)))
-        self.sl_override_entry = tk.Entry(tpsl_row, textvariable=self.sl_override_var, width=7, bg="#0b1322", fg=self.TEXT,
-                                          insertbackground=self.TEXT, relief="flat", highlightthickness=1, highlightbackground=self.BORDER,
-                                          font=("Microsoft YaHei UI", 9))
-        self.sl_override_entry.pack(side="left", padx=(4, 6))
-        self.clear_tpsl_btn = tk.Button(tpsl_row, text="清空", command=lambda: (self.tp_override_var.set(""), self.sl_override_var.set("")),
-                                        bg="#1e293b", fg=self.MUTED, font=("Microsoft YaHei UI", 8), relief="flat", cursor="hand2", padx=7, pady=2)
-        self.clear_tpsl_btn.pack(side="left")
-        self.label(tpsl_row, "留空=策略默认", size=8, color=self.MUTED, side="left", padx=(6, 0))
         for text, command in (("凭据设置", self.credentials_dialog), ("验证账户", self.test_connection),
                               ("检查授权", self.check_approvals), ("执行授权", self.execute_approvals)):
             ttk.Button(control, text=text, command=command).pack(side="left", padx=3)
@@ -717,22 +888,16 @@ class RealTradingPanel:
         self.update_risk_text()
 
     def update_risk_text(self):
-        tp_s = "默认" if self.config.get("tp_override") is None else ("%gU" % float(self.config["tp_override"]))
-        sl_s = "默认" if self.config.get("stop_loss_override") is None else ("%gU" % float(self.config["stop_loss_override"]))
-        self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n止盈/止损：止盈 %s｜止损 %s\n今日真实已实现 %+.4f U" %
+        if threading.get_ident()!=self._main_thread:
+            self.messages.put(('refresh_risk',True,None));return
+        self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n今日真实已实现 %+.4f U" %
             (self.config["max_order_usdt"], self.config["max_round_usdt"], self.config["daily_loss_limit"],
-             self.config["slippage_bps"] / 100, tp_s, sl_s, self.ledger.daily_pnl()))
+             self.config["slippage_bps"] / 100, self.ledger.daily_pnl()))
 
     def refresh_profiles(self):
-        profiles = self.cb["profiles"]()
-        s_val = self.filter_series_var.get() if hasattr(self, "filter_series_var") else "全部系列"
-        c_val = self.filter_category_var.get() if hasattr(self, "filter_category_var") else "全部类型"
-        names = [p["name"] for p in filter_profiles(profiles, s_val, c_val)]
+        names = [p["name"] for p in self.cb["profiles"]()]
         self.strategy_box["values"] = names
-        if names and self.strategy_var.get() not in names:
-            self.strategy_var.set(names[0])
-        elif not names:
-            self.strategy_var.set("")
+        if names and self.strategy_var.get() not in names:self.strategy_var.set(names[0])
 
     def refresh_credential_state(self):
         has_api = bool(CredentialStore.read(API_CREDENTIAL))
@@ -809,13 +974,71 @@ class RealTradingPanel:
         return PredictRealClient(api, key, account, audit=self.audit)
 
     def worker(self, name, func):
+        cancellation=name in ('stop_remove','emergency')
+        if cancellation:
+            with self._state_lock:
+                if self._cancellation_busy:
+                    self.add_log('撤单核对已在进行，不重复提交撤单任务');return
+                self._cancellation_busy=True
         def run():
-            try:self.messages.put((name, True, func()))
-            except Exception as error:self.messages.put((name, False, "%s：%s" % (type(error).__name__, str(error)[:300])))
-        threading.Thread(target=run, daemon=True).start()
+            try:
+                result=func()
+                if name=='execution':
+                    with self._state_lock:
+                        self.apply_execution_result(result)
+                        self.execution_busy=False
+                    self.messages.put(('execution_done',True,None))
+                elif name=='balance_refresh':
+                    version,value=result
+                    with self._state_lock:
+                        if version==self._account_version:self.remote_balance=float(value)
+                    self.messages.put(('refresh_risk',True,None))
+                elif name=='settlement':
+                    side,pos,client,market=result
+                    with self._state_lock:
+                        if self.actual_positions.get(side) is pos:
+                            self._apply_official_settlement(side,pos,client,market)
+                        self._settlement_busy=False
+                else:self.messages.put((name,True,result))
+            except Exception as error:
+                # Keep execution blocked until the main thread handles the error;
+                # never discard an accepted order or automatically submit it again.
+                if name=='execution':self._engine_stop.set()
+                if name=='settlement':
+                    with self._state_lock:self._settlement_busy=False
+                    self.add_log('真实结算等待核对：'+type(error).__name__,level='WARNING',category='reconciliation')
+                    return
+                self.messages.put((name,False,'%s：%s'%(type(error).__name__,str(error)[:300])))
+            finally:
+                if cancellation:
+                    with self._state_lock:self._cancellation_busy=False
+        try:
+            if name in ('execution','settlement'):
+                attr='_execution_thread' if name=='execution' else '_settlement_thread'
+                jobs=self._execution_queue if name=='execution' else self._settlement_queue
+                thread=getattr(self,attr)
+                if thread is None or not thread.is_alive():
+                    thread=threading.Thread(target=self._job_loop,args=(jobs,),name='BTC-real-'+name,daemon=True)
+                    setattr(self,attr,thread);thread.start()
+                jobs.put(run)
+            else:threading.Thread(target=run,name='BTC-real-'+name,daemon=True).start()
+        except Exception:
+            if cancellation:self._cancellation_busy=False
+            if name=='execution':self.execution_busy=False
+            if name=='settlement':self._settlement_busy=False
+            raise
+
+    def _job_loop(self, jobs):
+        while not self._closing.is_set():
+            try:job=jobs.get(timeout=0.5)
+            except queue.Empty:continue
+            job()
 
     def test_connection(self):
         if self.running:return
+        if self._start_pending:return
+        if self._cancellation_busy:
+            self.add_log('撤单核对尚未完成，暂不重新验证账户');return
         self.status.set("正在验证账户…");self.add_log("开始只读验证：地址、签名、JWT、余额、挂单和持仓")
         def task():
             client=self.make_client();client.authenticate();state=client.sync_account();return client,state
@@ -857,34 +1080,69 @@ class RealTradingPanel:
 
     def start(self):
         from tkinter import messagebox, simpledialog
-        if self.running:return
+        if self.running or self._start_pending:return
+        if self._cancellation_busy:
+            messagebox.showinfo('撤单核对中','上一轮撤单核对尚未完成，完成前不能启动新交易。');return
+        if self._settlement_busy:
+            messagebox.showinfo('结算核对中','上一轮结算核对尚未完成，请稍后再启动。');return
+        if self.execution_busy:
+            messagebox.showinfo('执行核对中','上一笔真实指令仍在核对，完成前不能重新启动。');return
+        if self._engine_thread and self._engine_thread.is_alive():
+            self._engine_thread.join(timeout=0.2)
+            if self._engine_thread.is_alive():
+                messagebox.showinfo('引擎停止中','上一轮真实引擎尚未退出，请稍后再启动。');return
         if not self.connected or not self.client:
             messagebox.showinfo("账户未验证", "请先完成凭据设置并点击“验证账户”。");return
-        try:
-            tp_ov = parse_optional_positive_float(self.tp_override_var.get() if hasattr(self, "tp_override_var") else "", "自定义止盈")
-            sl_ov = parse_optional_positive_float(self.sl_override_var.get() if hasattr(self, "sl_override_var") else "", "自定义止损")
-        except ValueError as error:
-            messagebox.showerror("止盈止损无效", str(error));return
-        self.config["tp_override"] = tp_ov
-        self.config["stop_loss_override"] = sl_ov
-        self.save_config()
-        self.update_risk_text()
         self.refresh_profiles();name=self.strategy_var.get()
         if not name:return
         if not self.approvals_ready:
             messagebox.showinfo("授权未确认", "请先点击“检查授权”，确认当前市场全部授权已完成。") ;return
-        state=self.client.sync_account();self.remote_balance=float(state["balance"])
-        if state["open_orders"] or state["positions"]:
-            messagebox.showerror("账户不是空仓", "检测到真实挂单或未结算持仓。为防止重复交易，当前版本拒绝启动，请先在Predict网页处理。") ;return
-        tpsl_note = ""
-        if tp_ov is not None or sl_ov is not None:
-            tpsl_note = "\n自定义覆盖：止盈 %s｜止损 %s" % ("策略默认" if tp_ov is None else f"{tp_ov:g}U", "策略默认" if sl_ov is None else f"{sl_ov:g}U")
-        phrase=simpledialog.askstring("确认真实下单", "本次将使用真实资金。%s\n请输入：真实下单" % tpsl_note, show="●")
+        phrase=simpledialog.askstring("确认真实下单", "本次将使用真实资金。请输入：真实下单", show="●")
         if phrase!="真实下单":return
+        if self._execution_lease and not self.running and not self.execution_busy:self._execution_lease.release()
+        try:
+            self._execution_lease=AccountExecutionLease(self.client.predict_account)
+            self._start_pending=True;self._start_cancelled=False
+            self.start_btn.configure(state='disabled');self.stop_btn.configure(state='normal')
+            self.strategy_box.configure(state='disabled')
+            self.status.set('正在后台核对账户 · 核对完成前不会生成交易')
+            client=self.client
+            self.worker('start_verified',lambda c=client,n=name:(c,n,c.sync_account()))
+        except Exception as error:
+            self._start_pending=False
+            if self._execution_lease:self._execution_lease.release()
+            self.start_btn.configure(state='normal');self.stop_btn.configure(state='disabled');self.strategy_box.configure(state='readonly')
+            messagebox.showerror('无法启动真实执行',str(error))
+
+    def _handle_start_verified(self, ok, payload):
+        from tkinter import messagebox
+        self._start_pending=False
+        try:
+            if self._start_cancelled or self._closing.is_set():
+                self.status.set('已取消启动');return
+            if not ok:raise PredictAPIError(str(payload))
+            client,name,state=payload
+            if client is not self.client or not self.connected or not self.approvals_ready:
+                raise PredictAPIError('账户或授权状态已变化，本次未启动')
+            if state['open_orders'] or state['positions']:
+                raise PredictAPIError('账户存在挂单或未结算持仓，本次未启动；请核对Predict账户')
+            self.remote_balance=float(state['balance']);self._account_version+=1
+            self._activate_real_session(name)
+        except Exception as error:
+            self.running=False;self._engine_stop.set()
+            if self.feed:
+                feed=self.feed;self.feed=None;threading.Thread(target=feed.stop,daemon=True).start()
+            self.status.set('启动未完成 · 未继续生成交易')
+            messagebox.showerror('无法启动真实执行',str(error))
+        finally:
+            if not self.running:
+                if self._execution_lease:self._execution_lease.release()
+                self.start_btn.configure(state='normal');self.stop_btn.configure(state='disabled');self.strategy_box.configure(state='readonly')
+
+    def _activate_real_session(self, name):
         runtime=self.cb["runtime"](name)
-        runtime["profile"] = apply_manual_tp_sl(runtime["profile"], tp_ov, sl_ov)
-        runtime["settings"]["tp_override"] = tp_ov
-        runtime["settings"]["stop_loss_override"] = sl_ov
+        runtime["safety"] = central_safety.RealSignalSafety(self.real_risk_context)
+        runtime["account_provider"] = self.real_risk_context
         # Keep strategy sizing and the paper state used for signal generation
         # bounded by the verified real balance rather than the simulator's
         # default 100 USDT account.
@@ -893,36 +1151,34 @@ class RealTradingPanel:
         lookback=max(runtime["profile"]["trend_lookback"],runtime["profile"]["lookback"],runtime["profile"].get("stability_lookback_seconds",0))+15
         self.session=PaperSession(runtime,self.preload(lookback),self.ledger.daily_pnl(),datetime.now(TZ).strftime("%Y-%m-%d"))
         self.session.history_db_path = self.cb["history_db"]()
-        api=CredentialStore.read(API_CREDENTIAL);self.feed=LiveFeed(api,self.feed_emit);self.feed.start()
-        self.running=True;self.actual_positions.clear();self.round_spend.clear();self.last_market_state=None;self._market_issue_since=None;self._market_issue_reported=None;self._market_ever_ok=False
-        self.strategy_box.configure(state="disabled")
-        self.filter_series_box.configure(state="disabled");self.filter_category_box.configure(state="disabled")
-        if hasattr(self, "tp_override_entry"):
-            self.tp_override_entry.configure(state="disabled")
-            self.sl_override_entry.configure(state="disabled")
-            self.clear_tpsl_btn.configure(state="disabled")
+        api=CredentialStore.read(API_CREDENTIAL);self.feed=SharedFeed(api,self.feed_emit,role="real");self.feed.start()
+        self.running=True;self.actual_positions.clear();self.round_spend.clear();self.last_market_state=None;self._market_issue_since=None;self._market_issue_reported=None;self._market_ever_ok=False;self.strategy_box.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.status.set("真实小额运行中 · "+name)
         self.add_log("开始真实小额交易：%s" % name, category="lifecycle", strategy=name)
-        if tp_ov is not None or sl_ov is not None:
-            self.add_log("真实盘自定义止盈/止损：止盈 %s｜止损 %s" % ("策略默认" if tp_ov is None else f"{tp_ov:g}U", "策略默认" if sl_ov is None else f"{sl_ov:g}U"), category="lifecycle")
+
+        self.client.market_source = self.feed.execution_snapshot
+        self.client.market_restriction = self.feed.mark_market_restricted
+        self.client.execution_allowed = lambda: self.running
+        self._engine_stop = threading.Event()
+        self._engine_thread = threading.Thread(target=self._real_engine_loop,args=(self._engine_stop,),name='BTC-real-priority',daemon=True)
+        self._engine_thread.start()
 
     def feed_emit(self, kind, text):
         self.messages.put(("feed", kind not in ("fatal", "warning"), (kind, text)))
 
     def stop(self):
+        if self._start_pending and not self.running:
+            self._start_cancelled=True
+            self.status.set('已取消启动 · 等待后台核对结束，不会生成交易')
+            return
         if not self.running:return
         self.running=False
+        self._engine_stop.set()
         self.pending_retry_sell=None
         if self.feed:
             feed=self.feed;self.feed=None;threading.Thread(target=feed.stop,daemon=True).start()
-        self.strategy_box.configure(state="readonly")
-        self.filter_series_box.configure(state="readonly");self.filter_category_box.configure(state="readonly")
-        if hasattr(self, "tp_override_entry"):
-            self.tp_override_entry.configure(state="normal")
-            self.sl_override_entry.configure(state="normal")
-            self.clear_tpsl_btn.configure(state="normal")
-        self.start_btn.configure(state="normal");self.stop_btn.configure(state="disabled")
+        self.strategy_box.configure(state="readonly");self.start_btn.configure(state="normal");self.stop_btn.configure(state="disabled")
         self.warmup_announced = False
         if hasattr(self, "warmup_bar"):
             self.warmup_bar["value"] = 0;self.warmup_pct.set("0%")
@@ -932,6 +1188,7 @@ class RealTradingPanel:
         if self.connected and self.client:
             self.add_log("正在核对并撤销尚未成交的真实订单…")
             self.worker("stop_remove", self.client.remove_open_orders_until_clear)
+        if not self.execution_busy and not self._cancellation_busy and self._execution_lease:self._execution_lease.release()
 
     def emergency_stop(self):
         from tkinter import messagebox
@@ -942,74 +1199,109 @@ class RealTradingPanel:
         self.worker("emergency", self.client.remove_open_orders_until_clear)
 
     def actual_risk_refusal(self, event, round_info):
-        amount=float(event.get("amount",0) or 0);rid=str(round_info["id"])
-        if amount<=0 or amount>float(self.config["max_order_usdt"])+1e-9:return "超过单笔%.2fU硬上限"%self.config["max_order_usdt"]
-        if amount>self.remote_balance+1e-9:return "真实账户可用余额不足"
-        if self.round_spend.get(rid,0)+amount>float(self.config["max_round_usdt"])+1e-9:return "超过单局%.2fU硬上限"%self.config["max_round_usdt"]
-        if self.ledger.daily_pnl()<=-float(self.config["daily_loss_limit"]):return "达到单日亏损%.2fU停盘线"%self.config["daily_loss_limit"]
-        if not self.last_snapshot or not self.last_snapshot.get("connected") or not self.last_snapshot.get("book") or not self.last_snapshot.get("reference"):return "行情或盘口不完整"
-        return None
+        context = self.real_risk_context(round_info)
+        context.update(amount=float(event.get("amount", 0) or 0),
+                       action="flip_buy" if (event.get("kind") or event.get("event")) == "flip" else "entry_buy")
+        reason = central_safety.check_real_order(context)
+        return central_safety.real_refusal_message(reason) if reason else None
 
     def execute_real_event(self, event, round_info):
         action=event.get("kind") or event.get("event");rid=str(round_info["id"]);mid=int(round_info["market_id"]);slip=int(self.config["slippage_bps"])
         try:
+            self.client._http_local.account_context=dict(round_id=rid,market_id=mid,action=action,
+                             snapshot_id=event.get('snapshot_id'),source_ms=event.get('source_ms'),observed_ms=int(time.time()*1000),
+                             context=self.real_risk_context(round_info),approval_previously_verified=bool(self.approvals_ready),
+                             note='本地账户与先前授权状态；失败后异步只读补查链上状态，不增加下单前网络请求')
             if action=="buy":
                 refusal=self.actual_risk_refusal(event,round_info)
-                if refusal:raise PredictAPIError(refusal)
+                if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
                 side=event["side"];amount=float(event["amount"])
-                result=self.client.place_market_order(mid,side,"buy",amount,slip,round_info["end"])
+                result=self.client.place_market_order(mid,side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000))
+                record_real_latency(event.get('source_ms'),result.get('executed_ms'))
                 self.ledger.add(rid,mid,side,"buy",amount,result=result)
-                return {"kind":"buy","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"result":result}
+                return {"kind":"buy","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":result.get("fees_usdt"),"executed_ms":result.get("executed_ms"),"result":result}
             if action=="sell":
                 side=event["side"];position=self.actual_positions.get(side)
                 if not position:raise PredictAPIError("没有可卖出的真实%s仓"%("涨" if side=="up" else "跌"))
                 result=self.client.place_market_order(mid,side,"sell",position["shares"],slip,round_info["end"])
                 self.ledger.add(rid,mid,side,"sell",position["shares"],result=result)
-                proceeds=result["taker_amount"];pnl=proceeds-position["cost"]
-                return {"kind":"sell","side":side,"proceeds":proceeds,"pnl":pnl,"result":result}
+                sold=min(float(position['shares']),float(result['gross_filled_shares']))
+                ratio=sold/float(position['shares'])
+                remaining_shares=max(0.,float(position['shares'])-sold)
+                remaining_cost=float(position['cost'])*(1-ratio)
+                proceeds=result["taker_amount"];pnl=proceeds-float(position['cost'])*ratio
+                return {"kind":"sell","side":side,"proceeds":proceeds,"pnl":pnl,"remaining_shares":remaining_shares,"remaining_cost":remaining_cost,"round_id":rid,"market_id":mid,"end":round_info.get("end"),"fees_usdt":result.get("fees_usdt"),"executed_ms":result.get("executed_ms"),"result":result}
             if action=="flip":
                 new_side,old_side=event["new_side"],event["old_side"];amount=float(event["amount"])
-                refusal=self.actual_risk_refusal({"amount":amount},round_info)
+                refusal=self.actual_risk_refusal({"kind":"flip","amount":amount},round_info)
                 if refusal:raise PredictAPIError(refusal)
                 old=self.actual_positions.get(old_side)
                 if not old:raise PredictAPIError("换边时没有原真实仓位")
-                bought=self.client.place_market_order(mid,new_side,"buy",amount,slip,round_info["end"]);self.ledger.add(rid,mid,new_side,"flip_buy",amount,result=bought)
+                bought=self.client.place_market_order(mid,new_side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000));self.ledger.add(rid,mid,new_side,"flip_buy",amount,result=bought)
                 sold=self.client.place_market_order(mid,old_side,"sell",old["shares"],slip,round_info["end"]);self.ledger.add(rid,mid,old_side,"flip_sell",old["shares"],result=sold)
-                return {"kind":"flip","old_side":old_side,"new_side":new_side,"cost":bought["maker_amount"],"shares":bought["filled_shares"],
+                sold_quantity=min(float(old['shares']),float(sold['gross_filled_shares']))
+                ratio=sold_quantity/float(old['shares'])
+                return {"kind":"flip","remaining_shares":max(0.,float(old['shares'])-sold_quantity),"remaining_cost":float(old['cost'])*(1-ratio),"market_id":mid,"executed_ms":max(bought['executed_ms'],sold['executed_ms']),"old_side":old_side,"new_side":new_side,"cost":bought["maker_amount"],"shares":bought["filled_shares"],
                         "round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),
-                        "pnl":sold["taker_amount"]-old["cost"],"buy":bought,"sell":sold}
+                        "pnl":sold["taker_amount"]-float(old["cost"])*ratio,"buy":bought,"sell":sold}
             raise PredictAPIError("不支持的真实执行事件")
         except Exception as error:
             self.ledger.add(rid,mid,event.get("side",event.get("new_side","")),action,event.get("amount",0),error=error)
             msg = str(error)
-            soft_keys = ("真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
-            if action in ("buy", "sell") and any(k.lower() in msg.lower() for k in soft_keys):
+            market_rejected=(isinstance(error,PredictAPIError) and error.http_status==400
+                             and error.api_error=='create_order_market_orders_disabled')
+            pre_submit_restricted=msg.startswith('market_order_unavailable:')
+            if action=='buy' and not self.actual_positions and (market_rejected or pre_submit_restricted):
+                return dict(kind='skipped',action='buy',side=event.get('side'),round_id=rid,market_id=mid,
+                            end=round_info.get('end'),reason='交易所当前不接受市价成交；跳过当前市场，继续看盘',
+                            rejection_code=getattr(error,'api_error',None),market_restricted=True)
+            soft_keys = ("信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
+            if (action in ("buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
+                    and any(k.lower() in msg.lower() for k in soft_keys)):
                 return {"kind": "skipped", "action": action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
             raise
 
     def dispatch_real_event(self,event,round_info):
+        event=dict(event)
+        event['snapshot_id']=(self.last_snapshot or {}).get('_snapshot_id')
+        event['source_ms']=(self.last_snapshot or {}).get('now_ms')
+        event['strategy_hash']=self.session.profile.get('_source_sha256') if self.session else None
         action=event.get("kind") or event.get("event")
-        self.execution_busy=True;self.add_log("提交真实%s指令…"%action, category="order_signal",
+        self.execution_busy=True;self._execution_started_at=time.monotonic()
+        self.add_log("提交真实%s指令…"%action, category="order_signal",
                                               event=action, round_id=round_info.get("id"), market_id=round_info.get("market_id"),
-                                              side=event.get("side", event.get("new_side")), amount=event.get("amount"))
+                                              side=event.get("side", event.get("new_side")), amount=event.get("amount"),snapshot_id=event.get("snapshot_id"),source_ms=event.get("source_ms"),strategy_hash=event.get("strategy_hash"))
         self.worker("execution",lambda:self.execute_real_event(event,round_info))
 
     def apply_execution_result(self,result):
         kind=result["kind"]
+        if kind in ("buy","sell","flip"):self._account_version+=1
         if kind=="buy":
-            self.actual_positions[result["side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target")}
+            self.actual_positions[result["side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target"),"market_id":result.get("market_id") or result.get("result",{}).get("market_id"),"fees_usdt":result.get("fees_usdt"),"paper_state":copy.deepcopy(self.session.position) if self.session else None}
             self.remote_balance=max(0.0,self.remote_balance-result["cost"])
             self.round_spend[result["round_id"]]=self.round_spend.get(result["round_id"],0)+result["cost"]
             self.add_log("真实买入成交：%s %.4f份，成本%.4fU"%("涨" if result["side"]=="up" else "跌",result["shares"],result["cost"]))
         elif kind=="sell":
-            self.actual_positions.pop(result["side"],None);self.pending_retry_sell=None;daily=self.ledger.add_pnl(result["pnl"])
+            prior=self.actual_positions.get(result['side'],{})
+            if result.get('remaining_shares',0)>1e-10:
+                prior.update(shares=result['remaining_shares'],cost=result['remaining_cost'])
+                self.actual_positions[result['side']]=prior
+                self.pending_retry_sell=dict(side=result['side'],round_id=result.get('round_id'),market_id=result.get('market_id'),end=result.get('end'),next_try_ms=int(time.time()*1000)+1500)
+                if self.session and (self.session.position is None or self.session.position.get('side')==result['side']):
+                    restored=copy.deepcopy(prior.get('paper_state'))
+                    if restored:
+                        restored.update(shares=prior['shares'],cost=prior['cost'])
+                        self.session.position=restored
+            else:
+                self.actual_positions.pop(result['side'],None);self.pending_retry_sell=None
+            daily=self.ledger.add_pnl(result['pnl'])
             self.remote_balance+=result["proceeds"]
             self.add_log("真实卖出成交：回收%.4fU，净盈亏%+.4fU，今日%+.4fU"%(result["proceeds"],result["pnl"],daily))
         elif kind=="skipped":
             act = result.get("action")
             if act == "buy" and self.session and not self.actual_positions:
                 self.session.position = None; self.session.pending = None
-                self.add_log("跳过本次真实买入（继续运行）：%s" % result.get("reason", ""), level="WARNING", category="execution")
+                self.add_log("跳过本次真实买入（继续运行）：%s" % result.get("reason", ""), level="WARNING", category="market_restriction" if result.get('market_restricted') else "execution",market_id=result.get('market_id'),rejection_code=result.get('rejection_code'))
             elif act == "sell":
                 side = result.get("side")
                 if side and side in self.actual_positions:
@@ -1018,19 +1310,62 @@ class RealTradingPanel:
                 else:
                     self.add_log("跳过本次真实卖出（无持仓，继续运行）：%s" % result.get("reason", ""), level="WARNING", category="execution")
         elif kind=="flip":
-            self.actual_positions.pop(result["old_side"],None);self.actual_positions[result["new_side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target")}
+            old=self.actual_positions.get(result['old_side'],{})
+            if result.get('remaining_shares',0)>1e-10:
+                old.update(shares=result['remaining_shares'],cost=result['remaining_cost'])
+                self.actual_positions[result['old_side']]=old
+                self.pending_retry_sell=dict(side=result['old_side'],round_id=result.get('round_id'),market_id=result.get('market_id'),end=result.get('end'),next_try_ms=int(time.time()*1000)+1500)
+            else:self.actual_positions.pop(result['old_side'],None)
+            self.actual_positions[result["new_side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target"),"market_id":result.get("buy",{}).get("market_id"),"fees_usdt":result.get("buy",{}).get("fees_usdt")}
             self.remote_balance=max(0.0,self.remote_balance-result["cost"]+result["sell"]["taker_amount"])
             daily=self.ledger.add_pnl(result["pnl"]);self.add_log("真实换边完成：旧仓盈亏%+.4fU，今日%+.4fU"%(result["pnl"],daily))
+        if self.session:
+            self.session.cash=self.remote_balance
+            if kind in ('buy','flip') and self.session.position:
+                self.session.position.update(shares=result['shares'],cost=result['cost'],fees_usdt=result.get('fees_usdt'),entry_ms=result.get('executed_ms') or int(time.time()*1000))
+                side=result.get('side',result.get('new_side'))
+                if side in self.actual_positions:self.actual_positions[side]['paper_state']=copy.deepcopy(self.session.position)
         self.update_risk_text()
 
     def add_log(self,text, level="INFO", category="ui", **details):
         self.audit.write(category, str(text), level=level, **details)
+        # Detailed diagnostics stay on disk; UI only reports outcomes and actionable state.
+        if category in ('strategy','order_signal','network','order','order_status','order_submission','order_timing',
+                        'order_account_context','order_diagnostic','decision_timing','fill_receipt') and level not in ('WARNING','ERROR','CRITICAL'):
+            return
+        text=self.audit.clean(str(text))
+        text=re.sub(r'；订单0x[0-9a-fA-F]{64}', '', text)
+        if level=='WARNING' or category=='market_feed':
+            key=(category,re.sub(r'0x[0-9a-fA-F]{64}', '[order]', text))
+            now=time.monotonic()
+            with self._ui_warning_lock:
+                previous=self._ui_warning_times.get(key)
+                if previous is not None and now-previous<30:return
+                self._ui_warning_times={k:v for k,v in self._ui_warning_times.items() if now-v<30}
+                self._ui_warning_times[key]=now
+        if threading.get_ident()!=self._main_thread:
+            self.messages.put(('ui_log',True,str(text)))
+            return
         self.log.insert("end",datetime.now(TZ).strftime("%H:%M:%S  ")+str(text));
         if self.log.size()>200:self.log.delete(0)
         self.log.yview_moveto(1)
 
     def handle_message(self,name,ok,payload):
         from tkinter import messagebox
+        if name=='start_verified':
+            self._handle_start_verified(ok,payload);return
+        if name=='ui_log':
+            self.log.insert('end',datetime.now(TZ).strftime('%H:%M:%S  ')+str(payload))
+            if self.log.size()>200:self.log.delete(0)
+            self.log.yview_moveto(1);return
+        if name in ('refresh_risk','execution_done'):
+            if name=='execution_done' and not self.running and not self._cancellation_busy and self._execution_lease:self._execution_lease.release()
+            self.update_risk_text();return
+        if name=='engine_error':
+            try:self.stop()
+            finally:self.status.set('真实计算已停止 · 等待核对')
+            self.add_log('真实计算异常，已停止新信号：'+str(payload),level='ERROR',category='engine')
+            return
         if name=="feed":
             kind,text=payload
             self.add_log(text, level="ERROR" if kind=="fatal" else "WARNING" if kind=="warning" else "INFO",
@@ -1057,53 +1392,100 @@ class RealTradingPanel:
             self.execution_busy=False
             if ok:self.apply_execution_result(payload)
             else:
-                self.add_log("真实执行失败，已锁停："+str(payload), level="ERROR", category="execution");self.stop();self.status.set("锁停 · 必须核对Predict网页")
+                try:self.stop()
+                finally:self.status.set("锁停 · 必须核对Predict网页")
+                self.add_log("真实执行失败，已锁停："+str(payload), level="ERROR", category="execution")
                 messagebox.showerror("真实执行失败", str(payload)+"\n\n程序已停止产生新信号。请核对Predict网页的挂单、持仓和余额。")
         elif name=="emergency":
             self.add_log("紧急撤单结果："+str(payload));messagebox.showinfo("撤单请求完成", str(payload))
         elif name=="stop_remove":
             self.add_log("安全停止撤单结果："+str(payload))
+            if not self.running and not self.execution_busy and self._execution_lease:self._execution_lease.release()
+
+    def _real_engine_loop(self,stop_event):
+        while not stop_event.wait(0.05):
+            if not self.running or not self.feed:break
+            try:
+                snapshot=self.feed.snapshot(self.session.settings.get('signal_max_age_seconds',2))
+                with self._state_lock:
+                    if not self.running:break
+                    self.last_snapshot=snapshot
+                    self._real_cycle(snapshot)
+            except Exception as error:
+                self.messages.put(('engine_error',False,str(error)[:300]))
+                stop_event.set()
+                try:self.audit.write('engine','真实计算已暂停，等待核对',level='ERROR',error_type=type(error).__name__,message_text=str(error)[:300])
+                except Exception:pass
+
+    def _real_cycle(self,snapshot):
+        self.audit_market_state(snapshot)
+        self.session.ingest_market(snapshot)
+        if not self.execution_busy:
+            self.settle_expired_real_positions(snapshot)
+            if any(pos.get('end') is not None and snapshot['now_ms']>=float(pos['end'])*1000 for pos in self.actual_positions.values()):return
+        if not self.execution_busy:
+            if self.pending_retry_sell:
+                rs = self.pending_retry_sell
+                if rs["side"] not in self.actual_positions or (rs.get("end") and snapshot["now_ms"] / 1000.0 >= float(rs["end"]) - 2.0):
+                    self.pending_retry_sell = None
+                elif snapshot["now_ms"] >= rs["next_try_ms"]:
+                    self.pending_retry_sell = None
+                    self.dispatch_real_event({"kind": "sell", "side": rs["side"]}, {"id": rs["round_id"], "market_id": rs["market_id"], "end": rs["end"]})
+                    return
+                elif snapshot['now_ms']<rs['next_try_ms']:return
+            started=time.perf_counter_ns()
+            previous_second=self.session.last_strategy_second
+            events=self.session.update(snapshot)
+            pending=self.session.pending
+            if pending and pending['due_ms']<=snapshot['now_ms']:
+                events.extend(self.session.execute_pending(snapshot))
+            if previous_second!=self.session.last_strategy_second or events:
+                elapsed_us=(time.perf_counter_ns()-started)//1000
+                metrics=self._decision_metrics
+                metrics['count']+=1;metrics['sum_us']+=elapsed_us;metrics['max_us']=max(metrics['max_us'],elapsed_us)
+            if time.monotonic()-self._decision_metrics['last_log']>=30 or events:
+                metrics=self._decision_metrics
+                self.audit.write('decision_timing','真实策略计算耗时',strategy=self.session.profile['name'],snapshot_id=snapshot.get('_snapshot_id'),
+                                 market_ms=snapshot['now_ms'],count=metrics['count'],
+                                 mean_us=metrics['sum_us']/max(1,metrics['count']),max_us=metrics['max_us'])
+                self._decision_metrics={'count':0,'sum_us':0,'max_us':0,'last_log':time.monotonic()}
+            for event in events:
+                event_kind=event.get("kind") or event.get("event")
+                event_details={key:value for key,value in event.items() if key not in ("text","time","kind")}
+                self.add_log(event['text'] if event_kind=='risk_status' else "信号："+event["text"],
+                             category='risk_status' if event_kind=='risk_status' else 'strategy',
+                             level='WARNING' if event_kind=='risk_status' and event.get('blocked') else 'INFO',
+                             event_kind=event_kind, event_data=event_details)
+                if event_kind=="buy" and self.actual_positions:
+                    self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
+                    if self.session: self.session.position=None; self.session.pending=None
+                    continue
+                if event_kind in ("buy","sell","flip"):
+                    self.dispatch_real_event(event,snapshot["round"]);break
+                if event_kind=="settlement" and self.actual_positions:
+                    self.settle_expired_real_positions(snapshot, settlement_event=event)
+        if not self.execution_busy:self.settle_expired_real_positions(snapshot)
 
     def tick(self):
+        try:self._tick_body()
+        except Exception as error:
+            key=(type(error).__name__,str(error)[:200])
+            if key!=self._last_display_error:
+                self._last_display_error=key
+                try:self.add_log('真实界面刷新异常，后台状态保留：%s：%s'%key,level='WARNING',category='display')
+                except Exception:pass
+        finally:
+            if not self._closing.is_set():
+                self.parent.after(250,self.tick)
+
+    def _tick_body(self):
         try:
-            while True:self.handle_message(*self.messages.get_nowait())
+            for _ in range(100):self.handle_message(*self.messages.get_nowait())
         except queue.Empty:pass
         if self.running and self.feed and self.session:
-            snapshot=self.feed.snapshot(self.session.settings.get("signal_max_age_seconds",2));self.last_snapshot=snapshot
-            self.audit_market_state(snapshot)
-            # Always keep reference & spot series fed even while an order is in flight,
-            # otherwise a >8s order confirmation creates an artificial gap and resets warmup.
-            if snapshot.get("reference"):
-                ev_ms = snapshot["reference"]["event_ms"]
-                if self.session.live_start_ms is None and ev_ms is not None:
-                    self.session.live_start_ms = int(ev_ms)
-                self.session.add_reference(ev_ms, snapshot["reference"]["price"])
-            if snapshot.get("spot") and snapshot["spot"].get("price") is not None:
-                s_ms = snapshot["spot"].get("event_ms") or snapshot["spot"].get("recv_ms") or snapshot["now_ms"]
-                self.session.add_spot(s_ms, snapshot["spot"]["price"])
-            if not self.execution_busy:
-                if self.pending_retry_sell:
-                    rs = self.pending_retry_sell
-                    if rs["side"] not in self.actual_positions or (rs.get("end") and snapshot["now_ms"] / 1000.0 >= float(rs["end"]) - 2.0):
-                        self.pending_retry_sell = None
-                    elif snapshot["now_ms"] >= rs["next_try_ms"]:
-                        self.pending_retry_sell = None
-                        self.dispatch_real_event({"kind": "sell", "side": rs["side"]}, {"id": rs["round_id"], "market_id": rs["market_id"], "end": rs["end"]})
-                        self.parent.after(250, self.tick); return
-                events=self.session.update(snapshot)
-                for event in events:
-                    event_kind=event.get("kind") or event.get("event")
-                    event_details={key:value for key,value in event.items() if key not in ("text","time","kind")}
-                    self.add_log("信号："+event["text"], category="strategy", event_kind=event_kind, event_data=event_details)
-                    if event_kind=="buy" and self.actual_positions:
-                        self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
-                        if self.session: self.session.position=None; self.session.pending=None
-                        continue
-                    if event_kind in ("buy","sell","flip"):
-                        self.dispatch_real_event(event,snapshot["round"]);break
-                    if event_kind=="settlement" and self.actual_positions:
-                        self.settle_expired_real_positions(snapshot, settlement_event=event)
-            self.settle_expired_real_positions(snapshot)
+            snapshot=self.last_snapshot
+            if snapshot is None:
+                return
             round_info=snapshot.get("round");ref=snapshot.get("reference")
             rstart = round_info.get("start") if round_info else None
             cont, req_s, c_r, r_r, ready, stitched = self.session.warmup_status(snapshot["now_ms"], rstart)
@@ -1130,52 +1512,63 @@ class RealTradingPanel:
                 if self.warmup_announced:
                     self.warmup_announced = False
                     self.status.set("重新预热中…")
+            budget = self.session.entry_status
+            if ready and budget:
+                self.status.set(('额度不足 · 暂停新买入｜' if budget['blocked'] else '运行中｜')+budget['text'])
+            if self.execution_busy:
+                self.status.set('真实订单处理中 · 已等待 %.1f秒；确认完成前不重复下单' %
+                                max(0,time.monotonic()-getattr(self,'_execution_started_at',time.monotonic())))
+            elif self._settlement_busy:
+                self.status.set('到期结算核对中 · 行情继续更新，确认前不重复买入')
             if round_info:
                 remain=max(0,round_info["end"]-snapshot["now_ms"]/1000)
                 self.account_text.set((self.account_text.get().split("\n当前局",1)[0])+"\n当前局 %02d:%02d｜参考 %s｜真实仓位 %d"%
                     (remain//60,remain%60,"—" if not ref else "%.2f"%ref["price"],len(self.actual_positions)))
-        self.parent.after(250,self.tick)
 
     def settle_expired_real_positions(self, snapshot, settlement_event=None):
-        if not self.actual_positions:
+        # Never perform HTTP under the strategy/state lock. One lookup at a time.
+        if self._settlement_busy or not self.client:return
+        now_ms=snapshot['now_ms']
+        for side,pos in list(self.actual_positions.items()):
+            if pos.get('end') is None or now_ms<float(pos['end'])*1000:continue
+            if now_ms-pos.get('_resolution_check_ms',0)<1500:continue
+            pos['_resolution_check_ms']=now_ms
+            mid=pos.get('market_id')
+            if mid is None:
+                self.add_log('真实结算待核对：仓位缺少市场编号',level='ERROR',category='reconciliation');continue
+            client=self.client
+            self._settlement_busy=True
+            def lookup(s=side,p=pos,c=client,m=mid):
+                return s,p,c,c.request('GET','/markets/%s'%int(m))['data']
+            try:self.worker('settlement',lookup)
+            except Exception:
+                self._settlement_busy=False
+                raise
             return
-        now_s = snapshot["now_ms"] / 1000.0
-        for side in list(self.actual_positions.keys()):
-            pos = self.actual_positions.get(side)
-            if not pos:
-                continue
-            end_s = pos.get("end")
-            expired = (settlement_event is not None) or (end_s is not None and now_s >= float(end_s) + 2.0)
-            if not expired:
-                continue
-            shares = float(pos.get("shares") or 0.0)
-            cost = float(pos.get("cost") or 0.0)
-            proceeds = None
-            if settlement_event is not None and settlement_event.get("pnl") is not None:
-                ev_pnl = float(settlement_event.get("pnl") or 0.0)
-                proceeds = shares if ev_pnl > 0 else 0.0
-            elif end_s is not None and pos.get("target") is not None and self.session:
-                final = self.session.ref_at(int(float(end_s) * 1000), max_age_ms=15000)
-                if final is not None:
-                    tgt = float(pos["target"])
-                    if final == tgt:
-                        proceeds = shares * 0.5
-                    else:
-                        winner = "up" if final > tgt else "down"
-                        proceeds = shares if side == winner else 0.0
-            if proceeds is None:
-                if end_s is not None and now_s < float(end_s) + 12.0 and settlement_event is None:
-                    continue
-                proceeds = 0.0
-            pnl = proceeds - cost
-            self.actual_positions.pop(side, None)
-            if self.pending_retry_sell and self.pending_retry_sell.get("side") == side:
-                self.pending_retry_sell = None
-            daily = self.ledger.add_pnl(pnl)
-            self.remote_balance += proceeds
-            self.update_risk_text()
-            self.add_log("真实仓位到期自动结算（继续运行）：%s，回收%.4fU，净盈亏%+.4fU，今日%+.4fU" %
-                         ("涨" if side == "up" else "跌", proceeds, pnl, daily), category="execution")
+
+    def _apply_official_settlement(self, side, pos, client, market):
+        # Caller holds state lock; position identity was verified before applying.
+        if str(market.get('status','')).upper()!='RESOLVED':return
+        yes=next((o for o in market.get('outcomes',[]) if int(o.get('indexSet',0))==1),None)
+        payouts=resolved_payout_factors(market)
+        if yes is None or payouts is None:return
+        yes_up=str(yes.get('name','')).lower() in ('up','涨','上涨')
+        own_index=1 if (side=='up')==yes_up else 2
+        proceeds=float(pos['shares'])*payouts[own_index-1]
+        self.audit.write('settlement_receipt','官方完整兑付向量已核对',market_id=pos['market_id'],condition_id=market.get('conditionId'),
+                         payout_factors=list(payouts),own_index=own_index,net_shares=float(pos['shares']),
+                         returned_usdt=proceeds,cost_usdt=float(pos['cost']),source='RESOLVED_OUTCOME_STATUSES')
+        pnl=proceeds-float(pos['cost'])
+        daily=self.ledger.add_pnl(pnl)
+        self.actual_positions.pop(side,None)
+        if self.session and self.session.position and self.session.position.get('round_id')==pos.get('round_id'):
+            self.session.position=None;self.session.pending=None
+        if self.pending_retry_sell and self.pending_retry_sell.get('side')==side:self.pending_retry_sell=None
+        self._account_version+=1
+        self.update_risk_text()
+        self.add_log('交易所已确认结算：%s，兑付应收%.4fU，净盈亏%+.4fU，今日%+.4fU；可用余额另按账户核对'%('涨' if side=='up' else '跌',proceeds,pnl,daily),category='execution')
+        version=self._account_version
+        self.worker('balance_refresh',lambda v=version,c=client:(v,c.builder.balance_of('USDT',c.predict_account)/WEI))
 
     def audit_market_state(self, snapshot):
         round_info = snapshot.get("round")
@@ -1221,11 +1614,23 @@ class RealTradingPanel:
     def close(self):
         was_real=self.running
         self.stop()
-        if was_real and self.client:
-            try:self.client.remove_open_orders_until_clear(timeout=15)
-            except Exception:pass
+        # stop() already schedules the cancellation worker; do not repeat HTTP
+        # cancellation on the UI thread or compete with an in-flight order.
         self.audit.write("lifecycle", "真实交易模块已关闭", was_running=was_real)
-        self.client=None
+        self._closing.set()
+        if self._execution_lease and not self.execution_busy and not self._cancellation_busy:self._execution_lease.release()
+
+
+    def real_risk_context(self, round_info=None):
+        info = round_info or ((self.last_snapshot or {}).get("round") or {})
+        context = self.ledger.risk_snapshot()
+        context.update(available_cash=self.remote_balance,
+                       round_gross_spent=self.round_spend.get(str(info.get("id", "")), 0.0),
+                       market_ready=bool(self.last_snapshot and self.last_snapshot.get("connected")
+                                         and self.last_snapshot.get("book") and self.last_snapshot.get("reference")))
+        feed = getattr(self,'feed',None)
+        if feed:feed.publish_account(context,self.config['slippage_bps'])
+        return context
 
 
 def selftest():

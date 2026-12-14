@@ -1,0 +1,330 @@
+"""Pure-stdlib Walk-Forward Residual-Tree Runtime (G Series)."""
+import math, json, hashlib
+
+TICKS = (105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255)
+COLUMNS = (
+    "mid", "logit_mid", "tau_frac", "spread", "book_skew", "log_depth",
+    "fee_cost_over_mid", "z_ref", "z_spot", "z_cons",
+    "t4_prior_minus_mid", "gauss_prior_minus_mid", "log_vol",
+    "vol_ratio_15_120", "vol_ratio_30_120",
+    "mom5", "mom15", "mom30", "mom60",
+    "efficiency_60", "above_ratio_60", "crossings_60", "retrace_60",
+    "max_jump_120", "spot_lead", "spot_mom10",
+    "ofi_10", "ofi_30", "book_move_10", "is_ae",
+)
+_SCALE_T4 = math.sqrt(2.0)
+
+def _finite(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+def _clip(x, lo, hi):
+    return hi if x > hi else (lo if x < lo else x)
+
+def _logit(p):
+    p = _clip(p, 0.002, 0.998)
+    return math.log(p / (1.0 - p))
+
+def _sigmoid(z):
+    return 1.0 / (1.0 + math.exp(-_clip(z, -32.0, 32.0)))
+
+def _t4_cdf(x):
+    s = x / math.sqrt(x * x + 4.0)
+    return 0.5 + 0.75 * (s - (s ** 3) / 3.0)
+
+def _gauss_cdf(x):
+    return 0.5 * (1.0 + math.erf(x / 1.4142135623730951))
+
+def compute_vector(context, side):
+    c = context
+    if not (c.get("data_quality") or {}).get("ready"):
+        return None
+    for s in ("up", "down"):
+        for k in ("ask", "bid", "ask_size", "bid_size"):
+            v = c.get(s + "_" + k)
+            if not _finite(v) or v <= 0.0:
+                return None
+
+    pv = c.get("price")
+    sv = c.get("spot")
+    book = c.get("book")
+    fees = c.get("fees")
+    if pv is None or sv is None or book is None or fees is None:
+        return None
+    if not pv.has_continuous(120) or not sv.has_continuous(120):
+        return None
+
+    r = c.get("reference")
+    tau = c.get("remaining")
+    target = c.get("target")
+    a = c.get(side + "_ask")
+    b = c.get(side + "_bid")
+    qa = c.get(side + "_ask_size")
+    qb = c.get(side + "_bid_size")
+    if not all(_finite(v) for v in (r, tau, target, a, b, qa, qb)):
+        return None
+    if tau <= 0.0 or target <= 0.0 or r <= 0.0 or b > a or a - b > 0.03000001:
+        return None
+    if not (0.18 <= a <= 0.85) or qa * a < 1.5 or qb <= 0.0:
+        return None
+
+    rate_bps = getattr(fees, "rate_bps", None)
+    if not _finite(rate_bps):
+        return None
+    cost = fees.break_even_probability(a)
+    if not _finite(cost) or cost >= 1.0:
+        return None
+
+    refs = [float(r)] + [pv.at(i, max_age_seconds=4) for i in range(5, 121, 5)]
+    spots = [sv.at(i, max_age_seconds=4) for i in range(5, 121, 5)]
+    if not all(_finite(v) and v > 0.0 for v in refs + spots):
+        return None
+
+    d = 1.0 if side == "up" else -1.0
+    dist_ref = d * (float(r) - float(target))
+
+    deltas = [d * (x - y) for x, y in zip(refs, refs[1:])]
+    sq_sum = sum(x * x for x in deltas)
+    vol = math.sqrt(sq_sum / 120.0)
+    if vol <= 0.05:
+        return None
+    vol15 = math.sqrt(sum(x * x for x in deltas[:3]) / 15.0)
+    vol30 = math.sqrt(sum(x * x for x in deltas[:6]) / 30.0)
+
+    denom_tau = vol * math.sqrt(float(tau))
+    z_ref = _clip(dist_ref / denom_tau, -6.0, 6.0)
+
+    basis_vals = sorted(sv_i - rv_i for sv_i, rv_i in zip(spots[:12], refs[1:13]))
+    baseline = 0.5 * (basis_vals[5] + basis_vals[6])
+    fair_sp = spots[0] - baseline
+    dist_spot = d * (fair_sp - float(target))
+    z_spot = _clip(dist_spot / denom_tau, -6.0, 6.0)
+    if dist_ref * dist_spot > 0.0:
+        z_cons = math.copysign(min(abs(z_ref), abs(z_spot)), z_ref)
+    else:
+        z_cons = 0.5 * (z_ref + z_spot)
+
+    m = 0.5 * (float(a) + float(b))
+    spread = float(a) - float(b)
+    skew = (float(qb) - float(qa)) / (float(qb) + float(qa))
+    log_depth = math.log1p(min(1e6, float(qa) * float(a) + float(qb) * float(b)))
+
+    t4_p = _t4_cdf(z_cons * _SCALE_T4)
+    g_p = _gauss_cdf(z_ref)
+
+    p60 = [d * (v - float(target)) for v in refs[:13]]
+    n_cross = sum((x > 0.0) != (y > 0.0) for x, y in zip(p60, p60[1:]))
+    above_ratio = sum(x > 0.0 for x in p60) / 13.0
+    tot_abs_60 = max(0.01, sum(abs(x) for x in deltas[:12]))
+    eff_60 = (p60[0] - p60[-1]) / tot_abs_60
+    retrace_60 = (max(p60) - dist_ref) / (vol * math.sqrt(60.0))
+    max_jump = max(abs(x) for x in deltas) / (vol * math.sqrt(5.0))
+
+    m5 = _clip(d * (refs[0] - refs[1]) / (vol * math.sqrt(5.0)), -5.0, 5.0)
+    m15 = _clip(d * (refs[0] - refs[3]) / (vol * math.sqrt(15.0)), -5.0, 5.0)
+    m30 = _clip(d * (refs[0] - refs[6]) / (vol * math.sqrt(30.0)), -5.0, 5.0)
+    m60 = _clip(d * (refs[0] - refs[12]) / (vol * math.sqrt(60.0)), -5.0, 5.0)
+
+    spot_lead = _clip(d * (spots[0] - refs[1] - baseline) / (vol * math.sqrt(5.0)), -5.0, 5.0)
+    spot_mom10 = _clip(d * (spots[0] - spots[2]) / (vol * math.sqrt(10.0)), -5.0, 5.0)
+
+    ofi_10 = book.order_flow_imbalance(side, window_seconds=10, normalized=True)
+    ofi_30 = book.order_flow_imbalance(side, window_seconds=30, normalized=True)
+    ofi_10 = float(ofi_10) if _finite(ofi_10) else 0.0
+    ofi_30 = float(ofi_30) if _finite(ofi_30) else 0.0
+
+    snaps10 = book.snapshots(10)
+    if snaps10:
+        old_feat = snaps10[0][1]
+        oa = old_feat.get(side + "_ask")
+        ob = old_feat.get(side + "_bid")
+        if _finite(oa) and _finite(ob):
+            book_move_10 = m - 0.5 * (float(oa) + float(ob))
+        else:
+            book_move_10 = 0.0
+    else:
+        book_move_10 = 0.0
+
+    st = (c.get("round") or {}).get("start")
+    hr = int((float(st) + 28800.0) // 3600) % 24 if _finite(st) else 12
+    is_ae = 1.0 if 8 <= hr < 21 else 0.0
+
+    vec = (
+        m, _logit(m), float(tau) / 300.0, spread, skew, log_depth,
+        float(cost) - m, z_ref, z_spot, z_cons,
+        t4_p - m, g_p - m, math.log1p(vol),
+        _clip(vol15 / vol, 0.0, 6.0), _clip(vol30 / vol, 0.0, 6.0),
+        m5, m15, m30, m60,
+        eff_60, above_ratio, n_cross / 12.0, _clip(retrace_60, -2.0, 6.0),
+        _clip(max_jump, 0.0, 10.0), spot_lead, spot_mom10,
+        _clip(ofi_10, -2.0, 2.0), _clip(ofi_30, -2.0, 2.0),
+        _clip(book_move_10, -0.5, 0.5), is_ae,
+    )
+    if len(vec) != len(COLUMNS) or not all(map(_finite, vec)):
+        return None
+    return vec, float(a), float(b), float(cost)
+
+def eval_model(model, x):
+    kind = model["kind"]
+    if kind == "logit":
+        return _sigmoid(model["intercept"] + sum(xi * wi for xi, wi in zip(x, model["w"])))
+    if kind == "ridge":
+        return model["intercept"] + sum(xi * wi for xi, wi in zip(x, model["w"]))
+    if kind in ("gbdt_clf", "gbdt_clf_mid"):
+        total = _logit(x[0]) if kind == "gbdt_clf_mid" else model["init"]
+        lr = model["lr"]
+        for root in model["forest"]:
+            node = root
+            while isinstance(node, list):
+                node = node[2] if x[node[0]] <= node[1] else node[3]
+            total += lr * node
+        return _sigmoid(total)
+    if kind == "blend":
+        vals = [eval_model(m, x) for m in model["models"]]
+        mean = sum(vals) / len(vals)
+        return mean
+    raise ValueError("未知模型类型: " + str(kind))
+
+def eval_ensemble(model, x):
+    if model["kind"] == "blend":
+        vals = [eval_model(m, x) for m in model["models"]]
+        mean = sum(vals) / len(vals)
+        var = sum((v - mean) ** 2 for v in vals) / len(vals)
+        return mean, math.sqrt(var)
+    return eval_model(model, x), 0.0
+
+def setup(root, name, version, json_name, json_sha, cfg):
+    raw = (root / json_name).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != json_sha:
+        raise ValueError(name + " 模型校验失败")
+    pack = json.loads(raw)
+    if pack.get("columns") != list(COLUMNS):
+        raise ValueError("G 系列特征列不匹配")
+    banks = pack["banks"]
+    if not banks or not all(b["last_end"] <= b["start"] - 600 for b in banks):
+        raise ValueError("G 系列 Walk-Forward 隔离窗口校验失败")
+
+    ae_only = bool(cfg.get("ae_only", False))
+    ae_thr = float(cfg.get("ae_thr", 0.015))
+    us_thr = float(cfg.get("us_thr", 0.035))
+    ae_stake = float(cfg.get("ae_stake", 1.5))
+    us_stake = float(cfg.get("us_stake", 1.0))
+    us_max_vr = float(cfg.get("us_max_vr", 1.6))
+    min_fill = float(cfg.get("min_fill", 0.45))
+    penalty = float(cfg.get("penalty", 0.25))
+    min_ask = float(cfg.get("min_ask", 0.52))
+    max_ask = float(cfg.get("max_ask", 0.80))
+    entry_start = int(cfg.get("entry_start", 150))
+    entry_end = int(cfg.get("entry_end", 256))
+    buf = float(cfg.get("daily_safety_buffer", 0.5))
+
+    profile = dict(
+        name=name,
+        series="G",
+        version=version,
+        category="波幅/决策树",
+        source_family="G_WF_ResMid",
+        mode="late_hold",
+        stake=ae_stake,
+        min_stake=1.0,
+        max_stake=max(ae_stake, us_stake),
+        daily_safety_buffer=buf,
+        depth_multiplier=1.3,
+        entry_start=entry_start,
+        entry_end=entry_end,
+        lookback=10,
+        trend_lookback=120,
+        continuous_lookback_seconds=120,
+        min_clean_rounds=0,
+        min_speed=0.0,
+        min_impulse=0.0,
+        min_distance=0.0,
+        min_entry_ask=min_ask,
+        max_entry_ask=max_ask,
+        max_spread=0.02500001,
+        tp=None,
+        stop_loss=None,
+        exit_remaining=0,
+        flip_multiple=0.0,
+        flip_min_impulse=9999.0,
+        allow_reentry=False,
+        research_model=True,
+        model_sha256=json_sha,
+        validation_status="8折残差波幅树Walk-Forward校验",
+        evaluation_start=banks[0]["start"],
+        engine_revision="G-WF-" + version,
+    )
+
+    def decide(context):
+        c = context
+        if c.get("position") or not (c.get("data_quality") or {}).get("ready"):
+            return None
+        rid = (c.get("round") or {}).get("start")
+        el = c.get("elapsed")
+        if not _finite(rid) or rid < banks[0]["start"] or not _finite(el):
+            return None
+        sec = int(el)
+        if sec not in TICKS or not (entry_start <= el <= entry_end):
+            return None
+        hr = int((float(rid) + 28800.0) // 3600) % 24
+        is_ae = (8 <= hr < 21)
+        if ae_only and not is_ae:
+            return None
+
+        state = (c.get("state") or {}).get("round")
+        if state is not None and state.get("_gwf_sent") == rid:
+            return None
+        bank = next((b for b in reversed(banks) if b["start"] <= rid), None)
+        if bank is None:
+            return None
+
+        acct = c.get("account") or {}
+        avail = acct.get("available_cash")
+        max_ord = acct.get("max_order_usdt")
+        rem_risk = acct.get("daily_remaining_risk")
+        if not _finite(avail) or avail < 1.0:
+            return None
+
+        best = None
+        for side in ("up", "down"):
+            res = compute_vector(c, side)
+            if res is None:
+                continue
+            vec, ask, bid, cost = res
+            if not (min_ask <= ask <= max_ask) or ask - bid > 0.02500001 or vec[7] <= 0.0:
+                continue
+            if not is_ae and vec[13] > us_max_vr:
+                continue
+            fill = eval_model(bank["fill_model"], vec)
+            if fill < min_fill:
+                continue
+            prob, sd = eval_ensemble(bank["prob_model"], vec)
+            edge = prob - cost - penalty * sd
+            thr = ae_thr if is_ae else us_thr
+            if not _finite(edge) or edge < thr:
+                continue
+            qa = float(c[side + "_ask_size"])
+            cap = ae_stake if is_ae else us_stake
+            kelly_f = 0.25 * edge / max(0.08, 1.0 - cost)
+            fill_w = _clip((fill - 0.45) / 0.45, 0.30, 1.0)
+            desired = 1.0 + (cap - 1.0) * _clip(kelly_f / 0.10, 0.0, 1.0) * fill_w
+            limits = [desired, cap, avail]
+            if _finite(max_ord):
+                limits.append(float(max_ord))
+            if _finite(rem_risk):
+                limits.append(max(0.0, float(rem_risk) - buf))
+            limits.append(qa * ask / 1.3)
+            amt = math.floor((min(limits) + 1e-9) * 100.0) / 100.0
+            if amt < 1.0:
+                continue
+            if best is None or edge > best[0]:
+                meta = dict(edge=round(edge, 6), prob=round(prob, 6), fill=round(fill, 4),
+                            sd=round(sd, 6), decision_second=sec, model_from=bank["start"])
+                best = (edge, dict(side=side, amount=amt, hold_to_settlement=True,
+                                   reason=f"{name}_{'AE' if is_ae else 'US'}_edge={edge:+.3f}_ask={ask:.2f}", metadata=meta))
+        if best is None:
+            return None
+        if state is not None:
+            state["_gwf_sent"] = rid
+        return best[1]
+
+    return profile, decide

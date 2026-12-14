@@ -1,4 +1,4 @@
-"""BTC五分钟图形回放软件。Python 3.8+，仅标准库，无需API Key。
+"""BTC五分钟图形回放软件。历史数据准备使用 NumPy，无需 API Key。
 直接运行打开界面：python simulator.py
 命令行：python simulator.py --headless --db "E:\\预测数据\\BTC五分钟_当前长期数据.sqlite"
 离线合成测试：python simulator.py --selftest
@@ -13,6 +13,7 @@ import types
 import json
 import math
 import multiprocessing
+import operator
 import os
 import queue
 import shutil
@@ -24,34 +25,30 @@ import io
 import zipfile
 import zlib
 import safety as BUILTIN_SAFETY
-from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, STRATEGY_TICK_OFFSET_MS,
- buy_fok, sell_fok, market_status_allows_trading)
+from market_data_quality import DATA_QUALITY_REVISION, usable_reference, round_quality_reason
+from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
+ STRATEGY_TICK_OFFSET_MS, DEFAULT_SLIPPAGE_BPS, PRE_CLOSE_BUY_GUARD_MS,
+ buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
+ market_speed_bump_ms, market_status_allows_trading, price_payout_factors)
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundHistoryView,
  BookSeriesView, FeeView, normalize_entry_decision, normalize_exit_decision,
  statistical_features as gap_safe_statistical_features, data_quality, prepare_strategy_state,
- build_account_context, build_spot_context, build_segment_starts,
- SERIES_ORDER, SERIES_SHORT, SERIES_LABELS, CATEGORY_ORDER, CATEGORY_SHORT, classify_strategy, filter_profiles,
- parse_optional_positive_float, apply_manual_tp_sl, manual_tp_sl_exit)
+ build_account_context, build_spot_context)
+from backtest_history import Samples, RoundSamples, prepare_history, share_columns, attach_columns
+from backtest_cache import (unpack_blob, extract_top_of_book, top_tuple_to_dict,
+                            ensure_round_cache, open_cache_ro, load_cached_round, db_key_for,
+                            aux_folder_signature, coverage_config_hash, build_round_tokens_and_prefixes,
+                            strategy_run_key, load_cached_coverages, save_cached_coverages,
+                            load_strategy_checkpoints, save_strategy_checkpoints)
+from software_dashboard import PerformanceBoard
+from strategy_selector import StrategySelector
 
 ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
 TZ=timezone(timedelta(hours=8))
 USER_DIR=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local'/'share')))/'BTCReplay'
 USER_DIR.mkdir(parents=True,exist_ok=True)
-
-
-def default_data_root():
- return Path(r'E:\预测数据') if Path('E:\\').exists() else (USER_DIR/'data')
-
-
-def default_strategy_folder():
- for candidate in (ROOT/'有效策略',ROOT/'BTC'/'有效策略',Path.cwd()/'有效策略'):
-  if candidate.is_dir():
-   return str(candidate)
- return ''
-
-
 CONFIG=USER_DIR/'settings.json'
 MAX_IMPUTED_SAMPLE_SECONDS=2
 STRATEGY_SIGNALS={}
@@ -59,9 +56,9 @@ STRATEGY_EXITS={}
 STRATEGY_SIZERS={}
 SAFETY_MODULE=None
 DEFAULTS={
- 'database':str(default_data_root()/'BTC五分钟_当前长期数据.sqlite'),'output':'',
+ 'database':r'E:\预测数据\BTC五分钟_当前长期数据.sqlite','output':'',
  'day':'','coverage_mode':'window','initial_cash':100.0,'latency_ms':1000,'signal_max_age_seconds':2,
- 'fee_bps_override':None,'beijing_hours':[],'tp_override':None,'stop_loss_override':None,'parallel_backtest':True,
+ 'fee_bps_override':None,'slippage_bps':BUILTIN_SAFETY.REAL_EXECUTION['slippage_bps'],'beijing_hours':[],
  'profiles':[
   dict(name='01_开局情绪顺势',mode='open_bias',stake=2.0,entry_start=0,entry_end=20,
        lookback=30,min_speed=0.2,min_impulse=5,min_distance=0,trend_lookback=300,
@@ -94,39 +91,47 @@ HELP='''入场标准用三项同时筛选：距离=参考价-该时刻已知目�
 
 
 def local(t):return datetime.fromtimestamp(t,TZ).strftime('%Y-%m-%d %H:%M:%S')
-def unpack(v):return json.loads(zlib.decompress(v))
+def unpack(v):return unpack_blob(v)
 def sign(v):return 1 if v>0 else -1 if v<0 else 0
+
+_INF=float('inf')
+_REF_MISS=object()
+
+class _CachedBook:
+ __slots__=('idx','frame_id','_owner')
+ def __init__(self,idx,frame_id,owner):
+  self.idx=idx;self.frame_id=frame_id;self._owner=owner
+ def _full(self):
+  return self._owner._load_cached_full_book(self.idx,self.frame_id) or {}
+ def __getitem__(self,key):
+  return self._full()[key]
+ def get(self,key,default=None):
+  return self._full().get(key,default)
+
+class _CachedBookRecords:
+ __slots__=('_times',)
+ def __init__(self,times):
+  self._times=times
+ def __len__(self):
+  return len(self._times)
+ def __getitem__(self,i):
+  if isinstance(i,slice):
+   indices=range(*i.indices(len(self._times)))
+   return [(self._times[j],j) for j in indices]
+  return (self._times[i],i)
 
 def finite(v):
  try:return math.isfinite(float(v))
  except (ValueError,TypeError):return False
-def _fmt_err(e):
- msg=str(e).strip()
- return (type(e).__name__+': '+msg) if msg else type(e).__name__
-def _avail_ram_mb():
- if os.name!='nt':return None
- try:
-  import ctypes
-  class _MemStat(ctypes.Structure):
-   _fields_=[('dwLength',ctypes.c_ulong),('dwMemoryLoad',ctypes.c_ulong),('ullTotalPhys',ctypes.c_ulonglong),
-    ('ullAvailPhys',ctypes.c_ulonglong),('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),
-    ('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),('ullAvailExtendedVirtual',ctypes.c_ulonglong)]
-  st=_MemStat();st.dwLength=ctypes.sizeof(st)
-  if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-   return float(st.ullAvailPhys)/(1024.0*1024.0)
- except Exception:
-  pass
- return None
 
 
 def validate(c):
  if not finite(c['initial_cash']) or c['initial_cash']<=0:raise ValueError('初始资金必须大于0')
  if not finite(c['latency_ms']) or not 0<=c['latency_ms']<=10000:raise ValueError('延迟须在0到10000毫秒之间')
  if c['fee_bps_override'] is not None and not 0<=c['fee_bps_override']<=1000:raise ValueError('手续费bps须为null或0到1000')
+ if 'slippage_bps' in c and c['slippage_bps'] is not None and (not finite(c['slippage_bps']) or not 0<=c['slippage_bps']<=2000):raise ValueError('滑点bps须为0到2000')
  if c['beijing_hours'] and any(not isinstance(h,int) or not 0<=h<=23 for h in c['beijing_hours']):raise ValueError('时段须为0到23的整数数组')
  if c.get('coverage_mode','strict') not in ('strict','window'):raise ValueError('完整性模式错误')
- if c.get('tp_override') is not None and (not finite(c['tp_override']) or float(c['tp_override'])<=0):raise ValueError('自定义止盈须为大于0的数字或null')
- if c.get('stop_loss_override') is not None and (not finite(c['stop_loss_override']) or float(c['stop_loss_override'])<=0):raise ValueError('自定义止损须为大于0的数字或null')
  if not c['profiles']:raise ValueError('至少保留一个策略版本')
  names=set()
  for p in c['profiles']:
@@ -151,89 +156,45 @@ _S_TS,_S_MS,_S_RID,_S_TGT,_S_REF,_S_REV,_S_RRCV,_S_BC,_S_IMP=0,1,2,3,4,5,6,7,8
 
 
 class History:
- def __init__(self,db,c):
+ def __init__(self,db,c,prepared=None,cache_db=None,cache_db_key=None,cached_round_ids=None):
   self.db,self.c=db,c
-  where=[];params=[]
-  r_start_ms=c.get('_range_start_ms');r_end_ms=c.get('_range_end_ms')
-  if r_start_ms is not None or r_end_ms is not None:
-   max_lb=max([7200.0]+[float(prof.get('stability_lookback_seconds',0) or 0)+600.0 for prof in c.get('profiles',())])
-   if r_start_ms is not None:
-    where.append('ts>=?');params.append(float(r_start_ms)/1000.0-max_lb-60.0)
-   if r_end_ms is not None:
-    where.append('ts<=?');params.append(float(r_end_ms)/1000.0+600.0)
-  sample_cols={r[1] for r in db.execute('PRAGMA table_info(samples)')}
-  sel_cols=['ts','sample_ms','round_id','target_price','reference_price','reference_event_ms','reference_recv_ms','book_connected']
-  for sc in ('spot_price','spot_event_ms','spot_recv_ms'):
-   sel_cols.append(sc if sc in sample_cols else 'NULL')
-  sql='SELECT '+','.join(sel_cols)+' FROM samples'+(' WHERE '+' AND '.join(where) if where else '')+' ORDER BY sample_ms,ts'
-  combined=[];intern=sys.intern
-  for row in db.execute(sql,params):
-   ts=row[0];sm=row[1];ms=sm if sm is not None else ts*1000
-   rid=intern(str(row[2])) if row[2] is not None else None
-   combined.append(((ts,ms,rid,row[3],row[4],row[5],row[6],row[7],False),(row[8],row[9],row[10])))
-  combined.sort(key=lambda item:item[0][_S_MS])
-  # Fill only tiny recorder holes in memory. This is causal last-observation
-  # carry-forward, never a database write and never future-price interpolation.
-  actual_by_round={}
-  for tup,_ in combined:actual_by_round.setdefault(tup[_S_RID],[]).append(tup)
-  original_times=[tup[_S_MS] for tup,_ in combined];synthetic=[]
-  for meta in db.execute('SELECT id,start,end,market_id,target FROM rounds ORDER BY start'):
-   rid,start,end,market_id,target=meta
-   rows=actual_by_round.get(rid,[])
-   if not rows or abs(float(end)-float(start)-300)>.01:continue
-   actual={int(row[_S_TS]) for row in rows if start<=row[_S_TS]<end}
-   missing=sorted(set(range(int(start),int(end)))-actual)
-   if not 0<len(missing)<=MAX_IMPUTED_SAMPLE_SECONDS:continue
-   rid_i=intern(str(rid))
-   for second in missing:
-    sample_ms=second*1000+999
-    index=bisect.bisect_right(original_times,sample_ms)-1
-    if index<0 or sample_ms-combined[index][0][_S_MS]>3000:continue
-    base_t,base_sp=combined[index]
-    synthetic.append(((float(second),sample_ms,rid_i,target,base_t[_S_REF],base_t[_S_REV],base_t[_S_RRCV],base_t[_S_BC],True),base_sp))
-  if synthetic:
-   combined.extend(synthetic);combined.sort(key=lambda item:item[0][_S_MS])
-  self.timeline=[item[0] for item in combined]
-  self.times=[t[_S_MS] for t in self.timeline]
-  # Build the causal reference series once. Previously Strategy API v2 rebuilt and
-  # copied the complete history at every decision, which was exact but quadratic.
-  self.ref_times=[];self.ref_values=[]
-  self.spot_times=[];self.spot_values=[]
-  for t,sp in combined:
-   ms=t[_S_MS]
-   value=t[_S_REF];stamp=t[_S_REV] or ms;received=t[_S_RRCV]
-   if finite(value) and stamp<=ms and (received is None or received<=ms):
-    stamp=int(stamp);value=float(value)
-    if self.ref_times and stamp==self.ref_times[-1]:self.ref_values[-1]=value
-    elif not self.ref_times or stamp>self.ref_times[-1]:self.ref_times.append(stamp);self.ref_values.append(value)
-   sval,sp_ev,sp_rc=sp
-   sstamp=sp_ev or ms;srecv=sp_rc
-   if finite(sval) and sstamp<=ms and (srecv is None or srecv<=ms):
-    sstamp=int(sstamp);sval=float(sval)
-    if self.spot_times and sstamp==self.spot_times[-1]:self.spot_values[-1]=sval
-    elif not self.spot_times or sstamp>self.spot_times[-1]:self.spot_times.append(sstamp);self.spot_values.append(sval)
-  del combined,actual_by_round,original_times,synthetic
-  self._ref_seg_starts=build_segment_starts(self.ref_times)
-  self._spot_seg_starts=build_segment_starts(self.spot_times)
-  self._stat_cache={};self._round_history_cache={}
+  self._cache_db=cache_db
+  self._cache_db_key=cache_db_key
+  self._cached_round_ids=set(cached_round_ids) if cached_round_ids else set()
+  self._cached_round=None
+  if prepared is None:
+   prepared=prepare_history(db,c,MAX_IMPUTED_SAMPLE_SECONDS,lambda:None,lambda msg:None)
+  columns,meta=prepared
+  self.timeline=Samples(columns['samples'],meta['ids'],meta['spans'])
+  self.by_round=RoundSamples(self.timeline)
+  self.times=columns['times']
+  self.ref_times,self.ref_values,self._ref_seg_starts=columns['ref_times'],columns['ref_values'],columns['_ref_seg_starts']
+  self.spot_times,self.spot_values,self._spot_seg_starts=columns['spot_times'],columns['spot_values'],columns['_spot_seg_starts']
+  self.ref_available_ms=columns.get('ref_available_ms')
+  self.spot_available_ms=columns.get('spot_available_ms')
+  self.speed_bump_ms=0
+  self.conn=meta['conn']
+  self.conn_times=[r[0] for r in self.conn]
+  self._stat_cache={};self._round_history_cache={};self._ref_cache={}
   self._pv_cache={};self._sv_cache={};self._rv_cache={};self._bv_cache={}
   self._spot_ctx_cache={};self._book_res_cache={};self._mkt_feat_cache={};self._book_levels_cache={};self._round_at_elapsed_cache={};self._blob_data_cache={}
   self._ofi_prefix=None
-  self.by_round={}
-  for r in self.timeline:self.by_round.setdefault(r[_S_RID],[]).append(r)
-  self.conn=[tuple(r) for r in db.execute("SELECT recv_ms,connected FROM stream_events WHERE stream='prediction' ORDER BY recv_ms,id")]
-  self.conn_times=[r[0] for r in self.conn]
   self.metadata={}
   self.fees={}
 
  def ref(self,ms):
+  cached=self._ref_cache.get(ms,_REF_MISS)
+  if cached is not _REF_MISS:return cached
+  if not usable_reference(ms):self._ref_cache[ms]=None;return None
   i=bisect.bisect_right(self.times,ms)-1
-  if i<0:return None
+  if i<0:self._ref_cache[ms]=None;return None
   r=self.timeline[i];age=self.c['signal_max_age_seconds']*1000
-  if ms-r[_S_MS]>age or r[_S_REF] is None:return None
+  if ms-r[_S_MS]>age or r[_S_REF] is None:self._ref_cache[ms]=None;return None
   event=r[_S_REV];received=r[_S_RRCV]
-  if event is None or received is None or received>ms or ms-received>age or not 0<=ms-event<=REFERENCE_EVENT_MAX_AGE_MS:return None
-  return r[_S_REF]
+  ref_recv_limit=max(float(age),float(REFERENCE_RECV_MAX_AGE_MS))
+  if not usable_reference(event) or received is None or received>ms or ms-received>ref_recv_limit or not 0<=ms-event<=REFERENCE_EVENT_MAX_AGE_MS:self._ref_cache[ms]=None;return None
+  val=r[_S_REF];self._ref_cache[ms]=val
+  return val
 
  def statistical_features(self,ms,current=None):
   """Gap-safe causal features shared with the live simulator."""
@@ -267,13 +228,28 @@ class History:
   return xs[i][1] if i>=0 else None
 
  def load_round(self,r):
-  self._stat_cache.clear();self._round_history_cache.clear()
+  self._stat_cache.clear();self._round_history_cache.clear();self._ref_cache.clear()
   self._pv_cache.clear();self._sv_cache.clear();self._rv_cache.clear();self._bv_cache.clear()
   self._spot_ctx_cache.clear();self._book_res_cache.clear();self._mkt_feat_cache.clear();self._book_levels_cache.clear();self._round_at_elapsed_cache.clear();self._blob_data_cache.clear()
   self._ofi_prefix=None
+  self._cached_round=None
   self.fees.clear()
+  self.precision=r['_precision'] if '_precision' in r else _market_precision(r);self.yes_up=r['yes_name'].lower() in ('up','涨','上涨')
+  if r['yes_name'].lower() not in ('up','down','涨','跌','上涨','下跌'):raise ValueError('无法映射涨跌结果')
+  self.speed_bump_ms=int(r['_speed_bump_ms']) if '_speed_bump_ms' in r else _market_speed_bump_ms(r)
+  self.current=r
   mid=int(r['market_id']);start,end=r['start']*1000,r['end']*1000
   self.books=[];self._book_cache={};self._book_feature_cache={}
+  if self._cache_db is not None and r['id'] in self._cached_round_ids:
+   cr=load_cached_round(self._cache_db,self._cache_db_key,r)
+   if cr is not None:
+    self._cached_round=cr
+    self.booktimes=cr.book_times
+    self.books=_CachedBookRecords(cr.book_times)
+    self._ofi_prefix=cr.ofi_prefix
+    self.statuses=cr.statuses
+    self.fees[mid]=cr.fees
+    return
   ob_topic='predictOrderbook/'+str(mid);ts_topic='predictTradingStatus/'+str(mid);ms_topic='predictMarketStatus/'+str(mid)
   before=self.db.execute('SELECT recv_ms,payload FROM frames WHERE topic=? AND market_id=? AND recv_ms<? ORDER BY recv_ms DESC,id DESC LIMIT 1',(ob_topic,mid,start)).fetchone()
   if before:self.books.append((before[0],before[1]))
@@ -294,22 +270,18 @@ class History:
     d=unpack(blob).get('data');v=d.get('tradingStatus',d.get('status')) if isinstance(d,dict) else d
     if v:events.append((t,str(v).upper()))
    events.sort();self.statuses.append(events)
-  raw=json.loads(r['raw']);m=next((m for m in raw.get('markets',[]) if int(m['id'])==mid),{})
-  self.precision=int(m.get('decimalPrecision',4));self.yes_up=r['yes_name'].lower() in ('up','涨','上涨')
-  if r['yes_name'].lower() not in ('up','down','涨','跌','上涨','下跌'):raise ValueError('无法映射涨跌结果')
-  self.current=r
 
  def price_view(self,ms):
   pv=self._pv_cache.get(ms)
   if pv is None:
-   pv=PriceSeriesView(self.ref_times,self.ref_values,ms,segment_starts=self._ref_seg_starts)
+   pv=PriceSeriesView(self.ref_times,self.ref_values,ms,segment_starts=self._ref_seg_starts,available_ms=self.ref_available_ms)
    self._pv_cache[ms]=pv
   return pv
 
  def spot_view(self,ms):
   sv=self._sv_cache.get(ms)
   if sv is None:
-   sv=PriceSeriesView(self.spot_times,self.spot_values,ms,segment_starts=self._spot_seg_starts)
+   sv=PriceSeriesView(self.spot_times,self.spot_values,ms,segment_starts=self._spot_seg_starts,available_ms=self.spot_available_ms)
    self._sv_cache[ms]=sv
   return sv
 
@@ -383,12 +355,31 @@ class History:
    self._blob_data_cache[key]=data if isinstance(data,dict) else None
   return self._blob_data_cache[key]
 
+ def _load_cached_full_book(self,idx,frame_id):
+  if idx not in self._book_cache:
+   row=self.db.execute('SELECT payload FROM frames WHERE id=?',(frame_id,)).fetchone()
+   if row and row[0] is not None:
+    data=unpack(row[0]).get('data')
+    self._book_cache[idx]=data if isinstance(data,dict) else None
+   else:
+    self._book_cache[idx]=None
+  return self._book_cache[idx]
+
  def book_data(self,index):
+  cr=self._cached_round
+  if cr is not None:
+   if index<0 or index>=len(cr.valid_mask) or not cr.valid_mask[index]:return None
+   return self._load_cached_full_book(index,int(cr.book_frame_ids[index]))
   if index not in self._book_cache:
    self._book_cache[index]=self._decode_blob(self.books[index][1])
   return self._book_cache[index]
 
  def book_payload_features(self,blob):
+  cr=self._cached_round
+  if cr is not None and type(blob) is int:
+   if blob not in self._book_feature_cache:
+    self._book_feature_cache[blob]=cr.feature_dict(blob)
+   return self._book_feature_cache[blob]
   key=id(blob)
   if key not in self._book_feature_cache:
    data=self._decode_blob(blob)
@@ -397,12 +388,21 @@ class History:
 
  def market_features_for(self,b):
   if b is None:return {}
+  if isinstance(b,_CachedBook):
+   return self.book_payload_features(b.idx) or {}
   key=id(b)
   res=self._mkt_feat_cache.get(key)
   if res is None:
    res=market_features(self,b)
    self._mkt_feat_cache[key]=res
   return res
+
+ def top_of_book(self,b,side,is_buy):
+  if isinstance(b,_CachedBook):
+   return self._cached_round.top_side(b.idx,side,is_buy)
+  feat=self.market_features_for(b)
+  suffix='ask' if is_buy else 'bid'
+  return feat.get(side+'_'+suffix),feat.get(side+'_'+suffix+'_size')
 
  def book(self,ms):
   cached=self._book_res_cache.get(ms)
@@ -421,49 +421,83 @@ class History:
      res=(None,'sample_or_connection_gap')
     else:
      i=bisect.bisect_right(self.booktimes,ms)-1
-     while i>=0 and self.book_data(i) is None:i-=1
-     if i<0:
-      res=(None,'missing_book')
-     else:
-      bt=self.books[i][0];b=self.book_data(i)
-      # Match the live paper engine: a connected websocket is not enough when the
-      # most recent order book itself has stopped updating.
-      if ms-bt>BOOK_MAX_AGE_MS:
-       res=(None,'stale_book')
+     cr=self._cached_round
+     if cr is not None:
+      vm=cr.valid_mask
+      while i>=0 and not vm[i]:i-=1
+      if i<0:
+       res=(None,'missing_book')
       else:
-       j=bisect.bisect_right(self.conn_times,ms)-1
-       if j<0 or not self.conn[j][1] or self.conn[j][0]>=bt:
-        res=(None,'disconnected_or_stale_session')
+       bt=self.booktimes[i]
+       if ms-bt>BOOK_MAX_AGE_MS:
+        res=(None,'stale_book')
        else:
-        blocked=False
-        for events in self.statuses:
-         k=bisect.bisect_right(events,(ms,chr(0x10ffff)))-1
-         if k>=0 and not market_status_allows_trading(events[k][1]):
-          blocked=True;break
-        res=(None,'market_not_open') if blocked else (b,'ok')
+        j=bisect.bisect_right(self.conn_times,ms)-1
+        if j<0 or not self.conn[j][1] or self.conn[j][0]>=bt:
+         res=(None,'disconnected_or_stale_session')
+        else:
+         blocked=False
+         for events in self.statuses:
+          k=bisect.bisect_right(events,(ms,chr(0x10ffff)))-1
+          if k>=0 and not market_status_allows_trading(events[k][1]):
+           blocked=True;break
+         res=(None,'market_not_open') if blocked else (_CachedBook(i,int(cr.book_frame_ids[i]),self),'ok')
+     else:
+      while i>=0 and self.book_data(i) is None:i-=1
+      if i<0:
+       res=(None,'missing_book')
+      else:
+       bt=self.books[i][0];b=self.book_data(i)
+       # Match the live paper engine: a connected websocket is not enough when the
+       # most recent order book itself has stopped updating.
+       if ms-bt>BOOK_MAX_AGE_MS:
+        res=(None,'stale_book')
+       else:
+        j=bisect.bisect_right(self.conn_times,ms)-1
+        if j<0 or not self.conn[j][1] or self.conn[j][0]>=bt:
+         res=(None,'disconnected_or_stale_session')
+        else:
+         blocked=False
+         for events in self.statuses:
+          k=bisect.bisect_right(events,(ms,chr(0x10ffff)))-1
+          if k>=0 and not market_status_allows_trading(events[k][1]):
+           blocked=True;break
+         res=(None,'market_not_open') if blocked else (b,'ok')
   self._book_res_cache[ms]=res
   return res
 
  def levels(self,b,side,buy):
-  key=(id(b),side,buy)
+  is_cached=isinstance(b,_CachedBook)
+  key=(('c',b.idx) if is_cached else id(b),side,buy)
   cached=self._book_levels_cache.get(key)
   if cached is not None:return cached
-  yes=(side=='up')==self.yes_up;bkey='asks' if yes==buy else 'bids';out=[]
-  for x in b.get(bkey,[]):
-   if len(x)<2 or not finite(x[0]) or not finite(x[1]):continue
-   p,q=float(x[0]),float(x[1]);p=p if yes else round(1-p,self.precision)
-   if 0<p<=1 and q>0:out.append((p,q))
-  res=tuple(sorted(out,reverse=not buy,key=lambda x:x[0]))
+  raw_book=self._load_cached_full_book(b.idx,b.frame_id) if is_cached else b
+  if not raw_book:
+   self._book_levels_cache[key]=();return ()
+  yes=(side=='up')==self.yes_up;bkey='asks' if yes==buy else 'bids';out=[];prec=self.precision;_inf=_INF
+  for x in raw_book.get(bkey,[]):
+   if len(x)<2:continue
+   p=x[0];q=x[1]
+   if (type(p) is float or type(p) is int) and (type(q) is float or type(q) is int):
+    pf=float(p);qf=float(q)
+   else:
+    if isinstance(p,bool) or isinstance(q,bool):continue
+    try:pf=float(p);qf=float(q)
+    except (TypeError,ValueError):continue
+   if not (-_inf<pf<_inf and 0.0<qf<_inf):continue
+   pf=pf if yes else round(1-pf,prec)
+   if 0<pf<=1 and qf>0:out.append((pf,qf))
+  res=tuple(sorted(out,reverse=not buy,key=operator.itemgetter(0)))
   self._book_levels_cache[key]=res
   return res
 
 
-def buy(levels,budget,fee):
- return buy_fok(levels,budget,fee)
+def buy(levels,budget,fee,breakdown=None):
+ return buy_fok(levels,budget,fee,breakdown)
 
 
-def sell(levels,shares,fee):
- return sell_fok(levels,shares,fee)
+def sell(levels,shares,fee,breakdown=None):
+ return sell_fok(levels,shares,fee,breakdown)
 
 
 
@@ -479,13 +513,16 @@ def load_safety(folder,settings):
  if not finite(values['signal_max_age_seconds']) or values['signal_max_age_seconds']<=0:raise ValueError('安全文件信号有效秒数须大于0')
  fee=values['fee_bps_override']
  if fee is not None and (not finite(fee) or not 0<=fee<=1000):raise ValueError('安全文件费率bps须为null/None或0到1000')
+ slip=values.get('slippage_bps',getattr(module,'REAL_EXECUTION',{}).get('slippage_bps',DEFAULT_SLIPPAGE_BPS))
+ if not finite(slip) or not 0<=slip<=2000:raise ValueError('安全文件滑点bps须为0到2000')
  for key,value in module.LIMITS.items():
   if key=='allow_flip':
    if not isinstance(value,bool):raise ValueError('allow_flip必须为True/False')
   elif value is not None and (not finite(value) or value<=0):raise ValueError('风险限额须为正数或None：'+key)
  if not callable(getattr(module,'check_order',None)) or not callable(getattr(module,'force_exit',None)):raise ValueError('安全文件须定义check_order与force_exit')
  settings.update({k:values[k] for k in ('initial_cash','latency_ms','signal_max_age_seconds','fee_bps_override')})
- fingerprint=json.dumps({'settings':values,'limits':module.LIMITS},ensure_ascii=False,sort_keys=True,separators=(',',':'))
+ settings['slippage_bps']=int(slip)
+ fingerprint=json.dumps({'settings':values,'limits':module.LIMITS,'slippage_bps':settings['slippage_bps']},ensure_ascii=False,sort_keys=True,separators=(',',':'))
  settings['_safety_file']='EXE内置 safety.py';settings['_safety_sha256']=hashlib.sha256(fingerprint.encode()).hexdigest()
  settings['_safety_limits']=copy.deepcopy(module.LIMITS)
  SAFETY_MODULE=module
@@ -506,11 +543,13 @@ def safety_exit(c,pnl):
  return answer
 
 
-def load_strategy_folder(folder,settings):
+def load_strategy_folder(folder,settings,source_files=None):
  folder=Path(folder).expanduser().resolve()
  if not folder.is_dir():raise ValueError('策略文件夹不存在：'+str(folder))
  profiles=[];entries={};exits={};sizers={};seen=set()
+ wanted={os.path.normcase(os.path.abspath(p)) for p in source_files} if source_files is not None else None
  for path in sorted(folder.glob('*.py')):
+  if wanted is not None and os.path.normcase(str(path)) not in wanted:continue
   if path.name.startswith('_') or path.name.lower()=='safety.py':continue
   try:
    source=path.read_text(encoding='utf-8-sig');module=types.ModuleType('btc_strategy_'+path.stem);module.__file__=str(path)
@@ -531,35 +570,7 @@ def load_strategy_folder(folder,settings):
 
 
 def market_features(h,book):
- if not isinstance(book,dict):
-  return {'order_count':None,'up_bid':None,'up_bid_size':None,'up_ask':None,'up_ask_size':None,'down_bid':None,'down_bid_size':None,'down_ask':None,'down_ask_size':None}
- result={'order_count':book.get('orderCount')}
- _isfinite=math.isfinite
- def best(key,want_max):
-  chosen_p=chosen_s=None
-  for x in book.get(key,()):
-   if len(x)<2:continue
-   raw_p,raw_s=x[0],x[1]
-   if type(raw_p) not in (int,float):
-    try:raw_p=float(raw_p)
-    except (TypeError,ValueError):continue
-   if type(raw_s) not in (int,float):
-    try:raw_s=float(raw_s)
-    except (TypeError,ValueError):continue
-   if not (_isfinite(raw_p) and _isfinite(raw_s)) or not 0<raw_p<=1 or raw_s<=0:continue
-   if chosen_p is None or (raw_p>chosen_p if want_max else raw_p<chosen_p):chosen_p,chosen_s=float(raw_p),float(raw_s)
-  return None if chosen_p is None else (chosen_p,chosen_s)
- raw_bid=best('bids',True);raw_ask=best('asks',False)
- yes={'bid':raw_bid[0] if raw_bid else None,'bid_size':raw_bid[1] if raw_bid else None,
-      'ask':raw_ask[0] if raw_ask else None,'ask_size':raw_ask[1] if raw_ask else None}
- prec=h.precision
- comp=lambda value:None if value is None else round(1-value,prec)
- no={'bid':comp(raw_ask[0]) if raw_ask else None,'bid_size':raw_ask[1] if raw_ask else None,
-     'ask':comp(raw_bid[0]) if raw_bid else None,'ask_size':raw_bid[1] if raw_bid else None}
- up,down=(yes,no) if h.yes_up else (no,yes)
- for side,values in (('up',up),('down',down)):
-  for key,value in values.items():result[side+'_'+key]=value
- return result
+ return top_tuple_to_dict(extract_top_of_book(book,h.precision,h.yes_up))
 
 
 def strategy_context(h,ms,p,info,market=None,state=None,position=None,account=None):
@@ -621,25 +632,46 @@ def signal(h,s,p,market=None,state=None,account=None):
 def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=None):
  rows=h.by_round.get(r['id'],[]);result=dict(strategy=p['name'],round_id=r['id'],start=local(r['start']),
   status='no_entry',reason='no_signal',entry_time='',exit_time='',side='',cost=0.,returned=None,pnl=None,
-  flipped=False,entry_reference=None,entry_distance=None,entry_impulse=None,entry_speed=None,entry_ask=None,entry_bid=None)
+  flipped=False,entry_reference=None,entry_distance=None,entry_impulse=None,entry_speed=None,entry_ask=None,entry_bid=None,fees_usdt=0.)
  if not rows:return result
  strategy_state=strategy_state or {'session':{},'round':{},'continuous':{}};strategy_state['round']={}
  positions={};cost=0.;proceeds=0.;entry_ms=None;entry_elapsed=None;entry_plan=None;peak_pnl=None;flip=False;trace=[];gap=bool(r.get('_coverage_gap'));last_ms=None
- cutoff=(r['end']-p['exit_remaining'])*1000;lat=c['latency_ms']
- def liquidate(ms):
+ cutoff=(r['end']-p['exit_remaining'])*1000
+ base_lat=int(c['latency_ms']);lat=max(base_lat,int(getattr(h,'speed_bump_ms',0))) if base_lat>0 else 0
+ slip_bps=float(c.get('slippage_bps',DEFAULT_SLIPPAGE_BPS) or 0)
+ allow_reentry=bool((c.get('_safety_limits') or {}).get('allow_reentry',False)) and bool(p.get('allow_reentry',False))
+ next_sell_retry_ms=0
+ def sell_limits_at(decision_ms):
+  db_book,_=h.book(decision_ms)
+  if db_book is None:return None
+  limits={}
+  for s_side in positions:
+   top_p,_=h.top_of_book(db_book,s_side,False)
+   if top_p is not None and 0.0<top_p<1.0:
+    limits[s_side]=sell_limit_price(top_p,slip_bps)
+   else:
+    s_bids=h.levels(db_book,s_side,False)
+    if s_bids:limits[s_side]=sell_limit_price(s_bids[0][0],slip_bps)
+  return limits
+ def liquidate(ms,record_fees=False,limit_prices=None):
   b,why=h.book(ms);fee=h.fee(int(r['market_id']),ms)
   if b is None:return None,why
   if fee is None:return None,'missing_fee'
-  total=0.
+  total=0.;paid=0.
   for side,qty in positions.items():
-   value=sell(h.levels(b,side,False),qty,fee)
+   details={}
+   top_p,top_q=h.top_of_book(b,side,False)
+   if top_p is not None and top_q is not None and 0.0<top_p<1.0 and top_q>=float(qty) and (not limit_prices or side not in limit_prices or top_p>=limit_prices[side]-1e-12):
+    value=sell(((top_p,top_q),),qty,fee,details)
+   else:
+    s_levels=h.levels(b,side,False)
+    if limit_prices and side in limit_prices:s_levels=filter_sell_levels(s_levels,limit_prices[side])
+    value=sell(s_levels,qty,fee,details)
+   paid+=details.get('fees_usdt',0.)
    if value is None:return None,'insufficient_sell_depth'
    total+=value
+  if record_fees:result['fees_usdt']+=paid
   return total,'ok'
- man_tp=p.get('_manual_tp')
- if man_tp is None:man_tp=c.get('tp_override')
- man_sl=p.get('_manual_stop_loss')
- if man_sl is None:man_sl=c.get('stop_loss_override')
  processed_strategy_seconds=set()
  for recorded_sample in rows:
   if checkpoint:checkpoint()
@@ -663,30 +695,51 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
      result['reason']='data_quality:'+','.join(info['data_quality']['reasons'])
     continue
    side=entry_plan['side']
-   asks=h.levels(decision_book,side,True);bids=h.levels(decision_book,side,False)
-   if not asks or not bids:result['reason']='empty_top';continue
-   if not p['min_entry_ask']<=asks[0][0]<=p['max_entry_ask'] or asks[0][0]-bids[0][0]>p['max_spread']:continue
+   ask_p,ask_q=h.top_of_book(decision_book,side,True);bid_p,bid_q=h.top_of_book(decision_book,side,False)
+   if ask_p is None or bid_p is None or not (0.0<ask_p<1.0 and 0.0<bid_p<1.0):
+    asks=h.levels(decision_book,side,True);bids=h.levels(decision_book,side,False)
+    if not asks or not bids:result['reason']='empty_top';continue
+    ask_p,ask_q=asks[0];bid_p,bid_q=bids[0]
+   if not p['min_entry_ask']<=ask_p<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
    amount=float(entry_plan.get('amount',p['stake']));sizer=STRATEGY_SIZERS.get(p['name'])
    if sizer:
     amount=sizer(dict(params=p,side=side,elapsed=elapsed,remaining=(r['end']*1000-ms)/1000,
       reference=info['reference'],target=info['target'],distance=info['distance'],impulse=info['impulse'],speed=info['speed'],
       trend=info.get('trend'),prior_trend=info.get('prior_trend'),
-      ask=asks[0][0],bid=bids[0][0],spread=asks[0][0]-bids[0][0],ask_depth=asks[0][1],bid_depth=bids[0][1],available_cash=cash))
+      ask=ask_p,bid=bid_p,spread=ask_p-bid_p,ask_depth=ask_q,bid_depth=bid_q,available_cash=cash))
     if not finite(amount) or amount<=0:raise ValueError(p['name']+' position_size须返回正数金额')
     amount=float(amount)
    if cash<amount:result['reason']='insufficient_cash';continue
    refusal=safety_order(c,risk_state,amount,cash,0,'entry_buy')
    if refusal:result['reason']='safety:'+refusal;continue
    arrival=ms+lat
+   if arrival+PRE_CLOSE_BUY_GUARD_MS>=r['end']*1000:result['reason']='too_close_to_expiry';continue
    if not entry_plan.get('hold_to_settlement') and arrival>=cutoff:continue
+   limit_price=buy_limit_price(ask_p,slip_bps)
    b,why=h.book(arrival);fee=h.fee(int(r['market_id']),arrival)
-   if b is None or fee is None:result['reason']=why if b is None else 'missing_fee';continue
-   qty=buy(h.levels(b,side,True),amount,fee)
-   if qty is None:result['reason']='insufficient_buy_depth';continue
+   if b is None or fee is None:
+    result['reason']=why if b is None else 'missing_fee'
+    if not allow_reentry:break
+    continue
+   details={}
+   ex_p,ex_q=h.top_of_book(b,side,True)
+   if ex_p is not None and ex_q is not None and 0.0<ex_p<1.0 and ex_p<=limit_price+1e-12 and ex_q>=amount/ex_p:
+    qty=buy(((ex_p,ex_q),),amount,fee,details)
+   else:
+    raw_asks=h.levels(b,side,True);exec_asks=filter_buy_levels(raw_asks,limit_price)
+    qty=buy(exec_asks,amount,fee,details)
+   if qty is None:
+    if 'raw_asks' not in locals():raw_asks=h.levels(b,side,True)
+    result['reason']='slippage_limit_cancelled' if buy(raw_asks,amount,fee) is not None else 'insufficient_buy_depth'
+    del raw_asks
+    if not allow_reentry:break
+    continue
+   if 'raw_asks' in locals():del raw_asks
+   result['fees_usdt']+=details['fees_usdt']
    positions={side:qty};cost=amount;entry_ms=arrival;entry_elapsed=elapsed;last_ms=ms
    result.update(status='holding',reason='',entry_time=local(arrival/1000),side=side,cost=cost,
     entry_reference=info['reference'],entry_distance=info['distance'],entry_impulse=info['impulse'],entry_speed=info['speed'],
-    entry_ask=asks[0][0],entry_bid=bids[0][0])
+    entry_ask=ask_p,entry_bid=bid_p)
    trace.append(dict(time=local(ms/1000),event='buy',side=side,amount=amount,net_shares=qty))
    continue
   if ms<entry_ms:continue
@@ -695,12 +748,15 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   if entry_plan and entry_plan.get('hold_to_settlement'):
    mark,mark_reason=liquidate(ms)
    if mark is not None:
-    mark_pnl=proceeds+mark-cost
+    mark_pnl=proceeds+mark-cost;trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=mark,total_net_pnl=mark_pnl))
     forced=safety_exit(c,mark_pnl)
-    if not forced:forced=manual_tp_sl_exit(mark_pnl,man_tp,man_sl)
-    if forced:
-     realized,why=liquidate(ms+lat)
-     if realized is None:result['reason']='safety_exit_unavailable:'+why;gap=True;break
+    if forced and ms>=next_sell_retry_ms:
+     realized,why=liquidate(ms+lat,record_fees=True,limit_prices=sell_limits_at(ms))
+     if realized is None:
+      if why!='insufficient_sell_depth':gap=True
+      result['reason']='safety_exit_unavailable:'+why
+      next_sell_retry_ms=ms+max(lat,1500)
+      continue
      proceeds+=realized;positions={};result.update(status='closed_with_gap' if gap else 'closed',reason=forced,exit_time=local((ms+lat)/1000),returned=proceeds,pnl=proceeds-cost,cost=cost);break
    continue
   value,why=liquidate(ms)
@@ -712,11 +768,10 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    continue
   pnl=proceeds+value-cost
   peak_pnl=pnl if peak_pnl is None else max(peak_pnl,pnl)
+  trace.append(dict(time=local(ms/1000),event='mark',liquidation_net=value,total_net_pnl=pnl))
   exit_plugin=STRATEGY_EXITS.get(p['name'])
   forced=safety_exit(c,pnl)
-  man_exit=manual_tp_sl_exit(pnl,man_tp,man_sl)
   if forced:trigger=forced
-  elif man_exit:trigger=man_exit
   elif exit_plugin:
    position_context={'side':next(iter(positions)) if positions else None,'cost':cost,'shares':sum(positions.values()),'entry_elapsed':entry_elapsed,'net_profit':pnl,'peak_net_profit':peak_pnl,'drawdown_from_peak':peak_pnl-pnl if peak_pnl is not None else 0.,'age_seconds':(ms-entry_ms)/1000,'hold_to_settlement':False,'metadata':(entry_plan or {}).get('metadata',{})}
    exit_reference=h.ref(ms);exit_distance=exit_reference-r['target'] if exit_reference is not None and r['target'] is not None else None
@@ -727,30 +782,41 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if trigger is None and ms>=cutoff:trigger='time_exit'
   else:
    trigger='take_profit' if p['tp'] is not None and pnl>=p['tp'] else 'stop_loss' if p['stop_loss'] is not None and pnl<=-p['stop_loss'] else 'time_exit' if ms>=cutoff else None
-  if trigger:
-   realized,why=liquidate(ms+lat)
+  if trigger and ms>=next_sell_retry_ms:
+   realized,why=liquidate(ms+lat,record_fees=True,limit_prices=sell_limits_at(ms))
    if realized is None:
-    result['reason']='exit_unavailable:'+why;gap=True;break
+    if why!='insufficient_sell_depth':gap=True
+    result['reason']='exit_unavailable:'+why
+    next_sell_retry_ms=ms+max(lat,1500)
+    continue
    proceeds+=realized;positions={};result.update(status='closed_with_gap' if gap else 'closed',reason=trigger,exit_time=local((ms+lat)/1000),returned=proceeds,pnl=proceeds-cost,cost=cost);break
   # First strategy: a single opposite purchase, followed by a separate original-side sale.
   if p['flip_multiple'] and not flip and len(positions)==1:
    current=next(iter(positions));now=h.ref(ms);old=h.ref(ms-p['lookback']*1000)
    if now is not None and old is not None and abs(now-old)>=p['flip_min_impulse'] and sign(now-old)==(-1 if current=='up' else 1):
     other='down' if current=='up' else 'up';amount=cost*p['flip_multiple']
+    if ms+lat+PRE_CLOSE_BUY_GUARD_MS>=r['end']*1000:continue
     if cash+proceeds-cost<amount:continue
     refusal=safety_order(c,risk_state,amount,cash+proceeds-cost,cost,'flip_buy')
     if refusal:continue
+    dec_book,_=h.book(ms)
+    if dec_book is None:continue
+    other_asks=h.levels(dec_book,other,True);curr_bids=h.levels(dec_book,current,False)
+    if not other_asks or not curr_bids:continue
+    buy_lim=buy_limit_price(other_asks[0][0],slip_bps);sell_lim=sell_limit_price(curr_bids[0][0],slip_bps)
     b,why=h.book(ms+lat);fee=h.fee(int(r['market_id']),ms+lat)
     if b is None or fee is None:continue
-    qty=buy(h.levels(b,other,True),amount,fee)
+    details={};qty=buy(filter_buy_levels(h.levels(b,other,True),buy_lim),amount,fee,details)
     if qty is None:continue
+    result['fees_usdt']+=details['fees_usdt']
     positions[other]=qty;cost+=amount;flip=True;result['flipped']=True
     trace.append(dict(time=local((ms+lat)/1000),event='buy_opposite',side=other,amount=amount,net_shares=qty))
     # Live paper execution submits the opposite buy and original-side sell at
     # the same due snapshot. Replay must use the same timestamp and book.
     b,why=h.book(ms+lat);fee=h.fee(int(r['market_id']),ms+lat)
-    got=sell(h.levels(b,current,False),positions[current],fee) if b is not None and fee is not None else None
+    details={};got=sell(filter_sell_levels(h.levels(b,current,False),sell_lim),positions[current],fee,details) if b is not None and fee is not None else None
     if got is None:gap=True;result['reason']='flip_original_sale_failed';break
+    result['fees_usdt']+=details['fees_usdt']
     proceeds+=got;del positions[current]
     trace.append(dict(time=local((ms+2*lat)/1000),event='sell_original',side=current,net_return=got))
     entry_ms=ms+lat
@@ -758,11 +824,12 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   # A binary position that could not be sold does not disappear. Live paper
   # settles every still-open position at expiry, so replay must do the same for
   # momentum strategies instead of hiding the outcome as unresolved.
-  if r['target'] is not None and r['final'] is not None and r['final']!=r['target']:
-   winner='up' if r['final']>r['target'] else 'down';proceeds+=positions.get(winner,0)
+  payouts=price_payout_factors(r['target'],r['final'])
+  if payouts is not None:
+   proceeds+=positions.get('up',0)*payouts[0]+positions.get('down',0)*payouts[1]
    settlement_reason='settlement' if (entry_plan and entry_plan.get('hold_to_settlement')) or p['mode']=='late_hold' else 'settlement_after_exit_unavailable'
-   result.update(status='closed_with_gap' if gap else 'closed',reason=settlement_reason,exit_time=local(r['end']),returned=proceeds,pnl=proceeds-cost,cost=cost)
-  else:result.update(status='unresolved',reason='missing_final_or_flat_payout',cost=cost)
+   result.update(status='closed_with_gap' if gap else 'closed',reason=settlement_reason,exit_time=local(r['end']),returned=proceeds,pnl=proceeds-cost,cost=cost,payout_factors=list(payouts))
+  else:result.update(status='unresolved',reason='missing_final',cost=cost)
  result['trace']=trace;result['cost']=cost
  return result
 
@@ -786,7 +853,7 @@ def write_backtest_export(destination,output_dirs,strategy_files,summary_rows,ma
    source=Path(source)
    if not source.is_file() or source.name in seen:continue
    seen.add(source.name);archive.write(source,(Path('策略文件')/source.name).as_posix())
-  fields=['strategy','period','risk_status','eligible_complete_rounds','excluded_incomplete_rounds',
+  fields=['strategy','period','fees_usdt','risk_status','eligible_complete_rounds','excluded_incomplete_rounds',
           'known_net_profit','closed_rounds','winning_rounds','losing_rounds','uncertain_rounds','max_realized_drawdown']
   stream=io.StringIO(newline='');writer=csv.DictWriter(stream,fieldnames=fields,extrasaction='ignore')
   writer.writeheader();writer.writerows(summary_rows)
@@ -822,6 +889,8 @@ def complete_round(h,r):
  actual_buckets=buckets-imputed
  expected=set(range(int(r['start']),int(r['end'])))
  reasons=[]
+ quarantine=round_quality_reason(r['start'],r['end'])
+ if quarantine:reasons.append(quarantine)
  if abs(r['end']-r['start']-300)>.01:reasons.append('not_300s_round')
  missing=len(expected-buckets)
  if missing:reasons.append('missing_seconds:'+str(missing))
@@ -844,7 +913,7 @@ def complete_round(h,r):
  # Per-second target/reference/book/fee startup delays stay visible in the
  # report, while signal freshness and the strategy data-quality gate prevent
  # those unavailable seconds from being used for a decision.
- window_complete=(missing==0 and len(imputed)<=MAX_IMPUTED_SAMPLE_SECONDS and
+ window_complete=(quarantine is None and missing==0 and len(imputed)<=MAX_IMPUTED_SAMPLE_SECONDS and
                   len(expected)==300 and r['target'] is not None and r['final'] is not None)
  strict_complete=not reasons
  return dict(round_id=r['id'],start=local(r['start']),complete=strict_complete if h.c.get('coverage_mode','strict')=='strict' else window_complete,strict_complete=strict_complete,window_complete=window_complete,
@@ -855,6 +924,23 @@ class BacktestCancelled(Exception):
  pass
 
 
+def _avail_ram_mb():
+ if os.name!='nt':return None
+ try:
+  import ctypes
+  class _MemStat(ctypes.Structure):
+   _fields_=[('dwLength',ctypes.c_ulong),('dwMemoryLoad',ctypes.c_ulong),('ullTotalPhys',ctypes.c_ulonglong),
+    ('ullAvailPhys',ctypes.c_ulonglong),('ullTotalPageFile',ctypes.c_ulonglong),('ullAvailPageFile',ctypes.c_ulonglong),
+    ('ullTotalVirtual',ctypes.c_ulonglong),('ullAvailVirtual',ctypes.c_ulonglong),('ullAvailExtendedVirtual',ctypes.c_ulonglong)]
+  st=_MemStat();st.dwLength=ctypes.sizeof(st)
+  if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+   return float(st.ullAvailPhys)/(1024.0*1024.0)
+ except Exception:
+  pass
+ return None
+
+
+
 def _build_live_rank_row(name,st,risk_ev,meta,done_rounds,total_rounds):
  closed=st['closed']
  return {
@@ -862,6 +948,7 @@ def _build_live_rank_row(name,st,risk_ev,meta,done_rounds,total_rounds):
   'series_short':meta.get('series_short','旧系列'),
   'series_label':meta.get('series_label','旧系列'),
   'category_short':meta.get('category_short','其他'),
+  'daily_rows':[dict(row) for row in st.get('days',{}).values()],
   'risk_status':'单日爆仓' if risk_ev else '正常',
   'known_net_profit':st['net_pnl'] if st['has_eligible'] else None,
   'closed_rounds':closed,
@@ -874,36 +961,75 @@ def _build_live_rank_row(name,st,risk_ev,meta,done_rounds,total_rounds):
  }
 
 
-def _partition_profile_names(profiles,n_workers):
+
+def _partition_profile_names(profiles,n_workers,remaining_rounds_by_name=None):
  shards=[[] for _ in range(n_workers)]
- lgbm=[p['name'] for p in profiles if str(p['name']).upper().startswith('LGBM')]
- others=[p['name'] for p in profiles if not str(p['name']).upper().startswith('LGBM')]
- if lgbm and len(others)>=max(1,n_workers-1):
-  shards[0].extend(lgbm)
-  ordered=others
- else:
-  ordered=[p['name'] for p in profiles]
- for name in ordered:
-  idx=min(range(n_workers),key=lambda i:len(shards[i]))
-  shards[idx].append(name)
+ loads=[0]*n_workers
+ def estimated_weight(profile):
+  name=str(profile['name']).upper()
+  base=8 if name.startswith(('LGBM3','LGBM4')) else (4 if name.startswith('LGBM') else 1)
+  rem=max(1,int((remaining_rounds_by_name or {}).get(profile['name'],1)))
+  return base*rem
+ # Longest-estimated-work first. A whole strategy remains in one process so
+ # its cash, daily stops and path-dependent state stay chronological.
+ for profile in sorted(profiles,key=estimated_weight,reverse=True):
+  idx=min(range(n_workers),key=lambda i:(loads[i],len(shards[i])))
+  shards[idx].append(profile['name']);loads[idx]+=estimated_weight(profile)
  return [s for s in shards if s]
 
 
-def _simulate_round_loop(h,rounds,c,profiles,checkpoint,on_progress,on_live):
+
+def _simulate_round_loop(h,rounds,c,profiles,checkpoint,on_progress,on_live,initial_states=None,cached_coverages=None,snapshot_prefix_len=0):
  import time
  coverage=[]
- results={p['name']:[] for p in profiles};cash={p['name']:c['initial_cash'] for p in profiles}
- strategy_states={p['name']:{'session':{},'round':{},'continuous':{}} for p in profiles}
- daily_pnl={};total_pnl={p['name']:0. for p in profiles}
- risk_events={p['name']:None for p in profiles};daily_limit=(c.get('_safety_limits') or {}).get('max_daily_loss_usdt')
- live_stats={p['name']:{'closed':0,'wins':0,'losses':0,'net_pnl':0.0,'equity':float(c['initial_cash']),'peak':float(c['initial_cash']),'max_dd':0.0,'has_eligible':False} for p in profiles}
- meta_by_name={p['name']:classify_strategy(p) for p in profiles}
+ results={};cash={};strategy_states={};daily_pnl={};total_pnl={};risk_events={};live_stats={};resume_idx={}
+ daily_limit=(c.get('_safety_limits') or {}).get('max_daily_loss_usdt')
+ for p in profiles:
+  pname=p['name']
+  init=(initial_states or {}).get(pname)
+  if init:
+   resume_idx[pname]=int(init['resume_idx'])
+   results[pname]=[dict(t) for t in init['results']]
+   cash[pname]=float(init['cash'])
+   for day,val in init.get('daily_pnl',{}).items():
+    daily_pnl[(pname,day)]=float(val)
+   total_pnl[pname]=float(init['total_pnl'])
+   strategy_states[pname]=copy.deepcopy(init['strategy_state'])
+   risk_events[pname]=copy.deepcopy(init['risk_event'])
+   live_stats[pname]=copy.deepcopy(init['live_stats'])
+  else:
+   resume_idx[pname]=0
+   results[pname]=[]
+   cash[pname]=c['initial_cash']
+   total_pnl[pname]=0.
+   strategy_states[pname]={'session':{},'round':{},'continuous':{}}
+   risk_events[pname]=None
+   live_stats[pname]={'closed':0,'wins':0,'losses':0,'net_pnl':0.0,'equity':float(c['initial_cash']),'peak':float(c['initial_cash']),'max_dd':0.0,'has_eligible':False}
+ min_resume=min(resume_idx.values(),default=0)
+ meta_by_name={p['name']:{} for p in profiles}
+ checkpoint_snapshots={}
  last_prog=0.0;last_live=0.0;total_rounds=len(rounds)
  for n,r in enumerate(rounds):
   checkpoint()
-  h.load_round(r)
-  check=complete_round(h,r);coverage.append(check)
+  if n<min_resume and cached_coverages and n in cached_coverages:
+   coverage.append(cached_coverages[n])
+   continue
+  cached_chk=cached_coverages.get(n) if cached_coverages else None
+  if cached_chk is not None and not cached_chk['complete']:
+   check=cached_chk
+   coverage.append(check)
+  else:
+   h.load_round(r)
+   check=cached_chk if cached_chk is not None else complete_round(h,r)
+   coverage.append(check)
   if not check['complete']:
+   if snapshot_prefix_len>0 and n==snapshot_prefix_len-1:
+    for p in profiles:
+     pname=p['name']
+     if resume_idx[pname]<snapshot_prefix_len:
+      checkpoint_snapshots[pname]={'prefix_len':int(snapshot_prefix_len),'results':[dict(t) for t in results[pname]],'cash':cash[pname],
+       'daily_pnl':{day:val for (pn,day),val in daily_pnl.items() if pn==pname},'total_pnl':total_pnl[pname],
+       'strategy_state':copy.deepcopy(strategy_states[pname]),'risk_event':copy.deepcopy(risk_events[pname]),'live_stats':copy.deepcopy(live_stats[pname])}
    now_t=time.monotonic()
    if on_progress and (n==0 or n+1==total_rounds or now_t-last_prog>=0.1):
     last_prog=now_t;on_progress(n+1,total_rounds,True)
@@ -915,15 +1041,19 @@ def _simulate_round_loop(h,rounds,c,profiles,checkpoint,on_progress,on_live):
   for p in profiles:
    checkpoint()
    pname=p['name']
+   if n<resume_idx[pname]:continue
    live_stats[pname]['has_eligible']=True
    day=local(r['start'])[:10];daykey=(pname,day)
+   daily_row=live_stats[pname].setdefault('days',{}).setdefault(day,dict(day=day,known_net_profit=0.,fees_usdt=0.,closed_rounds=0,winning_rounds=0,losing_rounds=0,risk_status='正常',note='计算中：每日阶段结果，逐笔记录完成后显示'))
    risk_state=dict(daily_realized_pnl=daily_pnl.get(daykey,0.),total_realized_pnl=total_pnl[pname])
    trade=simulate_round(h,r,p,c,cash[pname],risk_state,strategy_states[pname],checkpoint);results[pname].append(trade)
+   daily_row['fees_usdt']+=trade.get('fees_usdt',0.)
    if trade['status'] in ('closed','closed_with_gap'):
     # A gap makes the decision path uncertain, but a recorded exit still releases
     # capital and its realized result must count toward the daily safety stop.
     pnl_v=float(trade['pnl'] or 0.0)
     cash[pname]+=pnl_v;daily_pnl[daykey]=daily_pnl.get(daykey,0.)+pnl_v;total_pnl[pname]+=pnl_v
+    daily_row['known_net_profit']+=pnl_v;daily_row['closed_rounds']+=1;daily_row['winning_rounds']+=pnl_v>0;daily_row['losing_rounds']+=pnl_v<0
     st=live_stats[pname];st['closed']+=1;st['net_pnl']+=pnl_v;st['equity']+=pnl_v
     if pnl_v>0:st['wins']+=1
     elif pnl_v<0:st['losses']+=1
@@ -934,52 +1064,219 @@ def _simulate_round_loop(h,rounds,c,profiles,checkpoint,on_progress,on_live):
     # No reliable exit exists, so reserve the gross outlay rather than free funds.
     cash[pname]-=max(0,trade['cost'])
    daily_loss=max(0.,-daily_pnl.get(daykey,0.))
+   if daily_limit is not None and daily_loss>=daily_limit-1e-9:
+    daily_row['risk_status']='单日爆仓'
+    daily_row.setdefault('liquidation_time',trade.get('exit_time') or local(r['end']))
+    daily_row.setdefault('liquidation_loss',daily_loss)
    if daily_limit is not None and daily_loss>=daily_limit-1e-9 and risk_events[pname] is None:
     risk_events[pname]=dict(time=trade.get('exit_time') or local(r['end']),day=day,round_id=r['id'],loss=daily_loss)
+  if snapshot_prefix_len>0 and n==snapshot_prefix_len-1:
+   for p in profiles:
+    pname=p['name']
+    if resume_idx[pname]<snapshot_prefix_len:
+     checkpoint_snapshots[pname]={'prefix_len':int(snapshot_prefix_len),'results':[dict(t) for t in results[pname]],'cash':cash[pname],
+      'daily_pnl':{day:val for (pn,day),val in daily_pnl.items() if pn==pname},'total_pnl':total_pnl[pname],
+      'strategy_state':copy.deepcopy(strategy_states[pname]),'risk_event':copy.deepcopy(risk_events[pname]),'live_stats':copy.deepcopy(live_stats[pname])}
   now_t=time.monotonic()
   if on_progress and (n==0 or n+1==total_rounds or now_t-last_prog>=0.1):
    last_prog=now_t;on_progress(n+1,total_rounds,False)
   if on_live and (n+1==total_rounds or now_t-last_live>=0.8):
    last_live=now_t
    on_live([_build_live_rank_row(p['name'],live_stats[p['name']],risk_events[p['name']],meta_by_name[p['name']],n+1,total_rounds) for p in profiles],n+1,total_rounds)
- return coverage,results,cash,risk_events
+ return coverage,results,cash,risk_events,checkpoint_snapshots
 
+
+
+_BACKTEST_CONTROL=None
+
+def _init_backtest_worker(cancel_ev,pause_ev,descriptor,meta,rounds,cache_info=None):
+ global _BACKTEST_CONTROL
+ _BACKTEST_CONTROL=(cancel_ev,pause_ev,attach_columns(descriptor),meta,rounds,cache_info)
 
 def _backtest_worker_shard(task):
  import time
+ for name in ('OMP_NUM_THREADS','OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','NUMEXPR_NUM_THREADS'):
+  os.environ[name]='1'
+ # Keep normal process priority. The worker budget reserves CPU headroom;
+ # demoting the entire pool starves it when other applications are busy.
  sid=int(task['shard_id']);cfg=copy.deepcopy(task['config'])
  folder=task['strategy_folder']
+ safety_hash=cfg.get('_safety_sha256')
  load_safety(folder,cfg)
- loaded=load_strategy_folder(folder,cfg)
- wanted=set(task['profile_names'])
- tp_ov=cfg.get('tp_override');sl_ov=cfg.get('stop_loss_override')
- profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in loaded if p['name'] in wanted]
+ if safety_hash and cfg.get('_safety_sha256')!=safety_hash:raise ValueError('安全配置在任务启动后改变，请重新开始计算')
+ profiles=task['profiles']
+ cancel_ev,pause_ev,columns,meta,rounds,cache_info=_BACKTEST_CONTROL
+ if cancel_ev.is_set():raise BacktestCancelled()
+ loaded={p['name']:p for p in load_strategy_folder(folder,cfg,[p['_source_file'] for p in profiles])}
+ for profile in profiles:
+  actual=loaded.get(profile['name'])
+  if actual is None or actual.get('_source_sha256')!=profile.get('_source_sha256'):raise ValueError('策略源码已改变，请重新读取：'+profile['name'])
  cfg['profiles']=profiles;cfg['parallel_backtest']=False
- cancel_ev=task['cancel_ev'];pause_ev=task['pause_ev'];prog_q=task['progress_q']
+ progress_pipe=task['progress_pipe']
+ next_control_check=[0.0]
  def checkpoint():
+  # Polling shared flags is bounded so the inner
+  # sample loop does not repeatedly acquire interprocess synchronization locks.
+  now=time.monotonic()
+  if now<next_control_check[0]:return
+  next_control_check[0]=now+0.05
   if cancel_ev.is_set():raise BacktestCancelled()
   while pause_ev.is_set():
    if cancel_ev.is_set():raise BacktestCancelled()
    time.sleep(0.05)
+  next_control_check[0]=time.monotonic()+0.05
+ cache_path,cache_db_key,cached_round_ids,cached_coverages,snapshot_prefix_len=cache_info or (None,None,(),None,0)
+ initial_states=task.get('initial_states')
+ cache_db=open_cache_ro(cache_path) if cache_path else None
  db=sqlite3.connect(Path(cfg['database']).resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row
  try:
   db.execute('BEGIN')
-  h=History(db,cfg)
-  rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
-  rounds=[r for r in rounds if r['start']*1000>=cfg.get('_range_start_ms',float('-inf')) and r['end']*1000<=cfg.get('_range_end_ms',float('inf'))]
-  rounds=[r for r in rounds if r['id'] in h.by_round and (not cfg['day'] or local(r['start'])[:10]==cfg['day']) and (not cfg['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in cfg['beijing_hours'])]
+  checkpoint()
+  h=History(db,cfg,(columns,meta),cache_db=cache_db,cache_db_key=cache_db_key,cached_round_ids=cached_round_ids)
+  progress_pipe.send(('ready',sid))
   last_p=[0.0]
   def on_prog(done_n,tot_n,inc):
    nt=time.monotonic()
    if done_n<=1 or done_n==tot_n or nt-last_p[0]>=0.4:
-    last_p[0]=nt;prog_q.put(('prog',sid,done_n,tot_n,inc))
+    last_p[0]=nt;progress_pipe.send(('prog',sid,done_n,tot_n,inc))
   def on_live(rows,done_n,tot_n):
-   prog_q.put(('live',sid,done_n,tot_n,rows))
-  coverage,results,cash,risk_events=_simulate_round_loop(h,rounds,cfg,profiles,checkpoint,on_prog,on_live)
-  rounds_meta=[{'id':q['id'],'start':q['start']} for q in rounds] if sid==0 else None
-  return sid,results,cash,risk_events,coverage if sid==0 else None,rounds_meta
+   progress_pipe.send(('live',sid,done_n,tot_n,rows))
+  coverage,results,cash,risk_events,ckpts=_simulate_round_loop(h,rounds,cfg,profiles,checkpoint,on_prog,on_live,initial_states=initial_states,cached_coverages=cached_coverages,snapshot_prefix_len=snapshot_prefix_len)
+  return sid,results,cash,risk_events,(coverage if sid==0 else None),ckpts
  finally:
+  if cache_db is not None:cache_db.close()
   db.close()
+
+
+
+def _backtest_rounds(db,c,spans,checkpoint):
+ # Metadata and samples come from the same read transaction. Never fan out
+ # raw market JSON to every worker, only the precision used in load_round.
+ start=c.get('_range_start_ms',float('-inf'));end=c.get('_range_end_ms',float('inf'))
+ selected=[]
+ for i,row in enumerate(db.execute('SELECT id,start,end,market_id,target,final,yes_name,raw FROM rounds WHERE start>=? AND end<=? ORDER BY start',(start/1000,end/1000))):
+  if i%128==0:checkpoint()
+  if row['id'] not in spans:continue
+  if c['day'] and local(row['start'])[:10]!=c['day']:continue
+  if c['beijing_hours'] and datetime.fromtimestamp(row['start'],TZ).hour not in c['beijing_hours']:continue
+  r=dict(row)
+  meta=_market_metadata(r)
+  r['_precision']=int(meta.get('decimalPrecision',4))
+  r['_speed_bump_ms']=market_speed_bump_ms(meta,int(r['start']*1000))
+  del r['raw']
+  selected.append(r)
+ if not selected:raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
+ return selected
+
+
+def _market_metadata(r):
+ mid=int(r['market_id'])
+ raw=json.loads(r['raw'])
+ return next((m for m in raw.get('markets',[]) if int(m['id'])==mid),{})
+
+def _market_precision(r):
+ return int(_market_metadata(r).get('decimalPrecision',4))
+
+def _market_speed_bump_ms(r):
+ return market_speed_bump_ms(_market_metadata(r),int(r['start']*1000))
+
+
+def _backtest_workers(c,round_count):
+ profiles=c['profiles']
+ if (round_count<6 or len(profiles)<2 or not c.get('parallel_backtest',True)
+     or not c.get('strategy_folder') or not all(p.get('_source_file') for p in profiles)):
+  return 1
+ # Sample tables are shared. Allow for private model state, per-round depth
+ # caches and trade records. Leave capacity for the UI and other applications.
+ cpu=os.cpu_count() or 4
+ requested=int(c.get('parallel_workers') or 0)
+ budget=min(61 if os.name=='nt' else cpu,max(1,cpu-2))
+ workers=min(len(profiles),budget,requested if requested>0 else max(2,cpu//2))
+ available=_avail_ram_mb()
+ if available is not None:
+  per_worker=384+round_count*max(1,math.ceil(len(profiles)/workers))*0.004
+  workers=min(workers,max(1,int((available-3072)//per_worker)))
+ return workers
+
+
+def _run_parallel(c,columns,meta,rounds,workers,control,checkpoint,progress,preparing,on_live_update,cache_info=None,initial_states=None,done_live_rows=None):
+ import concurrent.futures
+ import time
+ from multiprocessing.connection import wait
+ mp_ctx=multiprocessing.get_context('spawn')
+ total=len(rounds)
+ rem_by_name={p['name']:total-int((initial_states or {}).get(p['name'],{}).get('resume_idx',0)) for p in c['profiles']}
+ shards=_partition_profile_names(c['profiles'],workers,rem_by_name)
+ live={row['strategy']:row for row in (done_live_rows or ())};done=[0]*workers;ready=set()
+ results={};cash={};risk_events={};coverage=[];ckpts={}
+ cfg={k:v for k,v in c.items() if k!='profiles'}
+ cfg['profiles']=[]
+ preparing('正在共享 {:,} 条采样，{} 局，{} 个策略'.format(len(columns['times']),total,len(c['profiles'])))
+ with share_columns(columns,checkpoint) as descriptor:
+  columns.clear()
+  checkpoint()
+  cancel_ev=mp_ctx.Event();pause_ev=mp_ctx.Event()
+  channels=[mp_ctx.Pipe(duplex=False) for _ in shards]
+  readers=[pair[0] for pair in channels]
+  tasks=[dict(shard_id=sid,progress_pipe=channels[sid][1],config=cfg,strategy_folder=str(c['strategy_folder']),
+              profiles=[p for p in c['profiles'] if p['name'] in names],
+              initial_states={nm:initial_states[nm] for nm in names if initial_states and nm in initial_states}) for sid,names in enumerate(shards)]
+  preparing('正在启动 %d 个计算进程，加载所选策略'%workers)
+  try:
+   with concurrent.futures.ProcessPoolExecutor(max_workers=workers,mp_context=mp_ctx,
+       initializer=_init_backtest_worker,initargs=(cancel_ev,pause_ev,descriptor,meta,rounds,cache_info)) as pool:
+    futs=[]
+    try:
+     for task in tasks:
+      checkpoint()
+      futs.append(pool.submit(_backtest_worker_shard,task))
+     last_emit=0.0
+     def receive(msg):
+      kind,sid=msg[:2]
+      if kind=='ready':
+       ready.add(sid)
+       if not any(done):preparing('计算进程就绪 %d/%d，正在载入首局盘口'%(len(ready),workers))
+      else:
+       done[sid]=msg[2]
+       if kind=='live':
+        for row in msg[4]:live[row['strategy']]=row
+     pending=set(futs);last_wait=time.monotonic()
+     while pending:
+      if control is not None:
+       if control['cancel'].is_set():raise BacktestCancelled()
+       if control['pause'].is_set():pause_ev.set()
+       else:pause_ev.clear()
+      for pipe in wait(readers, timeout=.08):
+       receive(pipe.recv())
+       while pipe.poll():receive(pipe.recv())
+      for f in tuple(pending):
+       if not f.done():continue
+       sid,res_s,cash_s,risk_s,cov_s,ckpt_s=f.result()
+       pipe=readers[sid]
+       while pipe.poll():receive(pipe.recv())
+       pending.remove(f);done[sid]=total
+       results.update(res_s);cash.update(cash_s);risk_events.update(risk_s)
+       if ckpt_s:ckpts.update(ckpt_s)
+       if cov_s is not None:coverage=cov_s
+      now=time.monotonic()
+      if not any(done) and now-last_wait>=1:
+       last_wait=now
+       preparing('计算进程就绪 %d/%d，%s'%(len(ready),workers,'正在载入首局盘口' if ready else '正在加载策略'))
+      if any(done) and (not pending or now-last_emit>=.25):
+       last_emit=now
+       avg=int(round(sum(done)/workers))
+       progress('并行(%d进程｜%d进程运行中) 已分析 %s / %s 局（最慢 %s，最快 %s）'%(workers,len(pending),avg,total,min(done),max(done)))
+       if on_live_update and live:on_live_update(list(live.values()),avg,total,workers)
+    finally:
+     # Never leave a paused process or a pending progress write blocking
+     # executor shutdown when another strategy fails or the user cancels.
+     cancel_ev.set();pause_ev.clear()
+     for f in futs:f.cancel()
+     while any(not f.done() for f in futs):
+      for pipe in wait(readers, timeout=.05):pipe.recv()
+  finally:
+   for reader,writer in channels:reader.close();writer.close()
+ return coverage,results,cash,risk_events,ckpts
 
 
 def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
@@ -989,155 +1286,122 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
   if cancel.is_set():raise BacktestCancelled()
   while pause.is_set():
    if cancel.wait(.05):raise BacktestCancelled()
+ c['data_quality_revision']=DATA_QUALITY_REVISION
  validate(c);path=Path(c['database']).expanduser()
  if c.get('strategy_folder') and not c.get('_safety_limits'):load_safety(c['strategy_folder'],c)
  checkpoint()
  if not path.is_file():raise ValueError('找不到数据库：'+str(path))
+ import time
+ since=time.monotonic()
+ def preparing(message):
+  progress('准备回测｜%s｜已用 %.1f 秒'%(message,time.monotonic()-since))
+ preparing('正在检查数据库和时间范围')
  db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row
- # One read-only snapshot for the whole run, including the collector's WAL state.
- db.execute('BEGIN')
- required={'samples','rounds','frames','stream_events','fee_history'}
- actual={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
- if not required<=actual:
-  db.close();raise ValueError('数据库缺少v2完整盘口表：'+str(required-actual))
- use_parallel=bool(c.get('parallel_backtest',True)) and len(c['profiles'])>=2 and bool(c.get('strategy_folder')) and all(p.get('_source_file') for p in c['profiles'])
- if use_parallel:
-  rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
-  rounds=[r for r in rounds if r['start']*1000>=c.get('_range_start_ms',float('-inf')) and r['end']*1000<=c.get('_range_end_ms',float('inf'))]
-  rounds=[r for r in rounds if (not c['day'] or local(r['start'])[:10]==c['day']) and (not c['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in c['beijing_hours'])]
-  db.close()
-  if len(rounds)<6:use_parallel=False
- if use_parallel:
-  req_w=int(c.get('parallel_workers') or 0)
-  n_workers=req_w if req_w>0 else min(len(c['profiles']),max(2,min(12,(os.cpu_count() or 4)-1)))
-  avail_mb=_avail_ram_mb()
-  if req_w<=0 and avail_mb is not None and avail_mb<n_workers*850.0:
-   n_workers=max(2,min(n_workers,int(avail_mb//850.0)))
-  shards=_partition_profile_names(c['profiles'],n_workers)
-  n_workers=len(shards)
-  if n_workers<2:use_parallel=False
- if use_parallel:
-  import concurrent.futures
-  mp_ctx=multiprocessing.get_context('spawn')
-  total_est=len(rounds)
-  shard_live={};shard_done={i:0 for i in range(n_workers)};shard_tot={}
-  worker_cfg=copy.deepcopy(c);worker_cfg['profiles']=[]
-  coverage=[];results={};cash={};risk_events={};rounds_meta=[]
-  progress('正在启动 %d 核并行回测 %d 个策略（%d 局）…'%(n_workers,len(c['profiles']),total_est))
-  with mp_ctx.Manager() as mgr:
-   prog_q=mgr.Queue();cancel_ev=mgr.Event();pause_ev=mgr.Event()
-   tasks=[{'shard_id':sid,'config':worker_cfg,'strategy_folder':str(c['strategy_folder']),'profile_names':s_names,
-           'progress_q':prog_q,'cancel_ev':cancel_ev,'pause_ev':pause_ev} for sid,s_names in enumerate(shards)]
-   with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers,mp_context=mp_ctx) as pool:
-    futs=[pool.submit(_backtest_worker_shard,t) for t in tasks]
-    last_emit=0.0
-    def _emit_status(force=False):
-     nonlocal last_emit
-     import time as _t
-     now_t=_t.monotonic()
-     if not force and now_t-last_emit<0.25:return
-     if not shard_live and not any(shard_done.values()):return
-     last_emit=now_t
-     disp_tot=max(shard_tot.values()) if shard_tot else total_est
-     active_cnt=sum(1 for v in shard_done.values() if v>0)
-     avg_dn=int(round(sum(shard_done.values())/max(1,n_workers)))
-     min_dn=min(shard_done.values()) if shard_done else 0
-     max_dn=max(shard_done.values()) if shard_done else 0
-     progress('并行(%d核｜%d核运行中) 已分析 %s / %s 局（最慢 %s，最快 %s）'%(n_workers,active_cnt,avg_dn,disp_tot,min_dn,max_dn))
-     if on_live_update and shard_live:
-      on_live_update(list(shard_live.values()),avg_dn,disp_tot,n_workers)
-    def _drain_q():
-     while True:
-      try:msg=prog_q.get_nowait()
-      except queue.Empty:break
-      kind=msg[0]
-      if kind=='prog':
-       _,sid,dn,tn,inc=msg
-       shard_done[sid]=dn;shard_tot[sid]=tn
-      elif kind=='live':
-       _,sid,dn,tn,rows=msg
-       shard_done[sid]=dn;shard_tot[sid]=tn
-       for row in rows:shard_live[row['strategy']]=row
-     _emit_status(False)
-    while not all(f.done() for f in futs):
-     for fut in futs:
-      if fut.done():
-       err=fut.exception()
-       if err is not None:
-        cancel_ev.set();raise err
-     if control is not None:
-      if control['cancel'].is_set():cancel_ev.set()
-      if control['pause'].is_set():pause_ev.set()
-      else:pause_ev.clear()
-     _drain_q()
-     try:
-      msg=prog_q.get(timeout=0.08)
-      kind=msg[0]
-      if kind=='prog':
-       _,sid,dn,tn,inc=msg;shard_done[sid]=dn;shard_tot[sid]=tn
-      elif kind=='live':
-       _,sid,dn,tn,rows=msg;shard_done[sid]=dn;shard_tot[sid]=tn
-       for row in rows:shard_live[row['strategy']]=row
-      _drain_q()
-     except queue.Empty:pass
-    _drain_q();_emit_status(True)
-    for fut in futs:
-     sid,res_s,cash_s,risk_s,cov_s,rmeta=fut.result()
-     results.update(res_s);cash.update(cash_s);risk_events.update(risk_s)
-     if cov_s is not None:coverage=cov_s
-     if rmeta is not None:rounds_meta=rmeta
-  if not rounds_meta:raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
-  rounds=rounds_meta
-  if on_live_update and shard_live:on_live_update(list(shard_live.values()),len(rounds),len(rounds),n_workers)
- else:
-  try:db.execute('SELECT 1')
-  except sqlite3.ProgrammingError:
-   db=sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True,timeout=20);db.row_factory=sqlite3.Row
-   db.execute('BEGIN')
-  h=History(db,c);rounds=[dict(r) for r in db.execute('SELECT * FROM rounds ORDER BY start')]
-  rounds=[r for r in rounds if r['start']*1000>=c.get('_range_start_ms',float('-inf')) and r['end']*1000<=c.get('_range_end_ms',float('inf'))]
-  rounds=[r for r in rounds if r['id'] in h.by_round and (not c['day'] or local(r['start'])[:10]==c['day']) and (not c['beijing_hours'] or datetime.fromtimestamp(r['start'],TZ).hour in c['beijing_hours'])]
-  if not rounds:
-   db.close();raise ValueError('选定范围内没有带采样的完整五分钟窗口，请扩大时间范围。')
-  def _ser_prog(done_n,tot_n,inc):
-   progress(('回测进度 %s / %s 局（跳过不完整局）' if inc else '已分析 %s / %s 局')%(done_n,tot_n))
-  def _ser_live(rows,done_n,tot_n):
-   if on_live_update:on_live_update(rows,done_n,tot_n,1)
-  coverage,results,cash,risk_events=_simulate_round_loop(h,rounds,c,c['profiles'],checkpoint,_ser_prog,_ser_live)
+ try:
+  db.execute('BEGIN')
+  required={'samples','rounds','frames','stream_events','fee_history'}
+  actual={r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+  if not required<=actual:raise ValueError('数据库缺少v2完整盘口表：'+str(required-actual))
+  columns,meta=prepare_history(db,c,MAX_IMPUTED_SAMPLE_SECONDS,checkpoint,preparing)
+  preparing('正在核对回测范围和各局盘口精度')
+  rounds=_backtest_rounds(db,c,meta['spans'],checkpoint)
+  checkpoint()
+  workers=_backtest_workers(c,len(rounds))
+  cache_path,cached_round_ids,round_fingerprints=ensure_round_cache(path,rounds,c,db=db,workers=workers,checkpoint=checkpoint,progress=preparing)
+  cache_db_key=db_key_for(path) if cache_path else None
+  immutable_prefix_len=0
+  while immutable_prefix_len<len(rounds) and str(rounds[immutable_prefix_len]['id']) in cached_round_ids:
+   immutable_prefix_len+=1
+  round_tokens=[];prefix_hashes=[];cov_cfg_hash=None;run_keys_by_name={};cached_coverages={};loaded_ckpts={}
+  if cache_path and rounds and not c.get('_disable_round_cache'):
+   round_tokens,prefix_hashes=build_round_tokens_and_prefixes(rounds,meta['spans'],round_fingerprints,samples_mv=columns['samples'])
+   cov_cfg_hash=coverage_config_hash(c)
+   aux_sig=aux_folder_signature(c.get('strategy_folder'))
+   run_keys_by_name={p['name']:strategy_run_key(cache_db_key,c,p,round_tokens[0],aux_sig) for p in c['profiles']}
+   cached_coverages=load_cached_coverages(cache_path,cache_db_key,cov_cfg_hash,rounds,round_tokens)
+   loaded_ckpts=load_strategy_checkpoints(cache_path,cache_db_key,run_keys_by_name,prefix_hashes,len(rounds),cached_coverages)
+  checkpoint()
+  done_profiles=[];active_profiles=[];done_live_rows=[]
+  results={};cash={};risk_events={};new_snapshots={}
+  for p in c['profiles']:
+   pname=p['name']
+   ck=loaded_ckpts.get(pname)
+   if ck is not None and int(ck['resume_idx'])==len(rounds):
+    done_profiles.append(p)
+    results[pname]=[dict(t) for t in ck['results']]
+    cash[pname]=float(ck['cash'])
+    risk_events[pname]=copy.deepcopy(ck['risk_event'])
+    done_live_rows.append(_build_live_rank_row(pname,ck['live_stats'],ck['risk_event'],{},len(rounds),len(rounds)))
+   else:
+    active_profiles.append(p)
+  if not active_profiles:
+   db.close()
+   coverage=[cached_coverages[i] for i in range(len(rounds))]
+   progress('命中策略缓存：全部 %d 个策略已完成（0 局需重算）'%len(done_profiles))
+   if on_live_update and done_live_rows:on_live_update(done_live_rows,len(rounds),len(rounds),1)
+  else:
+   active_cfg=dict(c,profiles=active_profiles)
+   workers=_backtest_workers(active_cfg,len(rounds))
+   active_initial={p['name']:loaded_ckpts[p['name']] for p in active_profiles if p['name'] in loaded_ckpts}
+   if done_profiles or active_initial:
+    resumed_cnt=len(active_initial);done_cnt=len(done_profiles);fresh_cnt=len(active_profiles)-resumed_cnt
+    preparing('策略缓存命中 %d 完成 / %d 续跑 / %d 新算'%(done_cnt,resumed_cnt,fresh_cnt))
+   if workers>1:
+    db.close()
+    coverage,res_a,cash_a,risk_a,new_snapshots=_run_parallel(active_cfg,columns,meta,rounds,workers,control,checkpoint,progress,preparing,on_live_update,cache_info=(cache_path,cache_db_key,cached_round_ids,cached_coverages,immutable_prefix_len),initial_states=active_initial,done_live_rows=done_live_rows)
+    results.update(res_a);cash.update(cash_a);risk_events.update(risk_a)
+   else:
+    cache_db=open_cache_ro(cache_path) if cache_path else None
+    try:
+     h=History(db,c,(columns,meta),cache_db=cache_db,cache_db_key=cache_db_key,cached_round_ids=cached_round_ids)
+     preparing('已载入 %d 局，正在检查首局盘口'%len(rounds))
+     def _ser_prog(done_n,tot_n,inc):
+      progress(('回测进度 %s / %s 局（跳过不完整局）' if inc else '已分析 %s / %s 局')%(done_n,tot_n))
+     def _ser_live(rows,done_n,tot_n):
+      if on_live_update:on_live_update(list(rows)+done_live_rows,done_n,tot_n,1)
+     coverage,res_a,cash_a,risk_a,new_snapshots=_simulate_round_loop(h,rounds,active_cfg,active_profiles,checkpoint,_ser_prog,_ser_live,initial_states=active_initial,cached_coverages=cached_coverages,snapshot_prefix_len=immutable_prefix_len)
+     results.update(res_a);cash.update(cash_a);risk_events.update(risk_a)
+     del h
+    finally:
+     if cache_db is not None:cache_db.close()
+  if cache_path and rounds and not c.get('_disable_round_cache'):
+   save_cached_coverages(cache_path,cache_db_key,cov_cfg_hash,rounds,round_tokens,cached_round_ids,coverage)
+   save_strategy_checkpoints(cache_path,cache_db_key,run_keys_by_name,prefix_hashes,immutable_prefix_len,new_snapshots)
+  del columns,meta
+ finally:
   db.close()
  checkpoint()
  # Results follow the selected database, never the program's location.
- stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f');parent=path.resolve().parent/'simulation_results';parent.mkdir(parents=True,exist_ok=True)
+ stamp=datetime.now().strftime('%Y%m%d_%H%M%S_%f');parent=Path(c.get('_isolated_report_root') or path.resolve().parent/'simulation_results');parent.mkdir(parents=True,exist_ok=True)
  out=parent/('.partial_'+stamp);out.mkdir()
  if control is not None:control['partial']=str(out)
- summary=[];alltrades=[];round_start_by_id={q['id']:int(q['start']) for q in rounds}
+ summary=[];alltrades=[];starts={row['id']:int(row['start']) for row in rounds}
  for p in c['profiles']:
   checkpoint()
   xs=results[p['name']];valid=[r for r in xs if r['status'] in ('closed','closed_with_gap')];uncertain=[r for r in xs if r['status'] in ('unresolved','closed_with_gap')]
   pnls=[r['pnl'] for r in valid];equity=peak=c['initial_cash'];drawdown=0
   for v in pnls:equity+=v;peak=max(peak,equity);drawdown=max(drawdown,peak-equity)
   event=risk_events[p['name']]
-  summary.append(dict(strategy=p['name'],risk_status='单日爆仓' if event else '正常',liquidation_day=event['day'] if event else '',liquidation_time=event['time'] if event else '',liquidation_round=event['round_id'] if event else '',liquidation_loss=event['loss'] if event else None,coverage_mode=c.get('coverage_mode','strict'),strict_complete_rounds=sum(x['strict_complete'] for x in coverage),window_complete_rounds=sum(x['window_complete'] for x in coverage),eligible_complete_rounds=sum(x['complete'] for x in coverage),excluded_incomplete_rounds=sum(not x['complete'] for x in coverage),known_net_profit=sum(pnls) if any(x['complete'] for x in coverage) else None,closed_rounds=len(valid),winning_rounds=sum(v>0 for v in pnls),
+  summary.append(dict(strategy=p['name'],fees_usdt=sum(float(t.get('fees_usdt') or 0.) for t in xs),risk_status='单日爆仓' if event else '正常',liquidation_day=event['day'] if event else '',liquidation_time=event['time'] if event else '',liquidation_round=event['round_id'] if event else '',liquidation_loss=event['loss'] if event else None,coverage_mode=c.get('coverage_mode','strict'),strict_complete_rounds=sum(x['strict_complete'] for x in coverage),window_complete_rounds=sum(x['window_complete'] for x in coverage),eligible_complete_rounds=sum(x['complete'] for x in coverage),excluded_incomplete_rounds=sum(not x['complete'] for x in coverage),known_net_profit=sum(pnls) if any(x['complete'] for x in coverage) else None,closed_rounds=len(valid),winning_rounds=sum(v>0 for v in pnls),
    losing_rounds=sum(v<0 for v in pnls),win_rate=sum(v>0 for v in pnls)/len(pnls) if pnls else None,
    average_pnl=sum(pnls)/len(pnls) if pnls else None,max_loss=min(pnls) if pnls else None,max_realized_drawdown=drawdown,
    uncertain_rounds=len(uncertain),uncertain_gross_cost=sum(t['cost'] for t in uncertain),no_entry_rounds=sum(t['status']=='no_entry' for t in xs),
    conservative_available_cash=cash[p['name']],complete_profit_available=bool(valid) and not uncertain))
-  strat_traces={}
+  bundled={}
   for r in xs:
    checkpoint()
    trace=r.pop('trace',[])
    if trace:
-    st=round_start_by_id.get(r['round_id'])
-    if st is not None:strat_traces[str(st)]=trace
+    bundled[str(starts[r['round_id']])]=trace
    alltrades.append(r)
-  if strat_traces:
+  if bundled:
    safe=''.join(ch for ch in p['name'] if ch.isalnum() or ch in '_-')
-   tdir=out/'traces';tdir.mkdir(parents=True,exist_ok=True)
-   (tdir/(safe+'.json')).write_text(json.dumps(strat_traces,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+   folder=out/'traces';folder.mkdir(exist_ok=True)
+   (folder/(safe+'.json')).write_text(json.dumps(bundled,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
  checkpoint()
  write_csv(out/'summary.csv',summary,list(summary[0]))
  write_csv(out/'round_coverage.csv',coverage,['round_id','start','complete','strict_complete','window_complete','recorded_seconds','imputed_seconds','missing_seconds','reason'])
- fields=['strategy','round_id','start','status','reason','entry_time','exit_time','side','cost','returned','pnl','flipped','entry_reference','entry_distance','entry_impulse','entry_speed','entry_ask','entry_bid']
+ fields=['strategy','round_id','start','status','reason','entry_time','exit_time','side','cost','returned','pnl','flipped','entry_reference','entry_distance','entry_impulse','entry_speed','entry_ask','entry_bid','fees_usdt']
  write_csv(out/'trades.csv',alltrades,fields)
  (out/'parameters.json').write_text(json.dumps(c,ensure_ascii=False,indent=2),encoding='utf-8')
  checkpoint()
@@ -1162,7 +1426,16 @@ def run_backtest(c,progress=lambda s:None,control=None,on_live_update=None):
 def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
  settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
- settings.setdefault('tp_override',None);settings.setdefault('stop_loss_override',None);settings.setdefault('parallel_backtest',True);return settings
+ # Migrate only when this new build is launched by the user, never while editing files.
+ local_strategies=ROOT/'有效策略'
+ if not local_strategies.is_dir() and (ROOT/'btc_recorder_v2'/'有效策略').is_dir():
+  local_strategies=ROOT/'btc_recorder_v2'/'有效策略'
+ settings.setdefault('strategy_folder',str(local_strategies))
+ if settings.get('_letter_selector_revision',0)<1 and any(local_strategies.glob('A1.0_*.py')):
+  settings['strategy_folder']=str(local_strategies)
+  settings['backtest_selected']=[];settings['live_selected']=[]
+  settings['_letter_selector_revision']=1
+ return settings
 
 
 def selftest():
@@ -1183,6 +1456,18 @@ def selftest():
  assert buy([(.5,1)],10,0) is None
  assert sell([(.5,1)],10,0) is None
  assert abs(sell([(.7,10),(.6,100)],19.666666666666668,200)-12.662666666666667)<1e-9
+ # Received-time gating and slippage limit helpers.
+ gated=PriceSeriesView([1000,2000],[10.,20.],2500,available_ms=[1000,3000])
+ assert gated.current==10. and gated.at(0)==10.
+ gated_after=PriceSeriesView([1000,2000],[10.,20.],3000,available_ms=[1000,3000])
+ assert gated_after.current==20.
+ lim_b=buy_limit_price(0.50,100)
+ assert abs(lim_b-0.50/0.99)<1e-9 and len(filter_buy_levels([(0.50,10),(0.51,10)],lim_b))==1
+ lim_s=sell_limit_price(0.50,100)
+ assert abs(lim_s-0.50*0.99)<1e-9 and len(filter_sell_levels([(0.50,10),(0.49,10)],lim_s))==1
+ def_b=buy_limit_price(0.50);def_s=sell_limit_price(0.50)
+ assert def_b>=0.51 and len(filter_buy_levels([(0.51,10),(0.52,10)],def_b))==1
+ assert def_s<=0.49 and len(filter_sell_levels([(0.49,10),(0.48,10)],def_s))==1
  with tempfile.TemporaryDirectory() as tmp:
   path=Path(tmp)/'synthetic.sqlite';db=sqlite3.connect(path)
   db.executescript('''CREATE TABLE samples(ts REAL,sample_ms REAL,round_id TEXT,market_id REAL,target_price REAL,reference_price REAL,reference_event_ms REAL,reference_recv_ms REAL,book_connected REAL);
@@ -1201,9 +1486,10 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
     bid=.50 if t<1020 else .60;data={'data':{'marketId':1,'asks':[[bid+.01,100]],'bids':[[bid,100]]}}
     db.execute('INSERT INTO frames(recv_ms,topic,market_id,payload) VALUES(?,?,?,?)',(ms-1,'predictOrderbook/1',1,zlib.compress(json.dumps(data).encode())))
   db.commit();db.close()
-  c=copy.deepcopy(DEFAULTS);c.update(database=str(path),output=str(Path(tmp)/'out'),latency_ms=0,coverage_mode='strict')
+  c=copy.deepcopy(DEFAULTS);c.update(database=str(path),output=str(Path(tmp)/'out'),latency_ms=0,coverage_mode='strict',_cache_path=str(Path(tmp)/'test_cache.sqlite'),_cache_min_age_seconds=0)
   p=c['profiles'][4];p.update(name='test',entry_start=10,entry_end=15,lookback=5,min_speed=1,min_impulse=5,min_distance=5,max_entry_ask=.8,tp=.2)
-  c['profiles']=[p];summaries,out=run_backtest(c)
+  c['profiles']=[p];c.update(_range_start_ms=1000000,_range_end_ms=1300000)
+  summaries,out=run_backtest(c)
   assert summaries[0]['closed_rounds']==1 and summaries[0]['known_net_profit']>.2
   assert (out/'summary.csv').exists()
   # Missing future samples must not be treated as an executable book.
@@ -1214,7 +1500,7 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
   assert h.fee(1,0) is None # no future fee rate
   assert complete_round(h,r)['complete']
   saved=h.by_round[r['id']]
-  h.by_round[r['id']]=saved[1:]
+  h.by_round={r['id']:saved[1:]}
   skipped=complete_round(h,r)
   assert not skipped['complete'] and skipped['missing_seconds']==1
   h.by_round[r['id']]=saved
@@ -1248,14 +1534,188 @@ CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGE
   edit=sqlite3.connect(path);edit.execute("UPDATE samples SET target_price=100 WHERE ts=1000");edit.execute("DELETE FROM samples WHERE round_id='synthetic' AND ts=1100");edit.commit();edit.close()
   ro=sqlite3.connect(path);ro.row_factory=sqlite3.Row;h=History(ro,window);r=dict(ro.execute('SELECT * FROM rounds').fetchone());h.load_round(r)
   imputed=complete_round(h,r)
+  columns,meta=prepare_history(ro,window,MAX_IMPUTED_SAMPLE_SECONDS,lambda:None,lambda message:None)
+  with share_columns(columns,lambda:None) as descriptor:
+   mapped=attach_columns(descriptor)
+   assert all(column.readonly for column in mapped.values())
+   assert 'ref_available_ms' in mapped and 'spot_available_ms' in mapped
+   shared=History(ro,window,(mapped,meta));shared.load_round(r)
+   assert shared.ref_available_ms is not None and shared.spot_available_ms is not None
+   assert shared.by_round[r['id']]==h.by_round[r['id']]
+   assert complete_round(shared,r)==imputed
+   del shared,mapped
   assert imputed['window_complete'] and imputed['imputed_seconds']==1 and imputed['recorded_seconds']==299
   assert ro.execute("SELECT COUNT(*) FROM samples WHERE round_id='synthetic'").fetchone()[0]==299
   ro.close()
+ # Verify slippage_limit_cancelled and no same-round retry when allow_reentry is False.
+ with tempfile.TemporaryDirectory() as tmp2:
+  p2=Path(tmp2)/'slip.sqlite';db2=sqlite3.connect(p2)
+  db2.executescript('''CREATE TABLE samples(ts REAL,sample_ms REAL,round_id TEXT,market_id REAL,target_price REAL,reference_price REAL,reference_event_ms REAL,reference_recv_ms REAL,book_connected REAL);
+CREATE TABLE rounds(id TEXT,start REAL,end REAL,market_id INTEGER,target REAL,final REAL,provider TEXT,yes_name TEXT,raw TEXT);
+CREATE TABLE frames(id INTEGER PRIMARY KEY,recv_ms INTEGER,topic TEXT,market_id INTEGER,payload BLOB);
+CREATE TABLE stream_events(id INTEGER PRIMARY KEY,recv_ms INTEGER,stream TEXT,connected INTEGER);
+CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGER,fee_bps REAL);''')
+  raw2=json.dumps({'markets':[{'id':1,'decimalPrecision':3}]})
+  db2.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?,?)',('slip',1000,1300,1,100,150,'CHAINLINK','Up',raw2))
+  db2.execute("INSERT INTO stream_events VALUES(1,1,'prediction',1)")
+  db2.execute('INSERT INTO fee_history VALUES(1,1,1,0)')
+  for t in range(980,1300):
+   ms=t*1000+10;price=100+(t-1000)*2
+   db2.execute('INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?)',(t,ms,'slip' if t>=1000 else 'previous',1,100,price,t*1000,t*1000,1))
+   if t>=1000:
+    ask=0.50 if t<1011 else 0.60
+    data={'data':{'marketId':1,'asks':[[ask,100]],'bids':[[0.49,100]]}}
+    db2.execute('INSERT INTO frames(recv_ms,topic,market_id,payload) VALUES(?,?,?,?)',(ms-1,'predictOrderbook/1',1,zlib.compress(json.dumps(data).encode())))
+  db2.commit();db2.close()
+  c2=copy.deepcopy(DEFAULTS);c2.update(database=str(p2),output=str(Path(tmp2)/'out'),latency_ms=1000,slippage_bps=100,coverage_mode='strict')
+  pr2=copy.deepcopy(c2['profiles'][4]);pr2.update(name='slip_test',entry_start=10,entry_end=15,lookback=5,min_speed=1,min_impulse=5,min_distance=5,max_entry_ask=.8,tp=.2,allow_reentry=False)
+  c2['profiles']=[pr2];c2.update(_range_start_ms=1000000,_range_end_ms=1300000)
+  ro2=sqlite3.connect(p2);ro2.row_factory=sqlite3.Row;h2=History(ro2,c2);r2=dict(ro2.execute('SELECT * FROM rounds').fetchone());h2.load_round(r2)
+  res2=simulate_round(h2,r2,pr2,c2,100.0)
+  assert res2['status']=='no_entry' and res2['reason']=='slippage_limit_cancelled'
+  ro2.close()
+ # Verify sidecar round cache equivalence: uncached vs cold cache vs warm cache.
+ with tempfile.TemporaryDirectory() as tmp3:
+  p3=Path(tmp3)/'cache_eq.sqlite';db3=sqlite3.connect(p3)
+  db3.executescript('''CREATE TABLE samples(ts REAL,sample_ms REAL,round_id TEXT,market_id REAL,target_price REAL,reference_price REAL,reference_event_ms REAL,reference_recv_ms REAL,book_connected REAL);
+CREATE TABLE rounds(id TEXT,start REAL,end REAL,market_id INTEGER,target REAL,final REAL,provider TEXT,yes_name TEXT,raw TEXT);
+CREATE TABLE frames(id INTEGER PRIMARY KEY,recv_ms INTEGER,topic TEXT,market_id INTEGER,payload BLOB);
+CREATE TABLE stream_events(id INTEGER PRIMARY KEY,recv_ms INTEGER,stream TEXT,connected INTEGER);
+CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGER,fee_bps REAL);''')
+  db3.execute("INSERT INTO stream_events VALUES(1,1,'prediction',1)")
+  rounds_spec=[('r_up',1000,1300,10,100.0,150.0,'Up'),('r_dn',1300,1600,11,150.0,120.0,'Down')]
+  for rid,st,en,mid,tgt,fin,yn in rounds_spec:
+   raw3=json.dumps({'markets':[{'id':mid,'decimalPrecision':3}]})
+   db3.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?,?)',(rid,st,en,mid,tgt,fin,'CHAINLINK',yn,raw3))
+   db3.execute('INSERT INTO fee_history VALUES(?,?,?,?)',(mid,1,mid,150))
+  for t in range(980,1600):
+   ms=t*1000+10;price=100.0+(t-1000)*0.5 if t<1300 else 150.0-(t-1300)*0.5
+   rid='previous' if t<1000 else ('r_up' if t<1300 else 'r_dn')
+   mid=10 if t<1300 else 11
+   tgt=100.0 if t<1300 else 150.0
+   db3.execute('INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?)',(t,ms,rid,mid,tgt,price,t*1000,t*1000,1))
+   if t>=1000:
+    if t==1005:
+     asks=[[0.52,20.0],[0.50,1.0],[0.51,50.0]];bids=[[0.48,1.0],[0.49,0.5],[1.0,2.0]]
+    elif t<1025 or (1300<=t<1325):
+     asks=[[0.53,100.0],[0.51,1.0],[0.52,50.0]];bids=[[0.49,1.0],[0.48,50.0],[0.50,0.5]]
+    else:
+     asks=[[0.62,100.0],[0.61,50.0]];bids=[[0.60,100.0],[0.59,100.0]]
+    data={'data':{'marketId':mid,'orderCount':t%10,'asks':asks,'bids':bids}}
+    db3.execute('INSERT INTO frames(recv_ms,topic,market_id,payload) VALUES(?,?,?,?)',(ms-1,'predictOrderbook/'+str(mid),mid,zlib.compress(json.dumps(data).encode())))
+    if t in (1002,1003):
+     st_val='MATCHING_NOT_ENABLED' if t==1002 else 'OPEN'
+     db3.execute('INSERT INTO frames(recv_ms,topic,market_id,payload) VALUES(?,?,?,?)',(ms-2,'predictTradingStatus/'+str(mid),mid,zlib.compress(json.dumps({'data':{'tradingStatus':st_val}}).encode())))
+  db3.commit();db3.close()
+  cache_eq_path=str(Path(tmp3)/'sidecar_cache.sqlite')
+  peq=copy.deepcopy(DEFAULTS['profiles'][4]);peq.update(name='eq_test',entry_start=10,entry_end=20,lookback=5,trend_lookback=10,min_speed=0.1,min_impulse=1,min_distance=1,max_entry_ask=.8,tp=.15,stake=3.0)
+  STRATEGY_SIGNALS['eq_test']=lambda ctx:(ctx['book'].order_flow_imbalance('up',10),ctx['book'].snapshots(5),'up')[2]
+  try:
+   ceq_base=copy.deepcopy(DEFAULTS);ceq_base.update(database=str(p3),output=str(Path(tmp3)/'out_uncached'),_isolated_report_root=str(Path(tmp3)/'rep_u'),latency_ms=0,coverage_mode='window',profiles=[peq],_range_start_ms=1000000,_range_end_ms=1600000,_disable_round_cache=True)
+   sum_u,out_u=run_backtest(ceq_base)
+   assert sum_u[0]['closed_rounds']>=1 and (out_u/'traces'/'eq_test.json').is_file()
+   ceq_cold=copy.deepcopy(ceq_base);ceq_cold.update(output=str(Path(tmp3)/'out_cold'),_isolated_report_root=str(Path(tmp3)/'rep_c'),_disable_round_cache=False,_cache_path=cache_eq_path,_cache_min_age_seconds=0)
+   sum_c,out_c=run_backtest(ceq_cold)
+   ceq_warm=copy.deepcopy(ceq_base);ceq_warm.update(output=str(Path(tmp3)/'out_warm'),_isolated_report_root=str(Path(tmp3)/'rep_w'),_disable_round_cache=False,_cache_path=cache_eq_path,_cache_min_age_seconds=0)
+   sum_w,out_w=run_backtest(ceq_warm)
+   for fn in ('summary.csv','trades.csv','round_coverage.csv'):
+    assert (out_u/fn).read_text(encoding='utf-8-sig')==(out_c/fn).read_text(encoding='utf-8-sig'),fn+' cold mismatch'
+    assert (out_u/fn).read_text(encoding='utf-8-sig')==(out_w/fn).read_text(encoding='utf-8-sig'),fn+' warm mismatch'
+   assert (out_u/'traces'/'eq_test.json').read_text(encoding='utf-8')==(out_c/'traces'/'eq_test.json').read_text(encoding='utf-8')
+   assert (out_u/'traces'/'eq_test.json').read_text(encoding='utf-8')==(out_w/'traces'/'eq_test.json').read_text(encoding='utf-8')
+   ro3=sqlite3.connect(p3);ro3.row_factory=sqlite3.Row
+   cdb=open_cache_ro(cache_eq_path)
+   h_u=History(ro3,ceq_base);h_c=History(ro3,ceq_cold,cache_db=cdb,cache_db_key=db_key_for(p3),cached_round_ids={'r_up','r_dn'})
+   for r3 in ro3.execute('SELECT * FROM rounds ORDER BY start').fetchall():
+    r3=dict(r3);r3['_precision']=3;r3['_speed_bump_ms']=0
+    h_u.load_round(r3);h_c.load_round(r3)
+    for probe_ms in (int(r3['start']*1000+5010),int(r3['start']*1000+10500),int(r3['start']*1000+15500)):
+     bu,_=h_u.book(probe_ms);bc,_=h_c.book(probe_ms)
+     assert h_u.market_features_for(bu)==h_c.market_features_for(bc)
+     assert abs(h_u.book_view(probe_ms).order_flow_imbalance('up',10)-h_c.book_view(probe_ms).order_flow_imbalance('up',10))<1e-12
+     assert h_u.levels(bu,'up',True)==h_c.levels(bc,'up',True)
+     assert h_u.levels(bu,'down',False)==h_c.levels(bc,'down',False)
+   cdb.close();ro3.close()
+  finally:
+   STRATEGY_SIGNALS.pop('eq_test',None)
+ # Verify strategy-level incremental checkpoint resume, single-latest retention, and invalidation.
+ with tempfile.TemporaryDirectory() as tmp4:
+  p4=Path(tmp4)/'inc_ckpt.sqlite';db4=sqlite3.connect(p4)
+  db4.executescript('''CREATE TABLE samples(ts REAL,sample_ms REAL,round_id TEXT,market_id REAL,target_price REAL,reference_price REAL,reference_event_ms REAL,reference_recv_ms REAL,book_connected REAL);
+CREATE TABLE rounds(id TEXT,start REAL,end REAL,market_id INTEGER,target REAL,final REAL,provider TEXT,yes_name TEXT,raw TEXT);
+CREATE TABLE frames(id INTEGER PRIMARY KEY,recv_ms INTEGER,topic TEXT,market_id INTEGER,payload BLOB);
+CREATE TABLE stream_events(id INTEGER PRIMARY KEY,recv_ms INTEGER,stream TEXT,connected INTEGER);
+CREATE TABLE fee_history(id INTEGER PRIMARY KEY,recv_ms INTEGER,market_id INTEGER,fee_bps REAL);''')
+  db4.execute("INSERT INTO stream_events VALUES(1,1,'prediction',1)")
+  for idx in range(4):
+   st=1000+idx*300;en=st+300;mid=20+idx;rid=f'r{idx+1}'
+   db4.execute('INSERT INTO rounds VALUES(?,?,?,?,?,?,?,?,?)',(rid,st,en,mid,100.0,150.0,'CHAINLINK','Up',json.dumps({'markets':[{'id':mid,'decimalPrecision':3}]})))
+   db4.execute('INSERT INTO fee_history VALUES(?,?,?,?)',(mid,1,mid,100))
+  for t in range(980,2200):
+   ms=t*1000+10;idx=(t-1000)//300 if t>=1000 else -1
+   rid='previous' if idx<0 else f'r{idx+1}';mid=20 if idx<0 else 20+idx
+   price=100.0+(t-(1000+max(0,idx)*300))*0.5
+   db4.execute('INSERT INTO samples VALUES(?,?,?,?,?,?,?,?,?)',(t,ms,rid,mid,100.0,price,t*1000,t*1000,1))
+   if t>=1000:
+    loc=t-(1000+idx*300)
+    asks=[[0.51,100.0]] if loc<25 else [[0.62,100.0]]
+    bids=[[0.50,100.0]] if loc<25 else [[0.60,100.0]]
+    db4.execute('INSERT INTO frames(recv_ms,topic,market_id,payload) VALUES(?,?,?,?)',(ms-1,'predictOrderbook/'+str(mid),mid,zlib.compress(json.dumps({'data':{'marketId':mid,'orderCount':1,'asks':asks,'bids':bids}}).encode())))
+  db4.commit();db4.close()
+  cache4=str(Path(tmp4)/'inc_cache.sqlite')
+  def _make_prof(nm,stake):
+   pr=copy.deepcopy(DEFAULTS['profiles'][4])
+   pr.update(name=nm,entry_start=10,entry_end=20,lookback=5,trend_lookback=10,min_speed=0.1,min_impulse=1,min_distance=1,max_entry_ask=.8,tp=.15,stake=stake)
+   return pr
+  s_keep=_make_prof('inc_keep',2.0);s_old=_make_prof('inc_old',2.5);s_new=_make_prof('inc_new',3.0)
+  def _sig_session(ctx):
+   sess=ctx['state']['session'];rid=ctx['round']['id']
+   if sess.get('_last_r')!=rid:
+    sess['_last_r']=rid;sess['seen']=sess.get('seen',0)+1
+   return 'up' if sess['seen']%2==1 else 'down'
+  STRATEGY_SIGNALS['inc_keep']=_sig_session
+  STRATEGY_SIGNALS['inc_old']=lambda ctx:'up'
+  STRATEGY_SIGNALS['inc_new']=lambda ctx:'up'
+  try:
+   # Run 1: r1..r2 with [inc_keep, inc_old]
+   c4_1=copy.deepcopy(DEFAULTS);c4_1.update(database=str(p4),_isolated_report_root=str(Path(tmp4)/'rep1'),latency_ms=0,coverage_mode='strict',profiles=[s_keep,s_old],_range_start_ms=1000000,_range_end_ms=1600000,_cache_path=cache4,_cache_min_age_seconds=0)
+   run_backtest(c4_1)
+   # Run 2: r1..r4 with [inc_keep, inc_new] -> inc_keep resumes from prefix_len=2
+   c4_2=copy.deepcopy(DEFAULTS);c4_2.update(database=str(p4),_isolated_report_root=str(Path(tmp4)/'rep2'),latency_ms=0,coverage_mode='strict',profiles=[s_keep,s_new],_range_start_ms=1000000,_range_end_ms=2200000,_cache_path=cache4,_cache_min_age_seconds=0)
+   _,out_r2=run_backtest(c4_2)
+   # Run 3: r1..r4 from scratch (cache disabled)
+   c4_3=copy.deepcopy(c4_2);c4_3.update(_isolated_report_root=str(Path(tmp4)/'rep3'),_disable_round_cache=True)
+   _,out_r3=run_backtest(c4_3)
+   # Run 4: 100% cache hit re-run of Run 2
+   c4_4=copy.deepcopy(c4_2);c4_4.update(_isolated_report_root=str(Path(tmp4)/'rep4'))
+   hit_msgs=[]
+   _,out_r4=run_backtest(c4_4,progress=hit_msgs.append)
+   assert any('命中策略缓存：全部 2 个策略已完成' in m for m in hit_msgs)
+   for fn in ('summary.csv','trades.csv','round_coverage.csv'):
+    assert (out_r2/fn).read_text(encoding='utf-8-sig')==(out_r3/fn).read_text(encoding='utf-8-sig'),fn+' inc mismatch'
+    assert (out_r2/fn).read_text(encoding='utf-8-sig')==(out_r4/fn).read_text(encoding='utf-8-sig'),fn+' hit mismatch'
+   for nm in ('inc_keep','inc_new'):
+    assert (out_r2/'traces'/(nm+'.json')).read_text(encoding='utf-8')==(out_r3/'traces'/(nm+'.json')).read_text(encoding='utf-8')
+    assert (out_r2/'traces'/(nm+'.json')).read_text(encoding='utf-8')==(out_r4/'traces'/(nm+'.json')).read_text(encoding='utf-8')
+   # Verify single-latest retention: strictly 1 row per strategy!
+   ck_conn=sqlite3.connect(cache4)
+   assert ck_conn.execute("SELECT COUNT(*), MAX(prefix_len) FROM strategy_checkpoints WHERE strategy_name='inc_keep'").fetchone()==(1,4)
+   ck_conn.close()
+   # Run 5: changing slippage_bps invalidates and overwrites in-place (still 1 row!)
+   c4_5=copy.deepcopy(c4_2);c4_5.update(_isolated_report_root=str(Path(tmp4)/'rep5'),slippage_bps=500)
+   inv_msgs=[]
+   _,out_r5=run_backtest(c4_5,progress=inv_msgs.append)
+   assert not any('命中策略缓存' in m for m in inv_msgs)
+   ck_conn=sqlite3.connect(cache4)
+   assert ck_conn.execute("SELECT COUNT(*), MAX(prefix_len) FROM strategy_checkpoints WHERE strategy_name='inc_keep'").fetchone()==(1,4)
+   ck_conn.close()
+  finally:
+   for k in ('inc_keep','inc_old','inc_new'):STRATEGY_SIGNALS.pop(k,None)
  print('PASS: multi-level fees/depth, no future signal, end-to-end take-profit, missing/outside-round safeguards. Synthetic only.')
 
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--tp');p.add_argument('--stop-loss');p.add_argument('--serial',action='store_true');p.add_argument('--workers',type=int,default=0);p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--headless',action='store_true');p.add_argument('--db');p.add_argument('--output');p.add_argument('--day');p.add_argument('--selftest',action='store_true');p.add_argument('--real-package-selftest-output');a=p.parse_args()
  if a.real_package_selftest_output:
   result={'ok':False}
   try:
@@ -1281,12 +1741,6 @@ def main():
  if a.db:c['database']=a.db
  if a.output:c['output']=a.output
  if a.day:c['day']=a.day
- if a.serial:c['parallel_backtest']=False
- if a.workers>0:c['parallel_workers']=a.workers
- if a.tp is not None:c['tp_override']=parse_optional_positive_float(a.tp,'自定义止盈')
- if a.stop_loss is not None:c['stop_loss_override']=parse_optional_positive_float(a.stop_loss,'自定义止损')
- if c.get('tp_override') is not None or c.get('stop_loss_override') is not None:
-  c['profiles']=[apply_manual_tp_sl(prof,c.get('tp_override'),c.get('stop_loss_override')) for prof in c['profiles']]
  sums,out=run_backtest(c,print)
  for r in sums:print(r['strategy'],'已知净收益=',round(r['known_net_profit'],4) if r['known_net_profit'] is not None else '未回测','有效局=',r['closed_rounds'],'不确定局=',r['uncertain_rounds'])
  print('结果文件夹:',out)
@@ -1354,12 +1808,7 @@ class DesktopApp:
   self.tk,self.ttk,self.root=tk,ttk,root;root.title('BTC 五分钟历史模拟盘');root.geometry('1280x900');root.minsize(1050,720)
   self.settings=load_config();self.dataset=None;self.start=self.end=0;self.cache={};self.busy=False;self.events=queue.Queue();self.drag=None;self.drop_refs=None;self.backtest_selection={};self.strategy_selector_window=None;self.strategy_selector_body=None
   self.backtest_generation=0;self.backtest_cancel_event=None;self.backtest_pause_event=None;self.backtest_restart_job=None;self.restart_after_dataset_load=False
-  saved_folder=str(self.settings.get('strategy_folder','') or '').strip()
-  if not saved_folder or not Path(saved_folder).expanduser().is_dir():
-   saved_folder=default_strategy_folder()
-  self.strategy_folder=tk.StringVar(value=saved_folder)
-  self.tp_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('tp_override')))
-  self.sl_override_var=tk.StringVar(value=self._fmt_opt(self.settings.get('stop_loss_override')))
+  self.strategy_folder=tk.StringVar(value=self.settings.get('strategy_folder',''))
   self.backtest_range_start=tk.StringVar(value=self.settings.get('backtest_range_start',''))
   self.backtest_range_end=tk.StringVar(value=self.settings.get('backtest_range_end',''))
   self.bt_start_date=tk.StringVar();self.bt_start_hour=tk.StringVar();self.bt_start_minute=tk.StringVar()
@@ -1452,23 +1901,14 @@ class DesktopApp:
   # Card 2: Strategy & Backtest Controls
   card2_wrap=tk.Frame(outer,bg=BG_CARD,highlightthickness=1,highlightbackground=BORDER_SUB,padx=8,pady=4);card2_wrap.pack(fill='x',pady=(0,4))
   strategies=ttk.Frame(card2_wrap,style='Card.TFrame');strategies.pack(fill='x',pady=(0,3))
-  self.strategy_select_button=ttk.Button(strategies,text='选择策略',command=self.open_strategy_selector,width=40);self.strategy_select_button.pack(side='left',padx=(0,6))
+  self.strategy_select_button=ttk.Button(strategies,text='选择策略',command=self.open_strategy_selector,width=16);self.strategy_select_button.pack(side='left',padx=(0,6))
   self.rebuild_backtest_selector(self.settings['profiles'],initial=True)
-  ttk.Button(strategies,text='全选策略',command=lambda:self.set_all_backtest_strategies(True)).pack(side='left',padx=3)
   ttk.Button(strategies,text='▶ 回测所选策略',style='Accent.TButton',command=self.backtest).pack(side='left',padx=6)
   self.pause_backtest_button=ttk.Button(strategies,text='暂停回测',command=self.toggle_backtest_pause,state='disabled');self.pause_backtest_button.pack(side='left',padx=3)
-  ttk.Button(strategies,text='收益 / 排名',command=lambda:self.notebook.select(self.live_rank_tab)).pack(side='left',padx=3)
   ttk.Button(strategies,text='说明',command=self.help).pack(side='right')
   folder_bar=ttk.Frame(card2_wrap,style='Card.TFrame');folder_bar.pack(fill='x')
   ttk.Label(folder_bar,text='策略目录',style='Muted.TLabel').pack(side='left');ttk.Label(folder_bar,textvariable=self.strategy_folder,style='Card.TLabel').pack(side='left',padx=8)
   ttk.Button(folder_bar,text='选择文件夹',command=self.choose_strategy_folder).pack(side='left',padx=4);ttk.Button(folder_bar,text='重新读取策略文件',command=self.reload_strategies).pack(side='left',padx=2)
-  tpsl_bar=ttk.Frame(card2_wrap,style='Card.TFrame');tpsl_bar.pack(fill='x',pady=(6,0))
-  ttk.Label(tpsl_bar,text='自定义止盈(U)',style='Muted.TLabel').pack(side='left')
-  self.tp_override_entry=ttk.Entry(tpsl_bar,textvariable=self.tp_override_var,width=8);self.tp_override_entry.pack(side='left',padx=(6,12))
-  ttk.Label(tpsl_bar,text='自定义止损(U)',style='Muted.TLabel').pack(side='left')
-  self.sl_override_entry=ttk.Entry(tpsl_bar,textvariable=self.sl_override_var,width=8);self.sl_override_entry.pack(side='left',padx=(6,10))
-  ttk.Button(tpsl_bar,text='清空默认',command=lambda:(self.tp_override_var.set(''),self.sl_override_var.set(''))).pack(side='left',padx=2)
-  ttk.Label(tpsl_bar,text='留空 = 沿用策略默认（按整仓手续费后净利润计）',style='Muted.TLabel').pack(side='left',padx=8)
 
   def compact_controls(parent):
    for widget in parent.winfo_children():
@@ -1500,7 +1940,6 @@ class DesktopApp:
   self.chart_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
   for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#7c3aed'),('◆ 结算','#64748b')]:
    tk.Label(self.chart_controls,text=text,bg='#edf2f7',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,12))
-  self.trade_strategy_box=self.chart_strategy_box
   self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Motion>',self.hover);self.canvas.bind('<MouseWheel>',self.wheel)
   self.canvas.bind('<Button-4>',lambda e:self.linux_wheel(e,1));self.canvas.bind('<Button-5>',lambda e:self.linux_wheel(e,-1))
   self.canvas.bind('<ButtonPress-1>',self.drag_start);self.canvas.bind('<B1-Motion>',self.drag_move);self.canvas.bind('<ButtonRelease-1>',self.drag_end)
@@ -1508,32 +1947,32 @@ class DesktopApp:
   from live_simulator import LiveSimulationPanel
   self.live_panel=LiveSimulationPanel(self.live_host,tk,ttk,dict(
    profiles=lambda:self.settings['profiles'],reload=lambda:self.reload_strategies(quiet=False),runtime=self.live_runtime,
+   get_selection=lambda:self.settings.get('live_selected',[]),save_selection=self.save_live_selection,
    history_db=lambda:self.dataset['path'] if self.dataset and self.dataset.get('kind')=='sqlite' else self.settings.get('database',''),
-   config_paths=lambda:[ROOT/'config.py',ROOT/'BTC'/'config.py',Path.cwd()/'config.py',ROOT.parent/'config.py',ROOT.parent/'btc_recorder_v2'/'config.py'],
+   config_paths=lambda:[ROOT/'config.py',Path.cwd()/'config.py',ROOT/'btc_recorder_v2'/'config.py',ROOT.parent/'config.py',ROOT.parent/'btc_recorder_v2'/'config.py'],
    risk_path=lambda:USER_DIR/'live_daily_risk.json',report_path=lambda:USER_DIR/'live_last_report.json'))
   from real_trader import RealTradingPanel
   self.real_panel=RealTradingPanel(self.real_host,tk,ttk,dict(
    profiles=lambda:self.settings['profiles'],runtime=self.live_runtime,
    history_db=lambda:self.dataset['path'] if self.dataset and self.dataset.get('kind')=='sqlite' else self.settings.get('database',''),
-   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:default_data_root()/'真实盘账本'/'real_trading.sqlite',
-   log_dir=lambda:default_data_root()/'真实交易日志'))
+   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:Path(r'E:\预测数据\真实盘账本\real_trading.sqlite'),
+   log_dir=lambda:Path(r'E:\预测数据\真实交易日志')))
   self.show_mode('history')
   self.install_drop();root.after(100,self.poll);root.after(150,lambda:self.reload_strategies(quiet=True))
   root.after(250,self.load_default_database)
   root.protocol('WM_DELETE_WINDOW',self.close)
 
  def show_mode(self,mode):
+  self.current_mode=mode
   self.history_host.pack_forget();self.live_host.pack_forget();self.real_host.pack_forget()
   inactive='#1e293b';inactive_fg='#94a3b8'
   if mode=='real':
    self.real_host.pack(fill='both',expand=True);self.root.title('BTC 五分钟真实交易盘 · API v3')
    self.real_mode_button.configure(bg='#e11d48',fg='white');self.live_mode_button.configure(bg=inactive,fg=inactive_fg);self.history_mode_button.configure(bg=inactive,fg=inactive_fg)
-   if not self.busy:self.reload_strategies(quiet=True)
    if hasattr(self,'real_panel'):self.real_panel.refresh_profiles()
   elif mode=='live':
    self.live_host.pack(fill='both',expand=True);self.root.title('BTC 五分钟实时模拟盘 · API v3')
    self.live_mode_button.configure(bg='#0284c7',fg='white');self.history_mode_button.configure(bg=inactive,fg=inactive_fg);self.real_mode_button.configure(bg=inactive,fg=inactive_fg)
-   if not self.busy:self.reload_strategies(quiet=True)
    if hasattr(self,'live_panel'):self.live_panel.refresh_profiles()
   else:
    self.history_host.pack(fill='both',expand=True);self.root.title('BTC 五分钟历史模拟盘 · API v3')
@@ -1546,7 +1985,7 @@ class DesktopApp:
 
  def help(self):
   from tkinter import messagebox
-  messagebox.showinfo('使用说明','1. 点击“打开本地文件”读取任意SQLite/CSV。树莓派采集数据会通过可靠增量通道自动写入主机的 E:\\预测数据\\BTC五分钟_当前长期数据.sqlite，本软件只读取本地文件。\n2. 数据文件可以放在任何位置，也可直接拖入窗口。若窗口以管理员权限运行，普通资源管理器可能不能向其拖放。\n3. 行情显示支持全部时间、单日和单局五分钟。全部时间与单日模式可用滚轮围绕鼠标缩放、按住左键拖动平移；双击行情进入对应一局。\n4. 图一：参考价绿、现货灰、目标线黄虚线；图二：涨绿跌红，买入实线、卖出虚线。曲线顶部切换查看策略，买卖与结算标记显示在BTC价格图上。\n5. 点击顶部“策略”按钮打开常驻选择窗口，可连续勾选多个策略；最后点击的策略用于当前查看，回测只运行勾选项目。窗口内和顶部都可一键全选。\n6. 内部统一采用300秒采样覆盖、目标价和最终价齐全的局；缺失时刻禁止交易，不倒填当时未知的目标价。\n7. 数据断线不填造；不确定局单列，不算成盈利。CSV缺少完整盘口，只能看曲线。\n\n'+HELP)
+  messagebox.showinfo('使用说明','1. 点击“打开本地文件”读取任意SQLite/CSV。树莓派采集数据会通过可靠增量通道自动写入主机的 E:\\预测数据\\BTC五分钟_当前长期数据.sqlite，本软件只读取本地文件。\n2. 数据文件可以放在任何位置，也可直接拖入窗口。若窗口以管理员权限运行，普通资源管理器可能不能向其拖放。\n3. 行情显示支持全部时间、单日和单局五分钟。全部时间与单日模式可用滚轮围绕鼠标缩放、按住左键拖动平移；双击行情进入对应一局。\n4. 图一：参考价绿、现货灰、目标线黄虚线；图二：涨绿跌红，买入实线、卖出虚线。曲线顶部切换查看策略，买卖和结算标记显示在BTC价格图上。\n5. 点击顶部“策略”按钮打开常驻选择窗口，可连续勾选多个策略；最后点击的策略用于当前查看，回测只运行勾选项目。窗口内可按字母和类型筛选，支持全选当前、取消当前和清空全部。\n6. 内部统一采用300秒采样覆盖、目标价和最终价齐全的局；缺失时刻禁止交易，不倒填当时未知的目标价。\n7. 数据断线不填造；不确定局单列，不算成盈利。CSV缺少完整盘口，只能看曲线。\n\n'+HELP)
 
  def backtest_active(self):
   return self.backtest_cancel_event is not None
@@ -1556,7 +1995,7 @@ class DesktopApp:
   self.backtest_cancel_event.set();self.backtest_pause_event.clear();self.backtest_generation+=1
   self.backtest_cancel_event=self.backtest_pause_event=None;self.busy=False
   self.pause_backtest_button.configure(state='disabled',text='暂停回测')
-  self.status.set('已停止当前回测：'+reason+'；将按最新条件从头计算。')
+  self.set_progress('idle','已停止当前回测：'+reason+'；将按最新条件从头计算。')
   return True
 
  def schedule_backtest_restart(self,delay=350):
@@ -1615,7 +2054,7 @@ class DesktopApp:
   self.busy=True;self.set_progress('indeterminate','正在读取/刷新数据文件和时间范围…')
   def worker():
    try:self.events.put(('loaded',read_dataset(path)))
-   except Exception as e:self.events.put(('error',_fmt_err(e)))
+   except Exception as e:self.events.put(('error',str(e)))
   threading.Thread(target=worker,daemon=True).start()
 
  def poll(self):
@@ -1832,23 +2271,7 @@ class DesktopApp:
   starts=self.backtest_start_values;ends=self.backtest_end_values
   self.set_boundary_selection('start',starts[0] if starts else '');self.set_boundary_selection('end',ends[-1] if ends else '');self.apply_backtest_range()
 
- @staticmethod
- def _fmt_opt(val):
-  return '' if val is None else ('%g'%float(val))
-
- def key(self,p):
-  base=dict(p);base.pop('_manual_tp',None);base.pop('_manual_stop_loss',None)
-  if self.settings.get('tp_override') is not None:base['tp']=float(self.settings['tp_override'])
-  if self.settings.get('stop_loss_override') is not None:base['stop_loss']=float(self.settings['stop_loss_override'])
-  return (self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(base,sort_keys=True))
-
- def _result_matches(self,name,result):
-  if not result:return False
-  cur_db=self.dataset['path'] if self.dataset else ''
-  if result.get('dataset_path') and cur_db and result.get('dataset_path')!=cur_db:return False
-  p=next((p for p in self.settings['profiles'] if p['name']==name),None)
-  if p is None:p=result.get('profile')
-  return bool(p and result.get('key')==self.key(p)) or bool(result.get('dataset_path')==cur_db and cur_db)
+ def key(self,p):return (DATA_QUALITY_REVISION,self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(p,sort_keys=True))
 
  def coverage_rows(self,result):
   path=result['output']/'round_coverage.csv';key=str(path)
@@ -1863,7 +2286,8 @@ class DesktopApp:
   if not hasattr(self,'summary_period_box'):return
   dates=set()
   for name,result in self.cache.items():
-   if not self._result_matches(name,result):continue
+   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
+   if not profile or result['key']!=self.key(profile):continue
    dates.update(r.get('start','')[:10] for r in self.coverage_rows(result) if len(r.get('start',''))>=10)
   values=['全部']+sorted(dates)
   self.summary_period_box['values']=values
@@ -1876,9 +2300,8 @@ class DesktopApp:
   from tkinter import filedialog,messagebox
   valid=[]
   for name,result in self.cache.items():
-   if not self._result_matches(name,result):continue
-   profile=next((p for p in self.settings['profiles'] if p['name']==name),None) or result.get('profile')
-   if profile:valid.append((name,profile,result))
+   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
+   if profile and result['key']==self.key(profile):valid.append((name,profile,result))
   if not valid:
    messagebox.showinfo('没有可导出的结果','请先完成一次回测。');return
   desktop=Path.home()/'Desktop'
@@ -1912,11 +2335,11 @@ class DesktopApp:
    try:
     write_backtest_export(destination,output_dirs,strategy_files,summary_rows,manifest)
     self.events.put(('export_done',str(destination)))
-   except Exception as error:self.events.put(('export_error',_fmt_err(error)))
+   except Exception as error:self.events.put(('export_error',str(error)))
   threading.Thread(target=worker,daemon=True).start()
 
- def summary_for_result(self,result):
-  day=self.summary_period.get() if hasattr(self,'summary_period') else '全部'
+ def summary_for_result(self,result,day=None):
+  if day is None:day=self.summary_period.get() if hasattr(self,'summary_period') else '全部'
   if not day or day=='全部':return result['summary']
   coverage=[r for r in self.coverage_rows(result) if r.get('start','')[:10]==day]
   trades=[t for t in result['trades'] if t.get('start','')[:10]==day]
@@ -1941,7 +2364,7 @@ class DesktopApp:
   complete=sum(str(r.get('complete','')).lower() in ('true','1') for r in coverage)
   strict=sum(str(r.get('strict_complete','')).lower() in ('true','1') for r in coverage)
   window=sum(str(r.get('window_complete','')).lower() in ('true','1') for r in coverage)
-  return dict(result['summary'],risk_status=risk_status,liquidation_day=day,
+  return dict(result['summary'],fees_usdt=sum(float(t.get('fees_usdt') or 0.) for t in trades) if all(t.get('fees_usdt') not in (None,'') for t in trades) else None,risk_status=risk_status,liquidation_day=day,
    liquidation_time=liquidation_time,liquidation_loss=liquidation_loss,
    strict_complete_rounds=strict,window_complete_rounds=window,
    eligible_complete_rounds=complete,excluded_incomplete_rounds=len(coverage)-complete,
@@ -1953,14 +2376,13 @@ class DesktopApp:
  def show_result(self):
   if hasattr(self,'strategy_select_button'):self.update_backtest_selection_label()
   self.update_summary_periods()
-  p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
-  result=self.cache.get(p['name']) if p else None
-  if result and self._result_matches(p['name'],result):
+  p=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get());result=self.cache.get(p['name'])
+  if result and result['key']==self.key(p):
    s=self.summary_for_result(result);money='未回测' if s['known_net_profit'] is None else '%.4f USDT'%s['known_net_profit']
    risk=('单日爆仓：%s，单日损失 %.4f USDT'%(s.get('liquidation_time',''),s.get('liquidation_loss') or 0)) if s.get('risk_status')=='单日爆仓' else '正常'
    period='全部日期' if self.summary_period.get()=='全部' else self.summary_period.get()
    self.metrics.set('%s｜严格完整 %s局 / 时间覆盖完整 %s局｜本规则纳入 %s局、排除 %s局｜净收益 %s｜有效平仓 %s局｜盈利 %s / 亏损 %s｜不确定 %s局｜风控 %s'%(period,s['strict_complete_rounds'],s['window_complete_rounds'],s['eligible_complete_rounds'],s['excluded_incomplete_rounds'],money,s['closed_rounds'],s['winning_rounds'],s['losing_rounds'],s['uncertain_rounds'],risk))
-  elif p:self.metrics.set(p['name']+'｜当前参数尚未回测全部完整局。图中可先查看价格与盘口报价。')
+  else:self.metrics.set(p['name']+'｜当前参数尚未回测全部完整局。图中可先查看价格与盘口报价。')
   self.draw()
   self.refresh_inapp()
 
@@ -1972,7 +2394,7 @@ class DesktopApp:
 
  def rebuild_backtest_selector(self,profiles,initial=False):
   names=[p['name'] for p in profiles]
-  if hasattr(self,'trade_strategy_box'):self.refresh_trade_strategy_box()
+  if hasattr(self,'chart_strategy_box'):self.chart_strategy_box['values']=names
   if initial:
    configured=self.settings.get('backtest_selected')
    selected=set(names if configured is None else configured)
@@ -1988,102 +2410,26 @@ class DesktopApp:
   if self.strategy_selector_window is not None and self.strategy_selector_window.winfo_exists():self.populate_strategy_selector()
 
  def open_strategy_selector(self):
-  if self.strategy_selector_window is not None and self.strategy_selector_window.winfo_exists():
-   self.strategy_selector_window.lift();self.strategy_selector_window.focus_force();return
-  self._sel_series_filter='全部系列'
-  self._sel_cat_filter='全部类型'
-  window=self.tk.Toplevel(self.root);self.strategy_selector_window=window
-  window.title('选择策略（按系列 / 按类型筛选勾选）');window.transient(self.root);window.geometry('640x640');window.minsize(540,480)
-  window.protocol('WM_DELETE_WINDOW',self.close_strategy_selector)
-  self.ttk.Label(window,text='先按系列或按类型筛选，再逐个勾选或“全选当前”；切换筛选条件会保留已勾选项。',padding=(12,10,12,4)).pack(fill='x')
-  self.selector_quick_frame=self.ttk.Frame(window,padding=(12,2,12,6));self.selector_quick_frame.pack(fill='x')
-  list_wrap=self.ttk.Frame(window,padding=(12,2,12,6));list_wrap.pack(fill='both',expand=True)
-  canvas=self.tk.Canvas(list_wrap,bg='#ffffff',highlightthickness=1,highlightbackground='#cbd5e1')
-  vbar=self.ttk.Scrollbar(list_wrap,orient='vertical',command=canvas.yview)
-  self.strategy_selector_body=self.ttk.Frame(canvas,padding=(8,6,8,6))
-  self.strategy_selector_body.bind('<Configure>',lambda _e:canvas.configure(scrollregion=canvas.bbox('all')))
-  cwin=canvas.create_window((0,0),window=self.strategy_selector_body,anchor='nw')
-  canvas.bind('<Configure>',lambda e:canvas.itemconfigure(cwin,width=e.width))
-  canvas.configure(yscrollcommand=vbar.set);canvas.pack(side='left',fill='both',expand=True);vbar.pack(side='right',fill='y')
-  def _wheel(e):canvas.yview_scroll(int(-1*(e.delta/120)),'units')
-  canvas.bind('<MouseWheel>',_wheel);self.strategy_selector_body.bind('<MouseWheel>',_wheel)
-  self._selector_wheel=_wheel;self._selector_canvas=canvas
-  buttons=self.ttk.Frame(window,padding=(12,4,12,12));buttons.pack(fill='x')
-  self.ttk.Button(buttons,text='全选当前',command=lambda:self.set_visible_backtest_strategies(True)).pack(side='left')
-  self.ttk.Button(buttons,text='取消当前',command=lambda:self.set_visible_backtest_strategies(False)).pack(side='left',padx=4)
-  self.ttk.Button(buttons,text='清空全部',command=lambda:self.set_all_backtest_strategies(False)).pack(side='left',padx=4)
-  self.selector_count_var=self.tk.StringVar(value='')
-  self.ttk.Label(buttons,textvariable=self.selector_count_var).pack(side='left',padx=10)
-  self.ttk.Button(buttons,text='完成',command=self.close_strategy_selector).pack(side='right')
-  self.populate_strategy_selector();window.update_idletasks()
-  x=self.root.winfo_rootx()+max(20,(self.root.winfo_width()-window.winfo_reqwidth())//2);y=self.root.winfo_rooty()+60
-  window.geometry('+%d+%d'%(x,y));window.focus_force()
+  selector=getattr(self,'strategy_selector',None)
+  if selector is not None and selector.exists():selector.lift();return
+  self.strategy_selector=StrategySelector(self.root,self.settings['profiles'],self.backtest_selection,
+   on_change=self.selector_changed,title='历史模拟 · 选择策略',on_close=self._selector_closed)
+  self.strategy_selector_window=self.strategy_selector.window
 
- def set_backtest_filter(self,series_filter=None,cat_filter=None):
-  if series_filter is not None:self._sel_series_filter=series_filter
-  if cat_filter is not None:self._sel_cat_filter=cat_filter
-  self.populate_strategy_selector()
-  if hasattr(self,'_selector_canvas') and self._selector_canvas is not None:
-   self._selector_canvas.yview_moveto(0)
+ def selector_changed(self,name=None):
+  if name:self.strategy_check_changed(name)
+  else:self.backtest_selection_changed()
 
- def visible_backtest_names(self):
-  profiles=self.settings.get('profiles',[])
-  s_f=getattr(self,'_sel_series_filter','全部系列')
-  c_f=getattr(self,'_sel_cat_filter','全部类型')
-  return [p['name'] for p in filter_profiles(profiles,s_f,c_f) if p['name'] in self.backtest_selection]
-
- def set_visible_backtest_strategies(self,value):
-  for name in self.visible_backtest_names():
-   self.backtest_selection[name].set(bool(value))
-  self.backtest_selection_changed()
+ def _selector_closed(self):
+  self.strategy_selector=None;self.strategy_selector_window=None;self.strategy_selector_body=None
 
  def populate_strategy_selector(self):
-  if self.strategy_selector_body is None:return
-  profiles=self.settings.get('profiles',[])
-  meta_by_name={p['name']:classify_strategy(p) for p in profiles}
-  s_f=getattr(self,'_sel_series_filter','全部系列')
-  c_f=getattr(self,'_sel_cat_filter','全部类型')
-  if hasattr(self,'selector_quick_frame') and self.selector_quick_frame is not None:
-   for child in self.selector_quick_frame.winfo_children():child.destroy()
-   row_series=self.ttk.Frame(self.selector_quick_frame);row_series.pack(fill='x',pady=(0,4))
-   self.ttk.Label(row_series,text='按系列：',width=8).pack(side='left')
-   self.ttk.Button(row_series,text='全部(%d)'%len(profiles),style='Accent.TButton' if s_f=='全部系列' else 'TButton',
-                   command=lambda:self.set_backtest_filter(series_filter='全部系列')).pack(side='left',padx=2)
-   for code in SERIES_ORDER:
-    cnt=sum(1 for p in profiles if meta_by_name[p['name']]['series_code']==code)
-    if cnt:
-     st='Accent.TButton' if s_f==SERIES_SHORT[code] else 'TButton'
-     self.ttk.Button(row_series,text='%s(%d)'%(SERIES_SHORT[code],cnt),style=st,
-                     command=lambda sc=SERIES_SHORT[code]:self.set_backtest_filter(series_filter=sc)).pack(side='left',padx=2)
-   row_cat=self.ttk.Frame(self.selector_quick_frame);row_cat.pack(fill='x')
-   self.ttk.Label(row_cat,text='按类型：',width=8).pack(side='left')
-   self.ttk.Button(row_cat,text='全部(%d)'%len(profiles),style='Accent.TButton' if c_f=='全部类型' else 'TButton',
-                   command=lambda:self.set_backtest_filter(cat_filter='全部类型')).pack(side='left',padx=2)
-   cats=list(CATEGORY_ORDER)+sorted({m['category'] for m in meta_by_name.values() if m['category'] not in CATEGORY_ORDER})
-   for cat in cats:
-    cnt=sum(1 for p in profiles if meta_by_name[p['name']]['category']==cat)
-    if cnt:
-     st='Accent.TButton' if c_f==cat else 'TButton'
-     self.ttk.Button(row_cat,text='%s(%d)'%(CATEGORY_SHORT.get(cat,cat),cnt),style=st,
-                     command=lambda ct=cat:self.set_backtest_filter(cat_filter=ct)).pack(side='left',padx=2)
-  for child in self.strategy_selector_body.winfo_children():child.destroy()
-  visible=self.visible_backtest_names()
-  if not visible:
-   self.ttk.Label(self.strategy_selector_body,text='当前筛选条件下没有匹配的策略，请切换系列或类型。').grid(row=0,column=0,sticky='w',pady=12)
-  else:
-   for row,name in enumerate(visible):
-    variable=self.backtest_selection[name]
-    m=meta_by_name.get(name,{'series_short':'旧系列','category_short':'其他'})
-    label='[%s · %s] %s'%(m['series_short'],m['category_short'],name)
-    cb=self.ttk.Checkbutton(self.strategy_selector_body,text=label,variable=variable,command=lambda n=name:self.strategy_check_changed(n))
-    cb.grid(row=row,column=0,sticky='w',pady=3)
-    if hasattr(self,'_selector_wheel'):cb.bind('<MouseWheel>',self._selector_wheel)
-  if hasattr(self,'selector_count_var'):
-   self.selector_count_var.set('显示 %d/%d · 已勾选 %d/%d'%(len(visible),len(self.backtest_selection),len(self.selected_backtest_names()),len(self.backtest_selection)))
+  selector=getattr(self,'strategy_selector',None)
+  if selector is not None and selector.exists():selector.replace_profiles(self.settings['profiles'],self.backtest_selection)
 
  def close_strategy_selector(self):
-  if self.strategy_selector_window is not None:
-   self.strategy_selector_window.destroy();self.strategy_selector_window=None;self.strategy_selector_body=None
+  selector=getattr(self,'strategy_selector',None)
+  if selector is not None:selector.close()
 
  def strategy_check_changed(self,name):
   self.strategy.set(name);self.backtest_selection_changed();self.show_result()
@@ -2092,11 +2438,7 @@ class DesktopApp:
   return [name for name,var in self.backtest_selection.items() if var.get()]
 
  def update_backtest_selection_label(self):
-  selected=len(self.selected_backtest_names());total=len(self.backtest_selection)
-  current=self.strategy.get() or '—';self.strategy_select_button.configure(text='策略：%s｜回测 %d/%d'%(current,selected,total))
-  if hasattr(self,'selector_count_var') and self.strategy_selector_window is not None and self.strategy_selector_window.winfo_exists():
-   visible_cnt=len(self.visible_backtest_names())
-   self.selector_count_var.set('显示 %d/%d · 已勾选 %d/%d'%(visible_cnt,total,selected,total))
+  self.strategy_select_button.configure(text='选择策略')
 
  def backtest_selection_changed(self):
   restart=self.cancel_backtest('回测策略选择已改变')
@@ -2106,16 +2448,6 @@ class DesktopApp:
  def set_all_backtest_strategies(self,value):
   for variable in self.backtest_selection.values():variable.set(bool(value))
   self.backtest_selection_changed()
-
- def refresh_trade_strategy_box(self):
-  if not hasattr(self,'trade_strategy_box'):return
-  profiles=self.settings.get('profiles',[])
-  s_val=self.trade_series_filter.get() if hasattr(self,'trade_series_filter') else '全部系列'
-  c_val=self.trade_category_filter.get() if hasattr(self,'trade_category_filter') else '全部类型'
-  filtered=[p['name'] for p in filter_profiles(profiles,s_val,c_val)]
-  self.trade_strategy_box['values']=filtered
-  if filtered and self.strategy.get() not in filtered:
-   self.strategy.set(filtered[0]);self.show_result()
 
  def reload_strategies(self,quiet=False):
   from tkinter import messagebox
@@ -2140,6 +2472,8 @@ class DesktopApp:
    if not quiet:messagebox.showerror('策略文件错误',str(error))
    return False
 
+ def save_live_selection(self,names):
+  self.settings['live_selected']=list(names);self.save_settings()
 
  def save_settings(self):
   try:CONFIG.write_text(json.dumps(self.settings,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -2152,53 +2486,37 @@ class DesktopApp:
   if self.dataset['kind']!='sqlite':messagebox.showinfo('缺少完整盘口','CSV可以看曲线；策略模拟需要采集器保存的SQLite数据库。');return
   try:range_start,range_end=self.parse_backtest_range()
   except ValueError as error:messagebox.showerror('回测时间段无效',str(error));return
-  try:
-   tp_ov=parse_optional_positive_float(self.tp_override_var.get(),'自定义止盈')
-   sl_ov=parse_optional_positive_float(self.sl_override_var.get(),'自定义止损')
-  except ValueError as error:messagebox.showerror('止盈止损无效',str(error));return
-  self.settings['tp_override']=tp_ov;self.settings['stop_loss_override']=sl_ov
-  self.settings['parallel_backtest']=True
   self.settings['backtest_range_start']=self.backtest_range_start.get().strip();self.settings['backtest_range_end']=self.backtest_range_end.get().strip();self.save_settings()
   if not self.reload_strategies():return
   selected=set(self.selected_backtest_names())
   if not selected:messagebox.showinfo('未选择策略','请先在“策略”窗口中至少勾选一个策略。');return
-  c=copy.deepcopy(self.settings);raw_selected=[p for p in c['profiles'] if p['name'] in selected]
-  key_by_name={p['name']:self.key(p) for p in raw_selected}
-  profiles=[apply_manual_tp_sl(p,tp_ov,sl_ov) for p in raw_selected];c['profiles']=profiles
-  c['tp_override']=tp_ov;c['stop_loss_override']=sl_ov;c['parallel_backtest']=True
+  c=copy.deepcopy(self.settings);profiles=[p for p in c['profiles'] if p['name'] in selected];c['profiles']=profiles
   c.update(database=self.dataset['path'],output=str(Path(self.dataset['path']).parent/'simulation_results'),day='',beijing_hours=[],coverage_mode='window')
   if range_start is None:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
   else:
    c['_range_start_ms']=int(range_start*1000);c['_range_end_ms']=int(range_end*1000)
-  self.cache={};self._live_rank_rows=[];self._live_rank_meta=(0,0,1);self.refresh_inapp();self.update_live_rank_view()
-  self.busy=True
-  if len(profiles)>=2 and hasattr(self,'live_rank_tab'):self.notebook.select(self.live_rank_tab)
+  self.cache={};self.refresh_inapp()
+  self.performance_board.update([],'准备回测｜正在检查数据库和时间范围')
+  self.notebook.select(self.calculation_tab)
+  key_by_name={p['name']:self.key(p) for p in profiles};self.busy=True
   self.backtest_generation+=1;task_id=self.backtest_generation
   cancel_event=threading.Event();pause_event=threading.Event();control={'cancel':cancel_event,'pause':pause_event,'partial':None}
   self.backtest_cancel_event=cancel_event;self.backtest_pause_event=pause_event
   self.pause_backtest_button.configure(state='normal',text='暂停回测')
   range_label='全部时间' if range_start is None else '%s 至 %s'%(self.backtest_range_start.get(),self.backtest_range_end.get())
-  tpsl_parts=[]
-  if tp_ov is not None:tpsl_parts.append('止盈 %gU'%tp_ov)
-  if sl_ov is not None:tpsl_parts.append('止损 %gU'%sl_ov)
-  tpsl_tag=('｜自定义'+' '.join(tpsl_parts)) if tpsl_parts else ''
-  self.set_progress('determinate','正在回测 %s 个策略｜%s%s｜仅纳入完整五分钟局…'%(len(profiles),range_label,tpsl_tag),2)
+  self.set_progress('indeterminate','正在回测 %s 个策略｜%s｜仅纳入完整五分钟局…'%(len(profiles),range_label))
   def worker():
    try:
-    summary,out=run_backtest(
-     c,
-     lambda msg:self.events.put(('backtest_progress',(task_id,msg))),
-     control,
-     on_live_update=lambda rows,done,tot,nw:self.events.put(('backtest_live_rank',(task_id,rows,done,tot,nw))),
-    )
+    summary,out=run_backtest(c,lambda msg:self.events.put(('backtest_progress',(task_id,msg))),control,
+     on_live_update=lambda rows,done,total,workers:self.events.put(('calculation_rows',(task_id,rows,done,total,workers))))
     with (out/'trades.csv').open(encoding='utf-8-sig',newline='') as f:trades=list(csv.DictReader(f))
     self.events.put(('backtested_multi',(task_id,summary,out,trades,key_by_name,profiles)))
    except BacktestCancelled:
     partial=control.get('partial')
     if partial and Path(partial).is_dir():shutil.rmtree(partial,ignore_errors=True)
     self.events.put(('backtest_cancelled',task_id))
-   except Exception as e:self.events.put(('backtest_error',(task_id,_fmt_err(e))))
+   except Exception as e:self.events.put(('backtest_error',(task_id,str(e))))
   # Normalize the multi-profile keys in one main-thread queue delivery.
   threading.Thread(target=worker,daemon=True).start()
 
@@ -2214,7 +2532,8 @@ class DesktopApp:
    c.create_text(w/2,height/2,text='将 BTC 采集数据库拖到这里\n或点击左上角“打开数据文件”\n\n自动识别时间 · 小时/天/周切换 · 策略比较',justify='center',font=('Microsoft YaHei',18),fill='#66788b');return
   self.plot_times=getattr(self,'plot_times',None) or [r['_t'] for r in self.dataset['rows']];rows=self.series_rows();span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
   top=26
-  result=self.cache.get(self.strategy.get());valid_result=self._result_matches(self.strategy.get(),result)
+  result=self.cache.get(self.strategy.get());p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
+  valid_result=bool(p and result and result['key']==self.key(p))
   btc_definition=('BTC价格：参考价绿 / 现货灰 / 目标黄虚线',[('reference_price','#148d73',None),('spot_price','#9aa3b0',None),('target_price','#c68a17',(4,3))],False)
   definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True)]
   available=max(80,height-top-28)
@@ -2260,18 +2579,20 @@ class DesktopApp:
   cache_key=(str(result['output']),self.strategy.get())
   if not hasattr(self,'_marks_cache'):self._marks_cache={}
   if cache_key in self._marks_cache:return self._marks_cache[cache_key]
-  marks=[];safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
+  marks=[]
+  safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
   bundle_path=result['output']/'traces'/(safe+'.json');bundle=None
-  if bundle_path.is_file():
+  if bundle_path.exists():
    try:bundle=json.loads(bundle_path.read_text(encoding='utf-8'))
    except (OSError,ValueError):bundle={}
+
   for trade in result['trades']:
    r=self.dataset['rounds'].get(trade['round_id']);events=[]
    if r:
-    key=str(int(r['start']))
-    if bundle is not None:events=bundle.get(key,[])
+    safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
+    if bundle is not None:events=bundle.get(str(int(r['start'])),[])
     else:
-     path=result['output']/'traces'/safe/(key+'.json')
+     path=result['output']/'traces'/safe/(str(int(r['start']))+'.json')
      try:events=json.loads(path.read_text(encoding='utf-8'))
      except (OSError,ValueError):events=[]
    marks.extend(trade_event_marks(trade,events,self.strategy.get()))
@@ -2317,7 +2638,8 @@ class DesktopApp:
 
  def build_inapp_tabs(self):
   tk,ttk=self.tk,self.ttk
-  self.summary_tab=ttk.Frame(self.notebook,padding=10);self.live_rank_tab=self.summary_tab
+  self.summary_tab=ttk.Frame(self.notebook,padding=10)
+  self.calculation_tab=self.summary_tab
   self.notebook.add(self.summary_tab,text='收益汇总 / 动态排名')
   summary_bar=ttk.Frame(self.summary_tab);summary_bar.pack(fill='x',pady=(0,7))
   ttk.Label(summary_bar,text='汇总日期').pack(side='left')
@@ -2328,42 +2650,17 @@ class DesktopApp:
   self.export_backtest_button.pack(side='right')
   self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
   ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
-  lr_bar=ttk.Frame(self.live_rank_tab);lr_bar.pack(fill='x',pady=(0,7))
-  ttk.Label(lr_bar,text='系列筛选').pack(side='left')
-  self.live_rank_series_var=tk.StringVar(value='全部系列')
-  lr_sbox=ttk.Combobox(lr_bar,textvariable=self.live_rank_series_var,values=['全部系列']+[SERIES_LABELS[c] for c in SERIES_ORDER],state='readonly',width=20)
-  lr_sbox.pack(side='left',padx=(4,10));lr_sbox.bind('<<ComboboxSelected>>',lambda _e:self.update_live_rank_view())
-  ttk.Label(lr_bar,text='排序方式').pack(side='left')
-  self.live_rank_sort_var=tk.StringVar(value='按净收益')
-  lr_sort=ttk.Combobox(lr_bar,textvariable=self.live_rank_sort_var,values=['按净收益','按胜率','按回撤'],state='readonly',width=10)
-  lr_sort.pack(side='left',padx=(4,12));lr_sort.bind('<<ComboboxSelected>>',lambda _e:self.update_live_rank_view())
-  self.live_rank_info=tk.StringVar(value='点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
-  ttk.Label(lr_bar,textvariable=self.live_rank_info,wraplength=760).pack(side='left',fill='x',expand=True)
-  lr_cols=('rank','series','strategy','risk','pnl','win_rate','wl','drawdown','progress','eligible','excluded','uncertain')
-  self.live_rank_tree=self.make_tree(self.live_rank_tab,lr_cols,['排名','系列','策略名称','风控','已知净收益(U)','胜率','平仓(胜/负)','最大回撤(U)','计算进度','纳入局','排除局','不确定局'],[55,95,240,85,115,80,105,110,95,75,75,85])
-  self.live_rank_tree.tag_configure('pos',foreground='#059669')
-  self.live_rank_tree.tag_configure('neg',foreground='#e11d48')
-  self.live_rank_tree.tag_configure('liquidated',foreground='#c62828')
-  self.live_rank_tree.bind('<Double-1>',self.live_rank_selected)
-  self._live_rank_rows=[];self._live_rank_meta=(0,0,1)
-  self.summary_tree=self.live_rank_tree
+  self.performance_board=PerformanceBoard(self.summary_tab,tk,ttk,self.open_ranked_strategy,on_select=self.show_strategy_days)
+  self.performance_board.frame.pack(fill='both',expand=True)
+  self.summary_tree=self.performance_board.tree
   self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
   trade_bar=ttk.Frame(self.trade_tab);trade_bar.pack(fill='x',pady=(0,8))
-  ttk.Label(trade_bar,text='按系列').pack(side='left')
-  self.trade_series_filter=tk.StringVar(value='全部系列')
-  self.trade_series_box=ttk.Combobox(trade_bar,textvariable=self.trade_series_filter,values=['全部系列']+[SERIES_LABELS[c] for c in SERIES_ORDER],state='readonly',width=20)
-  self.trade_series_box.pack(side='left',padx=(4,8))
-  self.trade_series_box.bind('<<ComboboxSelected>>',lambda _e:self.refresh_trade_strategy_box())
-  ttk.Label(trade_bar,text='按类型').pack(side='left')
-  self.trade_category_filter=tk.StringVar(value='全部类型')
-  self.trade_category_box=ttk.Combobox(trade_bar,textvariable=self.trade_category_filter,values=['全部类型']+list(CATEGORY_ORDER),state='readonly',width=20)
-  self.trade_category_box.pack(side='left',padx=(4,8))
-  self.trade_category_box.bind('<<ComboboxSelected>>',lambda _e:self.refresh_trade_strategy_box())
-  ttk.Label(trade_bar,textvariable=self.strategy).pack(side='left',padx=6)
-  cols=('round','start','side','entry','exit','cost','returned','pnl','status','reason')
-  self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','单局净盈亏','状态','退出/跳过原因'],[210,145,60,145,145,70,90,90,100,180])
+  ttk.Label(trade_bar,textvariable=self.strategy).pack(side='left')
+  ttk.Label(trade_bar,text='在行情曲线顶部切换查看策略；双击收益排名也可打开该策略曲线。').pack(side='left',padx=12)
+  cols=('round','start','side','entry','exit','cost','returned','fees','pnl','status','reason')
+  self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','手续费(U)','净盈亏(已扣费)','状态','退出/跳过原因'],[210,145,60,145,145,70,90,95,110,100,180])
   self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')
-  self.coverage_tree=self.make_tree(self.coverage_tab,('round','start','seconds','imputed','strict','window','selected','reason'),['局号','开始时间','真实采样秒','内存补秒','逐秒严格','300秒时间窗','本次纳入','缺失/补数说明'],[230,155,95,75,85,100,85,430])
+  self.coverage_tree=self.make_tree(self.coverage_tab,('round','start','seconds','missing','imputed','selected','reason'),['局号','开始时间','真实采样秒','缺失秒数','补齐秒数','是否纳入','缺失及排除原因'],[230,155,95,85,85,90,430])
 
  def make_tree(self,parent,columns,labels,widths):
   ttk=self.ttk;frame=ttk.Frame(parent);frame.pack(fill='both',expand=True)
@@ -2378,48 +2675,6 @@ class DesktopApp:
   try:return '%.4f'%float(value)
   except (ValueError,TypeError):return str(value)
 
- def live_rank_selected(self,event=None):
-  if not hasattr(self,'live_rank_tree'):return
-  sel=self.live_rank_tree.selection()
-  if not sel:return
-  vals=self.live_rank_tree.item(sel[0],'values')
-  if not vals or len(vals)<3:return
-  name=str(vals[2])
-  if any(p['name']==name for p in self.settings.get('profiles',[])):
-   self.strategy.set(name);self.show_result();self.notebook.select(self.chart_tab)
-
- def update_live_rank_view(self):
-  if not hasattr(self,'live_rank_tree'):return
-  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
-  self.live_rank_tree.delete(*self.live_rank_tree.get_children())
-  raw_rows=list(getattr(self,'_live_rank_rows',[]) or [])
-  sf=self.live_rank_series_var.get() if hasattr(self,'live_rank_series_var') else '全部系列'
-  if sf and sf!='全部系列':
-   rows=[r for r in raw_rows if r.get('series_short')==sf or r.get('series_label')==sf]
-  else:
-   rows=raw_rows
-  smode=self.live_rank_sort_var.get() if hasattr(self,'live_rank_sort_var') else '按净收益'
-  if smode=='按胜率':
-   rows.sort(key=lambda r:(r['win_rate'] if r['win_rate'] is not None else -1.0,r['known_net_profit'] if r['known_net_profit'] is not None else -1e9),reverse=True)
-  elif smode=='按回撤':
-   rows.sort(key=lambda r:(float(r.get('max_realized_drawdown') or 0.0),-(r['known_net_profit'] if r['known_net_profit'] is not None else -1e9)))
-  else:
-   rows.sort(key=lambda r:(r['known_net_profit'] if r['known_net_profit'] is not None else -1e9,r['win_rate'] if r['win_rate'] is not None else -1.0),reverse=True)
-  done,tot,nw=getattr(self,'_live_rank_meta',(0,0,1))
-  if not raw_rows:
-   self.live_rank_info.set('点击“回测所选策略”后，这里将按局实时刷新所有模型的动态盈亏排名与风控状态（双击行可跳至行情与明细）。')
-   return
-  mode_txt=('%d核并行'%nw) if nw>1 else '单核串行'
-  self.live_rank_info.set(('动态排名｜%s｜进度 %d / %d 局｜显示 %d/%d 个模型'%(mode_txt,done,tot,len(rows),len(raw_rows))) if self.busy else ('最终汇总｜%s｜显示 %d/%d 个策略｜双击查看买卖标记'%(self.summary_period.get(),len(rows),len(raw_rows))))
-  for idx,r in enumerate(rows,1):
-   pnl=r['known_net_profit']
-   wr='—' if r['win_rate'] is None else ('%.1f%%'%(r['win_rate']*100.0))
-   wl='%d (%d/%d)'%(r['closed_rounds'],r['winning_rounds'],r['losing_rounds'])
-   prog='%d/%d'%(r['done_rounds'],r['total_rounds']) if r['total_rounds'] else '—'
-   tag=('liquidated',) if r['risk_status']=='单日爆仓' else ('pos',) if (pnl is not None and pnl>1e-9) else ('neg',) if (pnl is not None and pnl<-1e-9) else ()
-   pnl_s=('+' if pnl is not None and pnl>0 else '')+self.display_num(pnl)
-   self.live_rank_tree.insert('','end',values=['#%d'%idx,r['series_short'],r['strategy'],r['risk_status'],pnl_s,wr,wl,self.display_num(r['max_realized_drawdown']),prog,r.get('eligible_complete_rounds','—'),r.get('excluded_incomplete_rounds','—'),r.get('uncertain_rounds','—')],tags=tag)
-
  def refresh_inapp(self):
   if not hasattr(self,'summary_tree'):return
   self.update_summary_periods()
@@ -2427,27 +2682,20 @@ class DesktopApp:
   for tree in (self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
   if not self.busy:
    rows=[]
-   for name,result in self.cache.items():
-    if not self._result_matches(name,result):continue
-    summary=self.summary_for_result(result)
-    profile=next((p for p in self.settings['profiles'] if p['name']==name),{'name':name})
-    meta=classify_strategy(profile)
-    total=int((summary.get('eligible_complete_rounds') or 0)+(summary.get('excluded_incomplete_rounds') or 0))
+   for name,r in self.cache.items():
+    p=next((p for p in self.settings['profiles'] if p['name']==name),None)
+    if not p or r['key']!=self.key(p):continue
+    summary=self.summary_for_result(r);total=summary['eligible_complete_rounds']+summary['excluded_incomplete_rounds']
     closed=summary.get('closed_rounds',0)
-    rows.append(dict(summary,strategy=name,series_short=meta.get('series_short','旧系列'),series_label=meta.get('series_label','旧系列'),win_rate=summary.get('winning_rounds',0)/closed if closed else None,done_rounds=total,total_rounds=total))
-   self._live_rank_rows=rows
-   self.update_live_rank_view()
-  cur_name=self.strategy.get()
-  result=self.cache.get(cur_name)
-  if self._result_matches(cur_name,result):
+    rows.append(dict(summary,strategy=name,win_rate=summary.get('winning_rounds',0)/closed if closed else None,done_rounds=total,total_rounds=total))
+   self.performance_board.update(rows,'最终汇总｜%s｜双击策略查看行情买卖标记'%self.summary_period.get() if rows else '暂无回测结果')
+  result=self.cache.get(self.strategy.get());profile=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get())
+  if result and result['key']==self.key(profile):
    self.inapp_info.set(self.metrics.get()+'。收益为盘口回放估算；已实际平仓/结算的缺口局计入收益，未能定价的仓位仍单列不确定。')
-   seen_iids=set()
-   for idx_t,t in enumerate(result['trades']):
-    iid_t=t['round_id'] if t['round_id'] not in seen_iids else f"{t['round_id']}#{idx_t}"
-    seen_iids.add(iid_t)
-    self.trade_tree.insert('', 'end',iid=iid_t,values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t['pnl']),t['status'],t['reason']])
-   for r in self.coverage_rows(result):self.coverage_tree.insert('', 'end',values=[r['round_id'],r['start'],r['recorded_seconds'],r.get('imputed_seconds','0'),r.get('strict_complete'),r.get('window_complete'),r['complete'],r['reason']])
-  else:self.inapp_info.set('当前策略还没有回测结果。请点击“▶ 回测所选策略”。')
+   for index,t in enumerate(result['trades']):
+    self.trade_tree.insert('', 'end',iid=str(index),values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t.get('fees_usdt')),self.display_num(t['pnl']),t['status'],t['reason']])
+   for r in self.coverage_rows(result):self.coverage_tree.insert('', 'end',values=[r['round_id'],r['start'],r['recorded_seconds'],r.get('missing_seconds','—'),r.get('imputed_seconds','0'),'纳入' if str(r['complete']).lower() in ('true','1') else '排除','完整' if r['reason']=='complete' else r['reason']])
+  else:self.inapp_info.set('当前策略还没有回测结果。请点击“一次回测全部策略”。')
  def install_drop(self):
   if sys.platform!='win32':return
   # Native Windows WM_DROPFILES; no pip dependency and no fixed working directory.
@@ -2484,8 +2732,8 @@ class DesktopApp:
  def close(self):
   if self.backtest_active():
    self.backtest_cancel_event.set();self.backtest_pause_event.clear()
-  if hasattr(self,'live_panel') and self.live_panel.feed:
-   threading.Thread(target=self.live_panel.close,daemon=True).start()
+  if hasattr(self,'live_panel'):
+   self.live_panel.close()
   if hasattr(self,'real_panel'):
    self.real_panel.close()
   if self.drop_refs:
@@ -2496,23 +2744,51 @@ class DesktopApp:
   self.root.destroy()
 
 
+ def show_strategy_days(self,name):
+  result=self.cache.get(name)
+  profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
+  if profile and result and result['key']==self.key(profile):
+   days=sorted({row.get('start','')[:10] for row in self.coverage_rows(result) if row.get('start')},reverse=True)
+   rows=[]
+   for day in days:
+    summary=self.summary_for_result(result,day)
+    trades=[t for t in result['trades'] if t.get('start','')[:10]==day and float(t.get('cost') or 0)>0]
+    rows.append(dict(summary,day=day,trades=trades,note='按五分钟局开始日统计；净收益已扣手续费'))
+   self.performance_board.update_days(name,rows)
+  else:
+   rows=self.performance_board.rows.get(name,{}).get('daily_rows',[])
+   self.performance_board.update_days(name,rows)
+
+ def open_ranked_strategy(self,name):
+  if name in self.cache:
+   self.strategy.set(name);self.show_result();self.notebook.select(self.chart_tab)
+
+ def update_calculation_view(self,rows,done,total,workers):
+  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
+  self.performance_board.update(rows,'进度 %d/%d 局｜%d 个计算进程｜各策略进度可能不同，当前排名为阶段结果'%(done,total,workers))
+
+
 # Extend queue handling for file drops and per-strategy cached graph keys.
 _original_poll=DesktopApp.poll
 
 def _poll(self):
  # Convert specialized events, then delegate to one normal main-thread event loop.
- pending=[]
- latest_live_rank=None
+ pending=[];latest_rows=None
  try:
   while True:
    action,data=self.events.get_nowait()
    if action=='drop':self.load(data)
-   elif action=='backtest_live_rank':
-    task_id,rows,done,tot,nw=data
-    if task_id==self.backtest_generation:latest_live_rank=(rows,done,tot,nw)
+   elif action=='calculation_rows':
+    task_id,rows,done,total,workers=data
+    if task_id==self.backtest_generation:latest_rows=(rows,done,total,workers)
    elif action=='backtest_progress':
     task_id,message=data
     if task_id==self.backtest_generation:
+     if self.backtest_pause_event and self.backtest_pause_event.is_set():continue
+     if message.startswith('准备回测｜'):
+      self.performance_board.info.set(message)
+      self.status.set(message)
+      continue
      import re
      m=re.search(r'(\d+)\s*/\s*(\d+)',str(message))
      if m and int(m.group(2))>0:
@@ -2525,30 +2801,11 @@ def _poll(self):
     if task_id!=self.backtest_generation:continue
     self.busy=False;self.backtest_cancel_event=self.backtest_pause_event=None
     self.pause_backtest_button.configure(state='disabled',text='暂停回测')
-    cur_db=self.dataset['path'] if self.dataset else ''
     for p in profiles:
-     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']],dataset_path=cur_db,profile=p)
-    if self.strategy.get() not in self.cache and summary:
-     best_row=max(summary,key=lambda item:item['known_net_profit'] if item.get('known_net_profit') is not None else float('-inf'))
-     self.strategy.set(best_row['strategy'])
-    meta_by={p['name']:classify_strategy(p) for p in profiles}
-    final_rows=[]
-    for s in summary:
-     m=meta_by.get(s['strategy'],{})
-     tot_r=int((s.get('eligible_complete_rounds') or 0)+(s.get('excluded_incomplete_rounds') or 0))
-     final_rows.append({
-      'strategy':s['strategy'],'series_short':m.get('series_short','旧系列'),'series_label':m.get('series_label','旧系列'),
-      'category_short':m.get('category_short','其他'),'risk_status':s.get('risk_status','正常'),
-      'known_net_profit':s.get('known_net_profit'),'closed_rounds':int(s.get('closed_rounds') or 0),
-      'winning_rounds':int(s.get('winning_rounds') or 0),'losing_rounds':int(s.get('losing_rounds') or 0),
-      'win_rate':s.get('win_rate'),'max_realized_drawdown':float(s.get('max_realized_drawdown') or 0.0),
-      'done_rounds':tot_r,'total_rounds':tot_r,
-     })
-    nw_last=(self._live_rank_meta[2] if hasattr(self,'_live_rank_meta') else 1)
-    tot_last=final_rows[0]['total_rounds'] if final_rows else 0
-    self._live_rank_rows=final_rows;self._live_rank_meta=(tot_last,tot_last,nw_last)
-    latest_live_rank=None
-    self.update_live_rank_view()
+     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']])
+    final_rows=[dict(row,done_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds'],total_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds']) for row in summary]
+    total=final_rows[0]['total_rounds'] if final_rows else 0
+    self.update_calculation_view(final_rows,total,total,getattr(self,'_calculation_workers',1));latest_rows=None
     self.show_result();self.notebook.select(self.summary_tab);self.set_progress('done','✓ 回测完成，结果已显示在软件内。')
     liquidated=[s for s in summary if s.get('risk_status')=='单日爆仓']
     if liquidated:
@@ -2557,13 +2814,14 @@ def _poll(self):
    elif action=='backtest_cancelled':
     if data==self.backtest_generation:
      self.busy=False;self.backtest_cancel_event=self.backtest_pause_event=None
-     self.pause_backtest_button.configure(state='disabled',text='暂停回测');self.set_progress('idle','回测已停止。')
+     self.summary_period_box.configure(state='readonly');self.pause_backtest_button.configure(state='disabled',text='暂停回测');self.set_progress('idle','回测已停止。')
    elif action=='backtest_error':
     task_id,message=data
     if task_id==self.backtest_generation:
      from tkinter import messagebox
      self.busy=False;self.backtest_cancel_event=self.backtest_pause_event=None
-     self.pause_backtest_button.configure(state='disabled',text='暂停回测');self.set_progress('error','失败：'+message);messagebox.showerror('无法完成',message)
+     self.performance_board.info.set('回测失败，请查看错误提示')
+     self.summary_period_box.configure(state='readonly');self.pause_backtest_button.configure(state='disabled',text='暂停回测');self.set_progress('error','失败：'+message);messagebox.showerror('无法完成',message)
    elif action=='export_done':
     from tkinter import messagebox
     if hasattr(self,'export_backtest_button'):self.export_backtest_button.configure(state='normal')
@@ -2574,10 +2832,8 @@ def _poll(self):
     self.status.set('导出失败：'+data);messagebox.showerror('导出失败',data)
    else:pending.append((action,data))
  except queue.Empty:pass
- if latest_live_rank is not None:
-  rows,done,tot,nw=latest_live_rank
-  self._live_rank_rows=rows;self._live_rank_meta=(done,tot,nw)
-  self.update_live_rank_view()
+ if latest_rows is not None:
+  self._calculation_workers=latest_rows[3];self.update_calculation_view(*latest_rows)
  for item in pending:self.events.put(item)
  _original_poll(self)
 DesktopApp.poll=_poll
