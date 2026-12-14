@@ -17,6 +17,8 @@ def strategy_category(profile):
     if profile.get('category'):
         return str(profile['category'])
     name = str(profile['name'])
+    if any(key in name for key in ('Maker', '做市', '限价', '挂单')):
+        return 'Maker做市/挂单'
     if any(key in name for key in ('LGBM', '定价', '套利', '概率')):
         return '定价/现货'
     if any(key in name for key in ('剥头皮', '盘口', '耗竭', '高频')):

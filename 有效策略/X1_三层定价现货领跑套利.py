@@ -22,7 +22,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.50,
     "entry_start": 90,
-    "entry_end": 270,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,

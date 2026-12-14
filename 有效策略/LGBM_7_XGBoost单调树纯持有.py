@@ -45,7 +45,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.50,
     "entry_start": 30,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -63,7 +63,7 @@ STRATEGY = {
     "min_clean_rounds": 0,
     # XGBoost 单调约束树纯持有参数
     "artifact_name": "lgbm7_xgboost_ensemble.json",
-    "min_remaining": 25.0,
+    "min_remaining": 35.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.040,
     "lcb_kappa": 0.50,

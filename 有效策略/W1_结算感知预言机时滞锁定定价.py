@@ -24,7 +24,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.20,
     "entry_start": 90,
-    "entry_end": 285,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -145,7 +145,8 @@ def _har_and_jump(price_view, spot_view):
         sigma_har = 0.5 * (sigma_har + float(sp30))
 
     jump_ratio = 0.0
-    pts = price_view.points(180)
+    bpv_src = spot_view if (spot_view is not None and len(spot_view.points(180)) >= 20) else price_view
+    pts = bpv_src.points(180)
     sampled = []
     last_ms = None
     for st, px in pts:
@@ -199,8 +200,14 @@ def _sync_conformal_bias(context, p_raw_now):
 
     res = session["residuals"]
     if len(res) >= 10:
-        # 使用偏置的保守下分位调整，只做温和校正
-        bias = max(-0.08, min(0.08, statistics.median(res)))
+        # 二元结果 y in {0,1} 必须用均值（不可用中位数！中位数会向多数类注入系统性偏置），并做经验贝叶斯收缩
+        n_res = len(res)
+        alpha = 0.08
+        ewma = res[0]
+        for r_val in res[1:]:
+            ewma = alpha * r_val + (1.0 - alpha) * ewma
+        shrink = n_res / (n_res + 20.0)
+        bias = max(-0.04, min(0.04, ewma * shrink))
         return bias
     return 0.0
 
@@ -259,7 +266,7 @@ def decide(context):
     s_star = (float(sp_cur) - float(basis_med)) if (_finite(sp_cur) and _finite(basis_med)) else None
 
     tau_weights = _estimate_tau_weights(spot_view, price, p["max_lag_seconds"])
-    med_tau = sorted([t for t, _ in tau_weights])[len(tau_weights) // 2]
+    med_tau = round(sum(float(t) * float(w) for t, w in tau_weights), 2)
 
     # 尾盘锁定区要求领先幅度明显大于基差噪声，防贴线赌博
     lead_px = s_star if _finite(s_star) else float(ref)
@@ -319,10 +326,10 @@ def decide(context):
             rf_5 = price.at(5, max_age_seconds=4)
             s_star_5 = (float(sp_5) - float(basis_med)) if (_finite(sp_5) and _finite(basis_med)) else None
             if _finite(rf_5):
-                p_up_5 = _integral_win_prob(
+                p_up_5_raw = _integral_win_prob(
                     s_star_5, rf_5, target, float(remaining) + 5.0, sigma_har, basis_med, basis_noise, tau_weights, spot_view
                 )
-                if (p_up - p_up_5) * direction < float(p["min_model_lag_move"]):
+                if (p_up_raw - p_up_5_raw) * direction < float(p["min_model_lag_move"]):
                     return None
 
     eff_ask = min(0.99, float(ask) + float(p["slippage_buffer"]))
@@ -346,8 +353,8 @@ def decide(context):
     return {
         "side": side,
         "amount": stake,
-        "hold_to_settlement": False,
-        "reason": f"W1_tau={med_tau}s_e={edge:+.3f}_ask={ask:.2f}",
+        "hold_to_settlement": True,
+        "reason": f"W1_tau={med_tau:.1f}s_e={edge:+.3f}_ask={ask:.2f}",
         "metadata": {
             "med_tau": med_tau,
             "p_side": round(p_side, 4),

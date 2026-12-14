@@ -167,29 +167,7 @@ def decide(context):
     if not all(_finite(x) for x in (ua, ub, da, db)) or ua < ub or da < db:
         return None
 
-    # 腿 B：合成平价折价套利（低频优先检测）
-    pair_sum = float(ua) + float(da)
-    if pair_sum <= float(p["parity_sum_max"]):
-        uas = context.get("up_ask_size")
-        das = context.get("down_ask_size")
-        stake_b = round(min(float(p["parity_leg_max_stake"]), max_order, safe_budget), 2)
-        if stake_b >= min_stake:
-            if (not _finite(uas) or float(uas) * float(ua) >= stake_b) and (not _finite(das) or float(das) * float(da) >= stake_b):
-                z_rv = (float(lead_px) - float(target)) / (sigma_rv * math.sqrt(float(remaining)))
-                p_up = _t5_cdf(z_rv * _SCALE_T5)
-                side_b = "up" if (p_up - float(ua)) >= ((1.0 - p_up) - float(da)) else "down"
-                ask_b = float(ua) if side_b == "up" else float(da)
-                be_b = fees.break_even_probability(ask_b)
-                if _finite(be_b) and be_b < 1.0:
-                    return {
-                        "side": side_b,
-                        "amount": stake_b,
-                        "hold_to_settlement": False,
-                        "reason": f"Z2_legB_sum={pair_sum:.3f}_ask={ask_b:.2f}",
-                        "metadata": {"leg": "B_parity", "pair_sum": round(pair_sum, 4)},
-                    }
-
-    # 腿 A：隐含波动率 VRP 主力（100~240s，剩余 >= 60s）
+    # 仅保留严格 EV 校验的 Leg A1 卖波动率持有到期（已移除单边伪平价 Leg B 与自触发箱体止损 Leg A2）
     if float(elapsed) < float(p["leg_a_start"]) or float(remaining) < float(p["leg_a_min_remaining"]):
         return None
 
@@ -197,8 +175,11 @@ def decide(context):
     if abs(dist) <= 1e-6:
         return None
 
-    sig_imp_up = _implied_vol(dist, float(remaining), float(ua))
-    sig_imp_dn = _implied_vol(dist, float(remaining), 1.0 - float(da))
+    # 使用双边中间价反解隐含波动率，避免买卖点差污染两侧一致性 mismatch
+    mid_up = 0.5 * (float(ua) + float(ub))
+    mid_dn_as_up = 1.0 - 0.5 * (float(da) + float(db))
+    sig_imp_up = _implied_vol(dist, float(remaining), mid_up)
+    sig_imp_dn = _implied_vol(dist, float(remaining), mid_dn_as_up)
     if sig_imp_up is None or sig_imp_dn is None:
         return None
 
@@ -210,69 +191,34 @@ def decide(context):
     vrp = sig_imp_mid / sigma_rv
     z_rv = dist / (sigma_rv * math.sqrt(float(remaining)))
 
-    # 分支 A1：VRP > 1.25（盘口定贵波动 -> 买领先侧持有到期收溢价）
+    # 分支 A1：VRP > 1.25（盘口定贵波动 -> 买领先侧持有到期收溢价，必须通过费后+滑点正 EV 门槛）
     if vrp > float(p["short_vrp_min"]) and abs(z_rv) >= float(p["min_lead_z"]):
         side = "up" if z_rv > 0 else "down"
         ask = float(ua) if side == "up" else float(da)
         bid = float(ub) if side == "up" else float(db)
         if not (p["leg_a_ask_min"] <= ask <= p["leg_a_ask_max"]) or (ask - bid) > float(p["leg_a_max_spread"]) + 1e-9:
             return None
-        be = fees.break_even_probability(ask)
-        if not _finite(be) or be >= 1.0:
+        p_up = _t5_cdf(z_rv * _SCALE_T5)
+        p_side = p_up if side == "up" else (1.0 - p_up)
+        be_eff = fees.break_even_probability(min(0.99, ask + 0.01))
+        if not _finite(be_eff) or be_eff >= 1.0:
+            return None
+        edge = p_side - float(be_eff)
+        if edge < 0.03:
             return None
         desired = float(p["base_vrp_stake"]) + min(1.50, max(0.0, vrp - float(p["short_vrp_min"])) * 1.50)
         stake = round(min(float(p["max_vrp_stake"]), max_order, safe_budget, desired), 2)
         if stake < min_stake:
             return None
+        ask_sz = context.get(side + "_ask_size")
+        if _finite(ask_sz) and float(ask_sz) * ask < 1.5 * stake:
+            return None
         return {
             "side": side,
             "amount": stake,
             "hold_to_settlement": True,
-            "reason": f"Z2_short_vrp={vrp:.2f}_ask={ask:.2f}",
-            "metadata": {"leg": "A1_short_vrp", "vrp": round(vrp, 3), "mismatch": round(mismatch, 3)},
-        }
-
-    # 分支 A2：VRP < 0.80（盘口定便宜波动）+ 30s 压缩箱体 -> 小仓买扩展
-    if vrp < float(p["long_vrp_max"]):
-        src = spot_view if spot_view is not None else price
-        now_ms = src.now_ms
-        cur_box = _box_width(src, now_ms - 30000, now_ms)
-        if cur_box is None:
-            return None
-        box_lo, box_hi, w_cur = cur_box
-        priors = []
-        for k in range(1, 5):
-            bw = _box_width(src, now_ms - (k + 1) * 30000, now_ms - k * 30000)
-            if bw is not None and bw[2] > 0:
-                priors.append(bw[2])
-        if len(priors) < 2 or w_cur > float(p["box_compress_ratio"]) * statistics.median(priors):
-            return None
-
-        slope_10 = src.slope(10)
-        if not _finite(slope_10) or slope_10 == 0:
-            return None
-        side = "up" if slope_10 > 0 else "down"
-        ask = float(ua) if side == "up" else float(da)
-        bid = float(ub) if side == "up" else float(db)
-        if not (p["long_vol_ask_min"] <= ask <= p["long_vol_ask_max"]) or (ask - bid) > float(p["max_spread"]) + 1e-9:
-            return None
-        be = fees.break_even_probability(ask)
-        if not _finite(be) or be >= 1.0:
-            return None
-        stake = round(min(1.50, max_order, safe_budget), 2)
-        if stake < min_stake:
-            return None
-        return {
-            "side": side,
-            "amount": stake,
-            "hold_to_settlement": False,
-            "reason": f"Z2_long_vrp={vrp:.2f}_ask={ask:.2f}",
-            "metadata": {
-                "leg": "A2_long_vol",
-                "vrp": round(vrp, 3),
-                "box_lo": round(box_lo, 2),
-                "box_hi": round(box_hi, 2),
-            },
+            "reason": f"Z2_short_vrp={vrp:.2f}_e={edge:+.3f}_ask={ask:.2f}",
+            "metadata": {"leg": "A1_short_vrp", "vrp": round(vrp, 3), "edge": round(edge, 4), "mismatch": round(mismatch, 3)},
         }
 
     return None

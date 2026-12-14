@@ -292,6 +292,29 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
                 feats, bundle = _CORE.extract_features(ctx, prior_df=5.0)
                 if feats is None:
                     continue
+                exec_quotes = {}
+                for lat_ms in (0, 1000, 2000):
+                    ti = bisect.bisect_right(mkt_bt, ts_ms + lat_ms) - 1
+                    if ti >= 0 and (ts_ms + lat_ms) - mkt_bt[ti] <= 1500:
+                        q_lat = book_records[ti][1]
+                        exec_quotes[lat_ms] = (
+                            float(q_lat["up_ask"]), float(q_lat.get("up_ask_size") or 0.0), float(q_lat["up_bid"]),
+                            float(q_lat["down_ask"]), float(q_lat.get("down_ask_size") or 0.0), float(q_lat["down_bid"]),
+                        )
+                # Conservative future min-ask in [ts+2s, min(ts+15s, end-20s)] for Maker Post-Only OOS eval ONLY
+                m_start_ms = ts_ms + 2000
+                m_end_ms = min(ts_ms + 15000, end_ms - 20000)
+                min_ua_15 = 1.0
+                min_da_15 = 1.0
+                if m_end_ms > m_start_ms:
+                    mi0 = bisect.bisect_left(mkt_bt, m_start_ms)
+                    mi1 = bisect.bisect_right(mkt_bt, m_end_ms)
+                    for mi in range(mi0, mi1):
+                        qm = book_records[mi][1]
+                        if qm["up_ask"] < min_ua_15:
+                            min_ua_15 = float(qm["up_ask"])
+                        if qm["down_ask"] < min_da_15:
+                            min_da_15 = float(qm["down_ask"])
                 samples.append({
                     "round_id": rid,
                     "round_start": float(r_info["start"]),
@@ -302,8 +325,12 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
                     "p_mid": bundle["p_mid"],
                     "up_bid": float(qf["up_bid"]),
                     "up_ask": float(qf["up_ask"]),
+                    "up_ask_size": float(qf.get("up_ask_size") or 0.0),
                     "down_bid": float(qf["down_bid"]),
                     "down_ask": float(qf["down_ask"]),
+                    "down_ask_size": float(qf.get("down_ask_size") or 0.0),
+                    "exec_quotes": exec_quotes,
+                    "maker_min_ask_15s": (min_ua_15, min_da_15),
                     "fee_bps": fee_bps,
                     "feats": feats,
                     "y": y_label,
@@ -311,6 +338,16 @@ def _load_sqlite_dataset(db_path: Path, step_seconds: int = 4):
         return samples
     finally:
         db.close()
+
+
+def _feats_with_df(s: dict, prior_df: float) -> tuple[dict, float]:
+    """Recompute prior-dependent features using exact fold prior_df (fixes train/serve skew)."""
+    p_prior = _CORE.clamp(_CORE.student_t_cdf(s["z_spot"], df=prior_df), 0.002, 0.998)
+    f = dict(s["feats"])
+    f["prior_minus_mid"] = p_prior - float(s["p_mid"])
+    f["prior_minus_ask_up"] = p_prior - float(s["up_ask"])
+    f["prior_minus_ask_down"] = (1.0 - p_prior) - float(s["down_ask"])
+    return f, p_prior
 
 
 def _round_equal_weights(samples: list[dict]) -> np.ndarray:
@@ -1013,9 +1050,15 @@ def _train_ensemble(
 
     for m_idx in range(n_models):
         rng = np.random.default_rng(42 + m_idx * 101)
+        # Round-level bootstrap so ensemble members capture genuine epistemic variance
+        if n_rounds >= 10:
+            boot_idx = rng.integers(0, n_rounds, size=n_rounds)
+            sampled_rounds = [round_lists[int(i)] for i in boot_idx]
+        else:
+            sampled_rounds = round_lists
         sub_samples = []
         sub_weights = []
-        for rows in round_lists:
+        for rows in sampled_rounds:
             if frames_per_round > 0 and len(rows) > frames_per_round:
                 chosen = rng.choice(len(rows), size=frames_per_round, replace=False)
                 picked = [rows[int(i)] for i in sorted(chosen)]
@@ -1025,12 +1068,18 @@ def _train_ensemble(
             sub_samples.extend(picked)
             sub_weights.extend([w_round] * len(picked))
 
-        X = np.array([[float(s["feats"][fn]) for fn in feat_names] for s in sub_samples], dtype=float)
+        X_rows = []
+        p_prior_list = []
+        for s in sub_samples:
+            f_adj, p_pr = _feats_with_df(s, prior_df)
+            X_rows.append([float(f_adj[fn]) for fn in feat_names])
+            p_prior_list.append(p_pr)
+        X = np.array(X_rows, dtype=float)
         y = np.array([s["y"] for s in sub_samples], dtype=float)
         if base_mode == "mid":
             p_base = np.clip(np.array([float(s["p_mid"]) for s in sub_samples], dtype=float), 0.002, 0.998)
         else:
-            p_base = np.clip(np.array([_CORE.student_t_cdf(s["z_spot"], df=prior_df) for s in sub_samples]), 0.002, 0.998)
+            p_base = np.clip(np.asarray(p_prior_list, dtype=float), 0.002, 0.998)
         init_score = np.log(p_base / (1.0 - p_base))
         weights = np.asarray(sub_weights, dtype=float)
 
@@ -1114,8 +1163,8 @@ def _fit_platt_calibrator(
     t_norms = []
     ys = []
     for s in cal_samples:
-        p_prior = _CORE.student_t_cdf(s["z_spot"], df=prior_df)
-        p_raw = ens.predict(s["feats"], p_prior, s["tau"], kappa=0.0, p_mid=s["p_mid"])["p_mean"]
+        f_adj, p_prior = _feats_with_df(s, prior_df)
+        p_raw = ens.predict(f_adj, p_prior, s["tau"], kappa=0.0, p_mid=s["p_mid"])["p_mean"]
         raw_logits.append(_CORE.logit(p_raw))
         t_norms.append(_CORE.clamp(float(s["tau"]) / 300.0, 0.0, 1.0))
         ys.append(float(s["y"]))
@@ -1209,17 +1258,20 @@ def _aggregate_round_probs(oos_samples: list[dict], cal_probs: np.ndarray) -> li
     return out
 
 
-def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsembleModel):
+def _fit_bellman_dynamics(cal_samples: list[dict], model: _CORE.ResidualEnsembleModel, exit_ucb_kappa: float = 0.50):
+    """Fit Bellman eps = bid - p_ucb symmetrically across BOTH up and down sides."""
     by_r = defaultdict(list)
     all_eps = []
     for s in cal_samples:
-        p_prior = _CORE.student_t_cdf(s["z_spot"], df=model.prior_df)
-        pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.0, p_mid=s["p_mid"])
-        eps = float(s["up_bid"]) - pred["p_mean"]
-        all_eps.append(eps)
-        by_r[s["round_id"]].append((s["ts_ms"], _CORE.logit(pred["p_mean"]), eps))
+        f_adj, p_prior = _feats_with_df(s, model.prior_df)
+        pred = model.predict(f_adj, p_prior, s["tau"], kappa=exit_ucb_kappa, p_mid=s["p_mid"])
+        eps_up = float(s["up_bid"]) - pred["p_ucb_up"]
+        eps_dn = float(s["down_bid"]) - pred["p_ucb_down"]
+        all_eps.append(eps_up)
+        all_eps.append(eps_dn)
+        by_r[s["round_id"]].append((s["ts_ms"], _CORE.logit(pred["p_mean"]), 0.5 * (eps_up + eps_dn)))
 
-    mu_eps = _CORE.clamp(float(np.mean(all_eps)), -0.04, 0.02) if len(all_eps) >= 20 else -0.008
+    mu_eps = _CORE.clamp(float(np.mean(all_eps)), -0.06, -0.002) if len(all_eps) >= 20 else -0.012
     eps_x, eps_y, dx_steps = [], [], []
     for rows in by_r.values():
         rows.sort(key=lambda r: r[0])
@@ -1254,8 +1306,12 @@ def _eval_oos_round_pnl(
     exit_ucb_kappa: float = 0.50,
     min_hold_seconds: float = 15.0,
     bellman_min_adv: float = 0.012,
+    latency_ms: int = 1000,
+    kelly_bankroll: float = 25.0,
+    max_spread: float = 0.02,
+    maker_mode: bool = False,
 ) -> list[dict]:
-    """Simulate per-round B1 hold vs Bellman early-exit PnL matching LGBM2~LGBM4 sizing rules."""
+    """Simulate per-round OOS PnL with realistic latency, FOK depth/spread checks, and live bankroll."""
     by_r = defaultdict(list)
     for s in oos_samples:
         by_r[s["round_id"]].append(s)
@@ -1268,34 +1324,91 @@ def _eval_oos_round_pnl(
         pnl_exit = 0.0
         d_exit = 0.0
         early_exited = False
+        entry_p_cal = None
+        entry_p_mid = None
+        entry_y_side = None
         for s in rows:
-            p_prior = _CORE.student_t_cdf(s["z_spot"], df=model.prior_df)
-            pred = model.predict(s["feats"], p_prior, s["tau"], kappa=0.50, p_mid=s["p_mid"])
+            f_adj, p_prior = _feats_with_df(s, model.prior_df)
+            pred = model.predict(f_adj, p_prior, s["tau"], kappa=0.50, p_mid=s["p_mid"])
             fv = FeeView(s["fee_bps"])
             if pos is None:
-                if s["tau"] < 25.0:
+                if s["tau"] < 35.0:
+                    continue
+                if float(s["up_ask"]) - float(s["up_bid"]) > max_spread + 1e-9:
                     continue
                 best = None
-                for side, p_side, ask in (("up", pred["p_lcb_up"], s["up_ask"]), ("down", pred["p_lcb_down"], s["down_ask"])):
-                    c_in = fv.break_even_probability(min(0.99, ask + 0.01))
-                    if c_in is None or c_in >= 1.0 or not (0.15 <= ask <= 0.85):
-                        continue
-                    ev = float(p_side) - float(c_in)
-                    if ev >= 0.040 and (best is None or ev > best[0]):
-                        best = (ev, side, ask, float(c_in))
+                if maker_mode:
+                    for side, p_side, bid, ask in (
+                        ("up", pred["p_lcb_up"], s["up_bid"], s["up_ask"]),
+                        ("down", pred["p_lcb_down"], s["down_bid"], s["down_ask"]),
+                    ):
+                        # Conservative Post-Only bid strictly below ask, targeting non-longshot zone
+                        lp = round(min(float(bid), math.floor((float(p_side) - 0.025) * 100.0) / 100.0), 4)
+                        if lp >= float(ask) - 1e-9 or not (0.40 <= lp <= 0.85):
+                            continue
+                        ev = float(p_side) - lp  # 0% Maker fee
+                        if ev >= 0.025 and (best is None or ev > best[0]):
+                            best = (ev, side, lp, lp, float(p_side))
+                else:
+                    for side, p_side, ask, bid, asz in (
+                        ("up", pred["p_lcb_up"], s["up_ask"], s["up_bid"], s.get("up_ask_size", 0.0)),
+                        ("down", pred["p_lcb_down"], s["down_ask"], s["down_bid"], s.get("down_ask_size", 0.0)),
+                    ):
+                        if float(ask) - float(bid) > max_spread + 1e-9:
+                            continue
+                        if not (0.15 <= float(ask) <= 0.85):
+                            continue
+                        c_in = fv.break_even_probability(min(0.99, float(ask) + 0.01))
+                        if c_in is None or c_in >= 1.0:
+                            continue
+                        ev = float(p_side) - float(c_in)
+                        if ev >= 0.040 and (best is None or ev > best[0]):
+                            best = (ev, side, float(ask), float(c_in), float(p_side))
                 if best is not None:
-                    ev, side, ask, c_in = best
+                    ev, side, sig_px, c_in, p_used = best
                     kelly_f = ev / max(1e-6, 1.0 - c_in)
-                    stake = round(_CORE.clamp(0.25 * kelly_f * 100.0, 1.0, 5.0), 2)
-                    shares = fv.buy_net_shares(stake, ask) or (stake / ask)
+                    stake = round(_CORE.clamp(0.25 * kelly_f * float(kelly_bankroll), 1.0, 5.0), 2)
+                    if maker_mode:
+                        # Check Post-Only validity at +1s arrival & conservative crossing fill within 15s
+                        eq = (s.get("exec_quotes") or {}).get(1000) or (s["up_ask"], s.get("up_ask_size", 1e6), s["up_bid"], s["down_ask"], s.get("down_ask_size", 1e6), s["down_bid"])
+                        arr_ask = eq[0] if side == "up" else eq[3]
+                        if sig_px >= arr_ask - 1e-9:
+                            continue
+                        m_asks = s.get("maker_min_ask_15s")
+                        if not m_asks:
+                            continue
+                        fut_min_ask = m_asks[0] if side == "up" else m_asks[1]
+                        if fut_min_ask > sig_px + 1e-9:
+                            continue  # Unfilled within 15s TTL
+                        shares = stake / sig_px  # 0% Maker fee
+                    else:
+                        eq_map = s.get("exec_quotes") or {}
+                        eq = eq_map.get(int(latency_ms))
+                        if eq is None:
+                            if int(latency_ms) == 0:
+                                eq = (s["up_ask"], max(100.0, s.get("up_ask_size", 100.0)), s["up_bid"], s["down_ask"], max(100.0, s.get("down_ask_size", 100.0)), s["down_bid"])
+                            else:
+                                continue
+                        ex_ask, ex_sz = (eq[0], eq[1]) if side == "up" else (eq[3], eq[4])
+                        if ex_ask <= 0.0 or ex_ask >= 0.99:
+                            continue
+                        # Enforce real FOK fill against delayed L1 depth
+                        shares = buy_fok([(ex_ask, ex_sz)], stake, s["fee_bps"])
+                        if shares is None:
+                            continue
                     y_side = float(s["y"] if side == "up" else (1 - s["y"]))
                     pnl_hold = shares * y_side - stake
                     pnl_exit = pnl_hold
+                    entry_p_cal = float(pred["p_mean"] if side == "up" else (1.0 - pred["p_mean"]))
+                    entry_p_mid = float(s["p_mid"] if side == "up" else (1.0 - s["p_mid"]))
+                    entry_y_side = y_side
                     pos = {"side": side, "shares": shares, "stake": stake, "y": y_side, "entry_ts_ms": s["ts_ms"]}
+                    if maker_mode:
+                        break
             else:
                 if (s["ts_ms"] - pos["entry_ts_ms"]) / 1000.0 < min_hold_seconds:
                     continue
-                pred_c = model.predict(s["feats"], p_prior, s["tau"], kappa=exit_ucb_kappa, p_mid=s["p_mid"])
+                pred_c = model.predict(f_adj, p_prior, s["tau"], kappa=exit_ucb_kappa, p_mid=s["p_mid"])
                 p_side = pred_c["p_ucb_up"] if pos["side"] == "up" else pred_c["p_ucb_down"]
                 p_side = _CORE.clamp(p_side, 0.002, 0.998)
                 bid = s["up_bid"] if pos["side"] == "up" else s["down_bid"]
@@ -1307,8 +1420,14 @@ def _eval_oos_round_pnl(
                 q_fail = float(tables["q_fail"][0])
                 r_exit = (1.0 - q_fail) * float(_CORE._cara_u(b_net, gamma_eff)) + q_fail * v_cont
                 if r_exit > v_cont + bellman_min_adv:
+                    eq_map = s.get("exec_quotes") or {}
+                    eq = eq_map.get(int(latency_ms))
+                    ex_bid = (eq[2] if pos["side"] == "up" else eq[5]) if eq is not None else bid
+                    ex_proc = sell_fok([(ex_bid, pos["shares"] * 2.0)], pos["shares"], s["fee_bps"])
+                    if ex_proc is None:
+                        continue
                     early_exited = True
-                    pnl_exit = pos["shares"] * b_net - pos["stake"]
+                    pnl_exit = ex_proc - pos["stake"]
                     d_exit = pnl_exit - pnl_hold
                     break
         records.append({
@@ -1318,6 +1437,9 @@ def _eval_oos_round_pnl(
             "pnl_hold": float(pnl_hold),
             "pnl_exit": float(pnl_exit),
             "delta_pnl_exit": float(d_exit),
+            "entry_p_cal": entry_p_cal,
+            "entry_p_mid": entry_p_mid,
+            "entry_y_side": entry_y_side,
         })
     return records
 
@@ -1394,7 +1516,10 @@ def main():
     parser.add_argument("--train-days", type=int, default=6, help="Rolling train window in days")
     parser.add_argument("--cal-days", type=int, default=2, help="Rolling calibration window in days")
     parser.add_argument("--test-days", type=int, default=1, help="Rolling OOS test step in days")
-    parser.add_argument("--purge-rounds", type=int, default=1, help="Rounds purged at each split boundary")
+    parser.add_argument("--purge-rounds", type=int, default=3, help="Rounds purged at each split boundary (>=3 covers 600s vol window)")
+    parser.add_argument("--latency-ms", type=int, default=1000, help="Realistic OOS Taker execution latency in ms (0/1000/2000)")
+    parser.add_argument("--kelly-bankroll", type=float, default=25.0, help="Kelly bankroll matching live strategy config (25.0)")
+    parser.add_argument("--force-deploy", action="store_true", help="Overwrite production artifacts even if OOS probability gate fails")
     parser.add_argument("--max-depth", type=int, default=2, help="Scheme-B max tree depth")
     parser.add_argument("--num-leaves", type=int, default=4, help="Scheme-B max leaves per tree")
     parser.add_argument("--reg-lambda", type=float, default=30.0, help="L2 leaf regularization (20~50 recommended)")
@@ -1438,6 +1563,9 @@ def main():
     pooled_cal_p = []
     pooled_m1_pnl = []
     pooled_m2_pnl = []
+    pooled_lat0_pnl = []
+    pooled_lat2_pnl = []
+    pooled_maker_pnl = []
     trainer_kind = "unknown"
 
     for f in folds:
@@ -1461,9 +1589,10 @@ def main():
         w_oos = _round_equal_weights(oos)
         ys_f = np.array([s["y"] for s in oos], dtype=float)
         mids_f = np.array([s["p_mid"] for s in oos], dtype=float)
-        prior_f = np.array([_CORE.student_t_cdf(s["z_spot"], df=f_df) for s in oos], dtype=float)
-        raw_f = np.array([raw_ens.predict(s["feats"], pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
-        cal_f = np.array([cal_ens.predict(s["feats"], pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, pp in zip(oos, prior_f)], dtype=float)
+        adj_oos = [_feats_with_df(s, f_df) for s in oos]
+        prior_f = np.array([pp for _, pp in adj_oos], dtype=float)
+        raw_f = np.array([raw_ens.predict(fa, pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, (fa, pp) in zip(oos, adj_oos)], dtype=float)
+        cal_f = np.array([cal_ens.predict(fa, pp, s["tau"], 0.0, p_mid=s["p_mid"])["p_mean"] for s, (fa, pp) in zip(oos, adj_oos)], dtype=float)
 
         ll_c, ll_m, bss_c, ece_c = _eval_prob_metrics(cal_f, ys_f, mids_f, weights=w_oos)
         print(
@@ -1472,10 +1601,13 @@ def main():
             f" | OOS LogLoss={ll_c:.4f}(mid={ll_m:.4f}) BSS={bss_c:+.4f} ECE={ece_c:.4f}"
         )
 
-        phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal, cal_ens)
+        phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal, cal_ens, exit_ucb_kappa=args.exit_ucb_kappa)
         f_tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base, mu_eps=mu_eps)
-        pooled_m1_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv))
-        pooled_m2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=True, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv))
+        pooled_m1_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv, latency_ms=args.latency_ms, kelly_bankroll=args.kelly_bankroll))
+        pooled_m2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=True, exit_ucb_kappa=args.exit_ucb_kappa, min_hold_seconds=args.min_hold_seconds, bellman_min_adv=args.bellman_min_adv, latency_ms=args.latency_ms, kelly_bankroll=args.kelly_bankroll))
+        pooled_lat0_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, latency_ms=0, kelly_bankroll=args.kelly_bankroll))
+        pooled_lat2_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, latency_ms=2000, kelly_bankroll=args.kelly_bankroll))
+        pooled_maker_pnl.extend(_eval_oos_round_pnl(oos, cal_ens, f_tables, risk_averse=False, latency_ms=1000, kelly_bankroll=args.kelly_bankroll, maker_mode=True))
 
         pooled_oos_samples.extend(oos)
         pooled_prior_p.extend(prior_f.tolist())
@@ -1502,6 +1634,32 @@ def main():
         f"LogLoss_diff={boot['ll_diff']['point']:+.4f} (95%CI {boot['ll_diff']['ci95']}) | "
         f"BSS_vs_mid={bss_cal:+.4f} (95%CI {boot['bss_vs_mid']['ci95']}) | ECE={ece_cal:.4f}"
     )
+
+    traded_m1 = [r for r in pooled_m1_pnl if r["entered"] and r.get("entry_p_cal") is not None]
+    cond_bss = None
+    if traded_m1:
+        t_pc = np.array([r["entry_p_cal"] for r in traded_m1], dtype=float)
+        t_pm = np.array([r["entry_p_mid"] for r in traded_m1], dtype=float)
+        t_y = np.array([r["entry_y_side"] for r in traded_m1], dtype=float)
+        cond_ll, cond_mid_ll, cond_bss, _ = _eval_prob_metrics(t_pc, t_y, t_pm)
+        print(f"[CONDITIONAL OOS PROB (Traded n={len(traded_m1)})] Cal LogLoss={cond_ll:.4f} (mid={cond_mid_ll:.4f}) | Cond_BSS_vs_mid={cond_bss:+.4f}")
+
+    # Latency & Execution Mode Sensitivity Matrix (bankroll matched to live)
+    def _sum_mode(recs):
+        ent = [r for r in recs if r["entered"]]
+        wins = sum(1 for r in ent if r["pnl_hold"] > 0)
+        tot = sum(r["pnl_hold"] for r in ent)
+        return len(ent), (wins / len(ent) if ent else 0.0), tot
+
+    n0, wr0, p0 = _sum_mode(pooled_lat0_pnl)
+    n1, wr1, p1 = _sum_mode(pooled_m1_pnl)
+    n2, wr2, p2 = _sum_mode(pooled_lat2_pnl)
+    nm, wrm, pm = _sum_mode(pooled_maker_pnl)
+    print(f"[EXECUTION SENSITIVITY (kelly_bankroll={args.kelly_bankroll:.1f}U, real FOK depth)]")
+    print(f"  Taker FOK  0ms  : entries={n0:4d} | WR={wr0:5.1%} | TotalPnL={p0:+8.2f} U")
+    print(f"  Taker FOK {args.latency_ms}ms : entries={n1:4d} | WR={wr1:5.1%} | TotalPnL={p1:+8.2f} U (95%CI {boot['b1_hold_pnl']['ci95']})")
+    print(f"  Taker FOK 2000ms: entries={n2:4d} | WR={wr2:5.1%} | TotalPnL={p2:+8.2f} U")
+    print(f"  Maker Post-Only : entries={nm:4d} | WR={wrm:5.1%} | TotalPnL={pm:+8.2f} U (0% fee, strict cross within 15s)")
 
     if prob_gate_pass or args.force_bellman_eval:
         gate_tag = "GATE PASS" if prob_gate_pass else "FORCED DIAGNOSTIC (PROB GATE NOT MET)"
@@ -1568,22 +1726,34 @@ def main():
             "ll_mid": round(ll_mid, 5),
             "ll_cal": round(ll_cal, 5),
             "bss_vs_mid": round(bss_cal, 5),
+            "cond_bss_traded": round(float(cond_bss), 5) if cond_bss is not None else None,
             "ece_cal": round(ece_cal, 5),
+            "latency_ms_eval": int(args.latency_ms),
+            "kelly_bankroll_eval": float(args.kelly_bankroll),
+            "sensitivity": {
+                "taker_0ms": {"entries": n0, "win_rate": round(wr0, 4), "pnl": round(p0, 2)},
+                "taker_1000ms": {"entries": n1, "win_rate": round(wr1, 4), "pnl": round(p1, 2)},
+                "taker_2000ms": {"entries": n2, "win_rate": round(wr2, 4), "pnl": round(p2, 2)},
+                "maker_post_only": {"entries": nm, "win_rate": round(wrm, 4), "pnl": round(pm, 2)},
+            },
             "bootstrap": boot,
         },
     }
-    ens_path = out_dir / "lgbm_ensemble.json"
+    deploy_ok = bool(prob_gate_pass or (cond_bss is not None and cond_bss > 0.0 and p1 > 0.0) or args.force_deploy)
+    ens_name = "lgbm_ensemble.json" if deploy_ok else "lgbm_ensemble_candidate.json"
+    bellman_name = "bellman_v_table.npz" if deploy_ok else "bellman_v_table_candidate.npz"
+    ens_path = out_dir / ens_name
     ens_path.write_text(json.dumps(artifact, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
 
     cal_ens = _CORE.ResidualEnsembleModel(artifact)
-    phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal_dep, cal_ens)
+    phi, sigma_eps, sigma_x_base, mu_eps = _fit_bellman_dynamics(cal_dep, cal_ens, exit_ucb_kappa=args.exit_ucb_kappa)
     t1 = time.perf_counter()
     tables = _CORE.solve_bellman_tables(phi=phi, sigma_eps=sigma_eps, sigma_x_base=sigma_x_base, mu_eps=mu_eps)
     solve_sec = time.perf_counter() - t1
-    bellman_path = out_dir / "bellman_v_table.npz"
+    bellman_path = out_dir / bellman_name
     np.savez_compressed(bellman_path, **tables)
     print(
-        f"[DEPLOY] base={args.base_mode} rounds(tr={n_tr_dep},cal={n_cal_dep}) | df={prior_df} | "
+        f"[DEPLOY {'LIVE' if deploy_ok else 'CANDIDATE_ONLY'}] base={args.base_mode} rounds(tr={n_tr_dep},cal={n_cal_dep}) | df={prior_df} | "
         f"platt=(a={platt_cal['a']:+.4f},b={platt_cal['b']:.4f},c={platt_cal['c']:+.4f}) | "
         f"train_time={t1 - t0:.2f}s | bellman(mu_eps={mu_eps:+.4f},phi={phi:.3f},sigma_eps={sigma_eps:.4f},sigma_x={sigma_x_base:.3f}) "
         f"solve_time={solve_sec:.2f}s | saved={ens_path.name},{bellman_path.name}"

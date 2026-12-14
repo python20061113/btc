@@ -1,65 +1,70 @@
 # -*- coding: utf-8 -*-
-"""Q4_Q1V2与v13高胜率双核（API v3 版）：两条正交高胜率引擎互补合并（Q1_V2 + v13）。
+"""Q4_Q1V3与无量纲v13双核（API v3.1 · 复活精修版）：先知偏离 × 无量纲前半程稳态双核。
 
-经随机 4 天初筛 + 11 天全量验证胜出（V4 方案，无任何时段过滤，避免过拟合）：
-1. 引擎 A（Q1_V2 期权隐含偏离，120~275s，ask ∈ [0.55, 0.80]，单笔 2.50U）：
-   捕捉期权盘口领先预言机的定价偏离，剔除 0.80 以上输 1 抵 8 的高价陷阱；
-2. 引擎 B（v13 前半程低抖动单边，180~185s，ask ∈ [0.20, 0.80]，单笔 3.00U）：
-   确认前 150 秒 BTC 预言机几乎未穿越目标线且 60 秒斜率一致，捡盘口滞后低价单；
-3. 统一接入 API v3 context["account"] 真实日内风控，全程在 7.0U (~¥50) 日损红线内自动缩仓，三盘 100% 一致。
+相对旧版 Q4 完成全面复活升级：
+1. 引擎 A（Q1_V3，120~265s，ask ∈ [0.55, 0.78]）：增加币安去偏现货同向确认、多尺度波动率、费率+深度门禁及平滑仓位（1.5~3.0U）；
+2. 引擎 B（无量纲 v13，175~200s，ask ∈ [0.35, 0.78]）：改用共享无量纲因子 `_path_stability_factor.py`（彻底移除 $8~$30 硬编码美元带宽），
+   修复 distance==0 盲买 down 与单秒永久封局 Bug，增加去偏现货同侧 + Student-t(5) 含费正 EV + L1 深度校验；
+3. 统一使用 API v3 context["account"]（含 available_cash 与 min_stake=1.00U），全部持有到期结算且避开尾盘最后 35 秒。
 """
+import importlib.util
 import math
 import statistics
+from pathlib import Path
+
+_PS_PATH = Path(__file__).resolve().with_name("_path_stability_factor.py")
+_PS_SPEC = importlib.util.spec_from_file_location("_btc_path_stability_factor", str(_PS_PATH))
+_PS_MOD = importlib.util.module_from_spec(_PS_SPEC)
+_PS_SPEC.loader.exec_module(_PS_MOD)
 
 ENABLED = True
 
 _NORM_INV = statistics.NormalDist().inv_cdf
+_SQRT_5 = math.sqrt(5.0)
+_SCALE_T5 = math.sqrt(5.0 / 3.0)
 
 STRATEGY = {
-    "name": "Q4_Q1V2与v13高胜率双核",
+    "name": "Q4_Q1V3与无量纲v13双核",
     "mode": "momentum",
-    "stake": 2.50,
+    "stake": 2.20,
     "entry_start": 120,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
     "min_impulse": 0.0,
     "min_distance": 0.0,
-    "min_entry_ask": 0.20,
-    "max_entry_ask": 0.80,
-    "max_spread": 0.04,
+    "min_entry_ask": 0.35,
+    "max_entry_ask": 0.78,
+    "max_spread": 0.02,
     "tp": None,
     "stop_loss": None,
     "exit_remaining": 3,
     "flip_multiple": 0.0,
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 180,
-    # Q1_V2 parameters
+    "min_clean_rounds": 0,
+    # Q1_V3 parameters
+    "min_remaining": 35.0,
     "q1_ask_min": 0.55,
-    "q1_ask_max": 0.80,
+    "q1_ask_max": 0.78,
     "q1_max_spread": 0.02,
     "q1_z_diff": 0.80,
-    "q1_vol_window": 180,
-    "q1_stake": 2.50,
-    # v13 parameters
-    "v13_start": 180,
-    "v13_end": 185,
-    "v13_screen_seconds": 150,
-    "v13_max_danger_1": 3,
-    "v13_max_danger_2": 2,
-    "v13_max_danger_3": 1,
-    "v13_max_danger_duration": 30.0,
-    "v13_min_near_band": 8.0,
-    "v13_max_near_band": 30.0,
-    "v13_near_band_vol_mult": 0.80,
-    "v13_ask_min": 0.20,
-    "v13_ask_max": 0.80,
-    "v13_max_spread": 0.04,
-    "v13_stake": 3.00,
-    # API v3 unified risk control
+    "q1_base_stake": 1.50,
+    "q1_max_stake": 3.00,
+    # Dimensionless v13 parameters
+    "v13_start": 175,
+    "v13_end": 200,
+    "v13_ask_min": 0.35,
+    "v13_ask_max": 0.78,
+    "v13_max_spread": 0.02,
+    "v13_min_edge": 0.030,
+    "v13_base_stake": 1.80,
+    "v13_max_stake": 3.20,
+    # Unified risk control
+    "slippage_buffer": 0.01,
     "daily_safety_buffer": 0.50,
-    "min_stake": 0.60,
+    "min_stake": 1.00,
 }
 
 
@@ -71,34 +76,30 @@ def _get(obj, k, d=None):
     return d if obj is None else (obj.get(k, d) if isinstance(obj, dict) else getattr(obj, k, d))
 
 
-def _v13_screen(points, target, near_band, start_ms, screen_sec):
-    filtered = []
-    last_stamp = 0
-    for stamp, px in points:
-        if stamp - last_stamp >= 3000:
-            filtered.append((stamp, px))
-            last_stamp = stamp
-    d1 = d2 = d3 = 0
-    d_time = 0.0
-    last_side = 0
-    last_sec = 0.0
-    for stamp, px in filtered:
-        el = (stamp - start_ms) / 1000.0
-        if el > screen_sec:
-            break
-        cur_side = 1 if px >= target else -1
-        if abs(px - target) <= near_band and last_sec > 0:
-            d_time += (el - last_sec)
-        if last_side != 0 and cur_side != last_side:
-            if el < 60:
-                d1 += 1
-            elif el < 120:
-                d2 += 1
-            else:
-                d3 += 1
-        last_side = cur_side
-        last_sec = el
-    return d1, d2, d3, d_time
+def _t5_cdf(x):
+    r = math.sqrt(x * x + 5.0)
+    s = x / r
+    c = _SQRT_5 / r
+    return 0.5 + (math.atan2(x, _SQRT_5) + s * c + (2.0 / 3.0) * s * (c ** 3)) / math.pi
+
+
+def _debiased_spot(context):
+    ref = context.get("reference")
+    sp = context.get("spot_price")
+    sv = context.get("spot")
+    pv = context.get("price")
+    if _finite(sp) and sv is not None and pv is not None:
+        pts_b = sv.points(60)
+        diffs = []
+        for st, val in pts_b[::2]:
+            if _finite(val):
+                rv = pv.value_at_ms(st, max_age_ms=3000)
+                if _finite(rv):
+                    diffs.append(float(val) - float(rv))
+        basis = statistics.median(diffs) if len(diffs) >= 5 else context.get("spot_basis")
+        if _finite(basis):
+            return float(sp) - float(basis)
+    return float(ref) if _finite(ref) else None
 
 
 def decide(context):
@@ -109,9 +110,12 @@ def decide(context):
     acct = context.get("account") or {}
     rem_risk = acct.get("daily_remaining_risk")
     max_order = float(acct.get("max_order_usdt") or 5.0)
+    avail_cash = acct.get("available_cash")
     safe_budget = (float(rem_risk) - float(p["daily_safety_buffer"])) if _finite(rem_risk) else 5.0
+    if _finite(avail_cash):
+        safe_budget = min(safe_budget, float(avail_cash))
     min_stake = float(p["min_stake"])
-    if safe_budget < min_stake:
+    if safe_budget + 1e-9 < min_stake:
         return None
 
     elapsed = context.get("elapsed")
@@ -119,94 +123,107 @@ def decide(context):
     ref = context.get("reference")
     target = context.get("target")
     price = context.get("price")
-    if not all(_finite(x) for x in (elapsed, remaining, ref, target)) or remaining <= 5.0 or price is None:
+    fees = context.get("fees")
+    if (
+        not all(_finite(x) for x in (elapsed, remaining, ref, target))
+        or float(remaining) < float(p["min_remaining"])
+        or price is None
+        or fees is None
+    ):
         return None
 
-    # 引擎 B：v13 前半程稳态单边（180~185s，单笔 3.00U）
-    if p["v13_start"] <= elapsed <= p["v13_end"]:
-        rstate = context["state"]["round"]
-        if not rstate.get("v13_blocked"):
-            if not rstate.get("v13_screened"):
-                start_ms = int(context["round"]["start"] * 1000)
-                screen_sec = float(p["v13_screen_seconds"])
-                cutoff_ms = start_ms + int(screen_sec * 1000)
-                pts = [(st, px) for st, px in price.points(elapsed + 1) if start_ms <= st <= cutoff_ms]
-                if len(pts) < screen_sec * 0.80:
-                    rstate["v13_blocked"] = True
-                else:
-                    sq = 0.0
-                    vs = 0
-                    for (t0, x0), (t1, x1) in zip(pts, pts[1:]):
-                        dt = (t1 - t0) / 1000.0
-                        if 0 < dt <= 5:
-                            sq += (x1 - x0) ** 2 / dt
-                            vs += 1
-                    sigma = math.sqrt(sq / vs) if vs else 0.0
-                    near_band = max(
-                        float(p["v13_min_near_band"]),
-                        min(float(p["v13_max_near_band"]), float(p["v13_near_band_vol_mult"]) * sigma * math.sqrt(10.0)),
-                    )
-                    d1, d2, d3, d_time = _v13_screen(pts, target, near_band, start_ms, screen_sec)
-                    if (
-                        d1 > p["v13_max_danger_1"]
-                        or d2 > p["v13_max_danger_2"]
-                        or d3 > p["v13_max_danger_3"]
-                        or d_time > p["v13_max_danger_duration"]
-                    ):
-                        rstate["v13_blocked"] = True
-                    else:
-                        rstate["v13_screened"] = True
+    spot_view = context.get("spot")
+    fair_spot = _debiased_spot(context)
+    vols = [
+        price.realized_volatility(window_seconds=180, min_samples=20),
+        price.realized_volatility(window_seconds=30, min_samples=8),
+    ]
+    if spot_view is not None:
+        vols.append(spot_view.realized_volatility(window_seconds=180, min_samples=20))
+        vols.append(spot_view.realized_volatility(window_seconds=30, min_samples=8))
+    valid_vols = [float(v) for v in vols if _finite(v) and float(v) > 0.05]
+    if not valid_vols:
+        return None
+    sigma_eff = max(valid_vols)
+    denom = sigma_eff * math.sqrt(float(remaining))
+    if denom <= 0:
+        return None
 
-            if rstate.get("v13_screened") and not rstate.get("v13_blocked"):
-                dist = ref - target
-                side = "up" if dist > 0 else "down"
-                slope_60 = price.slope(60)
-                if slope_60 is not None and ((side == "up" and slope_60 < 0) or (side == "down" and slope_60 > 0)):
-                    rstate["v13_blocked"] = True
-                else:
-                    ask = context.get(side + "_ask")
-                    bid = context.get(side + "_bid")
-                    if (
-                        _finite(ask) and _finite(bid)
-                        and p["v13_ask_min"] <= ask <= p["v13_ask_max"]
-                        and ask >= bid and (ask - bid) <= p["v13_max_spread"]
-                    ):
-                        stake = round(min(float(p["v13_stake"]), safe_budget, max_order), 2)
-                        if stake >= min_stake:
+    # 引擎 B：无量纲 v13 前半程稳态单边（175~200s）
+    if float(p["v13_start"]) <= float(elapsed) <= float(p["v13_end"]):
+        ps = _PS_MOD.compute_path_stability(context, window_seconds=150.0, band_sigma_mult=0.35)
+        dist = float(ref) - float(target)
+        if ps is not None and ps["is_stable"] and dist != 0.0:
+            side = "up" if dist > 0 else "down"
+            direction = 1.0 if side == "up" else -1.0
+            slope_60 = price.slope(60)
+            spot_ok = (fair_spot is None) or ((fair_spot - float(target)) * direction > 0.0)
+            slope_ok = (not _finite(slope_60)) or (float(slope_60) * direction >= 0.0)
+            if spot_ok and slope_ok:
+                ask = context.get(side + "_ask")
+                bid = context.get(side + "_bid")
+                if (
+                    _finite(ask) and _finite(bid) and ask >= bid
+                    and float(p["v13_ask_min"]) <= float(ask) <= float(p["v13_ask_max"])
+                    and (float(ask) - float(bid)) <= float(p["v13_max_spread"]) + 1e-9
+                ):
+                    z_eff = ((fair_spot if fair_spot is not None else float(ref)) - float(target)) / denom
+                    p_up = _t5_cdf(z_eff * _SCALE_T5)
+                    p_side = p_up if side == "up" else (1.0 - p_up)
+                    be_eff = fees.break_even_probability(min(0.99, float(ask) + float(p["slippage_buffer"])))
+                    if _finite(be_eff) and be_eff < 1.0 and (p_side - float(be_eff)) >= float(p["v13_min_edge"]):
+                        desired = float(p["v13_base_stake"]) + (float(p["v13_max_stake"]) - float(p["v13_base_stake"])) * ps["stability_score"]
+                        stake = round(min(desired, safe_budget, max_order), 2)
+                        ask_sz = context.get(side + "_ask_size")
+                        if stake >= min_stake and (not _finite(ask_sz) or float(ask_sz) * float(ask) >= 1.5 * stake):
                             return {
                                 "side": side,
                                 "amount": stake,
                                 "hold_to_settlement": True,
-                                "reason": f"Q4_v13_ask={ask:.2f}_s={stake:.2f}",
+                                "reason": f"Q4_v13_st={ps['stability_score']:.2f}_e={p_side - float(be_eff):+.3f}",
+                                "metadata": {"engine": "v13_dimless", "stability": round(ps["stability_score"], 3), "crossings": ps["crossings"]},
                             }
 
-    # 引擎 A：Q1_V2 期权隐含偏离（120~275s，ask ∈ [0.55, 0.80]，单笔 2.50U）
+    # 引擎 A：Q1_V3 期权隐含偏离（120~265s，ask ∈ [0.55, 0.78]）
     ua = context.get("up_ask")
     ub = context.get("up_bid")
-    if _finite(ua) and _finite(ub) and ua >= ub and (ua - ub) <= p["q1_max_spread"]:
-        mid_up = 0.5 * (ua + ub)
-        if 0.04 < mid_up < 0.96:
-            sig = price.realized_volatility(window_seconds=int(p["q1_vol_window"]), min_samples=20)
-            if _finite(sig) and sig > 0.1:
-                z_chain = (ref - target) / (sig * math.sqrt(remaining))
-                z_opt = _NORM_INV(mid_up)
-                z_diff = z_opt - z_chain
-                if abs(z_diff) >= float(p["q1_z_diff"]):
-                    side = "up" if z_diff > 0 else "down"
+    if _finite(ua) and _finite(ub) and ua >= ub and (float(ua) - float(ub)) <= float(p["q1_max_spread"]) + 1e-9:
+        mid_up = 0.5 * (float(ua) + float(ub))
+        if 0.05 < mid_up < 0.95:
+            z_chain = (float(ref) - float(target)) / denom
+            z_opt = _NORM_INV(mid_up)
+            z_diff = z_opt - z_chain
+            if abs(z_diff) >= float(p["q1_z_diff"]):
+                side = "up" if z_diff > 0 else "down"
+                direction = 1.0 if side == "up" else -1.0
+                # 币安去偏现货同向确认
+                spot_confirmed = True
+                if fair_spot is not None:
+                    z_spot = (fair_spot - float(target)) / denom
+                    if (z_spot - z_chain) * direction <= 0.05 and z_spot * direction < 0.35:
+                        spot_confirmed = False
+                if spot_confirmed:
                     ask = context.get(side + "_ask")
                     bid = context.get(side + "_bid")
                     if (
-                        _finite(ask) and _finite(bid)
-                        and p["q1_ask_min"] <= ask <= p["q1_ask_max"]
-                        and (ask - bid) <= p["q1_max_spread"]
+                        _finite(ask) and _finite(bid) and ask >= bid
+                        and float(p["q1_ask_min"]) <= float(ask) <= float(p["q1_ask_max"])
+                        and (float(ask) - float(bid)) <= float(p["q1_max_spread"]) + 1e-9
                     ):
-                        stake = round(min(float(p["q1_stake"]), safe_budget, max_order), 2)
-                        if stake >= min_stake:
-                            return {
-                                "side": side,
-                                "amount": stake,
-                                "hold_to_settlement": True,
-                                "reason": f"Q4_Q1V2_zd={z_diff:+.2f}_ask={ask:.2f}_s={stake:.2f}",
-                            }
+                        be_eff = fees.break_even_probability(min(0.99, float(ask) + float(p["slippage_buffer"])))
+                        mid_side = mid_up if side == "up" else (1.0 - mid_up)
+                        if _finite(be_eff) and be_eff < 1.0 and mid_side >= float(be_eff) - 0.025:
+                            strength = max(0.0, min(1.0, (abs(z_diff) - float(p["q1_z_diff"])) / 0.80))
+                            desired = float(p["q1_base_stake"]) + (float(p["q1_max_stake"]) - float(p["q1_base_stake"])) * strength
+                            stake = round(min(desired, safe_budget, max_order), 2)
+                            ask_sz = context.get(side + "_ask_size")
+                            if stake >= min_stake and (not _finite(ask_sz) or float(ask_sz) * float(ask) >= 1.5 * stake):
+                                return {
+                                    "side": side,
+                                    "amount": stake,
+                                    "hold_to_settlement": True,
+                                    "reason": f"Q4_Q1V3_zd={z_diff:+.2f}_ask={ask:.2f}_s={stake:.2f}",
+                                    "metadata": {"engine": "Q1_V3", "z_diff": round(z_diff, 3)},
+                                }
 
     return None

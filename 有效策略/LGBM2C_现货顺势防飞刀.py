@@ -45,7 +45,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.50,
     "entry_start": 45,
-    "entry_end": 270,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -62,7 +62,7 @@ STRATEGY = {
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
     # 现货顺势防飞刀纯持有参数
-    "min_remaining": 30.0,
+    "min_remaining": 35.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.045,
     "lcb_kappa": 0.50,
@@ -75,6 +75,11 @@ STRATEGY = {
     "min_align_basis_z": -0.20,
     "min_align_mom_10": -0.30,
     "min_align_ofi_10": -0.35,
+    # 融合 v13 无量纲路径稳定度因子（锯齿局提高 EV 门槛并降仓，稳态局适度加权）
+    "use_path_stability": True,
+    "choppy_extra_ev": 0.020,
+    "choppy_stake_mult": 0.70,
+    "stable_stake_mult": 1.15,
 }
 
 

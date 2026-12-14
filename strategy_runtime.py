@@ -15,6 +15,7 @@ CAPABILITIES = (
     "gap_safe_series", "data_quality_gate", "continuous_strategy_state",
     "spot_price_series", "account_risk_context",
     "shared_frame_cache", "spot_basis_median", "volatility_ratio",
+    "maker_limit_orders",
 )
 
 DEFAULT_MAX_GAP_MS = 8000
@@ -441,6 +442,18 @@ class FeeView:
         shares = self.buy_net_shares(1.0, ask)
         return None if not shares or shares <= 0 else 1.0 / shares
 
+    def maker_buy_net_shares(self, budget, limit_price, maker_fee_bps=0.0):
+        if not finite(limit_price) or float(limit_price) <= 0:
+            return None
+        lp = float(limit_price)
+        gross = float(budget) / lp
+        fee_value = (float(maker_fee_bps) / 10000.0) * min(lp, 1.0 - lp) * gross
+        return gross - fee_value / lp
+
+    def maker_break_even_probability(self, limit_price, maker_fee_bps=0.0):
+        shares = self.maker_buy_net_shares(1.0, limit_price, maker_fee_bps=maker_fee_bps)
+        return None if not shares or shares <= 0 else 1.0 / shares
+
 
 def statistical_features(price_view):
     """Shared gap-safe features used identically by history and live engines."""
@@ -572,12 +585,25 @@ def normalize_entry_decision(answer):
     if answer is None:
         return None
     if isinstance(answer, str):
-        return {"side": answer, "hold_to_settlement": False, "reason": "strategy_signal", "metadata": {}}
+        return {"side": answer, "hold_to_settlement": False, "order_type": "market", "reason": "strategy_signal", "metadata": {}}
     if not isinstance(answer, dict):
         raise ValueError("decide须返回up/down、指令字典或None")
     plan = dict(answer)
     if plan.get("side") not in ("up", "down"):
         raise ValueError("入场指令side只能是up或down")
+    order_type = str(plan.get("order_type") or "market").strip().lower()
+    if order_type not in ("market", "limit_post_only"):
+        raise ValueError("order_type只能是market或limit_post_only")
+    plan["order_type"] = order_type
+    if order_type == "limit_post_only":
+        lp = plan.get("limit_price")
+        if not finite(lp) or not (0.01 <= float(lp) <= 0.99):
+            raise ValueError("limit_post_only入场必须提供有效limit_price(0.01~0.99)")
+        plan["limit_price"] = round(float(lp), 4)
+        plan["ttl_seconds"] = max(2.0, float(plan.get("ttl_seconds", 12.0)))
+        plan["cancel_remaining"] = max(5.0, float(plan.get("cancel_remaining", 20.0)))
+        shock = plan.get("cancel_on_spot_shock_sigma")
+        plan["cancel_on_spot_shock_sigma"] = float(shock) if finite(shock) and float(shock) > 0 else None
     plan.setdefault("hold_to_settlement", False)
     plan.setdefault("reason", "strategy_signal")
     plan.setdefault("metadata", {})

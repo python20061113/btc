@@ -23,10 +23,10 @@ ENABLED = True
 STRATEGY = {
     "name": "X8_全因子集成_双擎旗舰",
     "mode": "momentum",
-    "allow_reentry": True,
-    "stake": 1.40,
-    "entry_start": 35,
-    "entry_end": 270,
+    "allow_reentry": False,
+    "stake": 2.00,
+    "entry_start": 120,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -48,9 +48,9 @@ STRATEGY = {
     "reentry_cooldown_seconds": 12.0,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
-    # Stage 1 剥头皮参数
-    "scalp_end": 170,
-    "scalp_min_score": 0.28,
+    # 单局纯持有锁胜（已移除纯 Taker 负期望前段剥头皮）
+    "scalp_end": 0,
+    "scalp_min_score": 9.99,
     "scalp_min_ask": 0.52,
     "scalp_max_spread": 0.01,
     "scalp_max_stake": 1.50,
@@ -60,11 +60,11 @@ STRATEGY = {
     "scalp_trail_dd": 0.04,
     "scalp_stop_pnl": -0.18,
     # Stage 2 锁胜持有参数
-    "hold_start": 175,
-    "hold_min_score": 0.35,
-    "hold_min_ask": 0.55,
+    "hold_start": 120,
+    "hold_min_score": 0.30,
+    "hold_min_ask": 0.50,
     "hold_min_edge": 0.04,
-    "hold_max_stake": 3.00,
+    "hold_max_stake": 3.50,
 }
 
 _SQRT_5 = math.sqrt(5.0)
@@ -178,8 +178,8 @@ def decide(context):
         return None
 
     rstate = context["state"]["round"]
-    entries = int(rstate.get("x8_entries", 0))
-    spent = float(rstate.get("x8_spent", 0.0))
+    entries = int(rstate.get("_filled_entries", 0))
+    spent = float(rstate.get("_filled_spent", 0.0))
     if entries >= int(p["max_trades_per_round"]):
         return None
     round_rem_budget = float(p["max_round_spend"]) - spent
@@ -211,7 +211,8 @@ def decide(context):
     else:
         f_flow = 0.0
     f_trend = _efficiency_trend(price)
-    f_quality = _jump_quality(price)
+    spot_view = context.get("spot")
+    f_quality = _jump_quality(spot_view if (spot_view is not None and len(spot_view.points(180)) >= 20) else price)
 
     score = (0.45 * f_pricing + 0.25 * f_flow + 0.30 * f_trend) * f_quality
     side = "up" if score > 0 else "down"
@@ -265,9 +266,6 @@ def decide(context):
     ask_size = context.get(side + "_ask_size")
     if _finite(ask_size) and float(ask_size) * float(ask) < 1.5 * stake:
         return None
-
-    rstate["x8_entries"] = entries + 1
-    rstate["x8_spent"] = round(spent + stake, 4)
 
     return {
         "side": side,

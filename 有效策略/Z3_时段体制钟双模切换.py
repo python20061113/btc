@@ -71,6 +71,17 @@ _UTC_BUCKET_MULTIPLIERS = {
 }
 
 
+_SQRT_5 = math.sqrt(5.0)
+_SCALE_T5 = math.sqrt(5.0 / 3.0)
+
+
+def _t5_cdf(x):
+    r = math.sqrt(x * x + 5.0)
+    s = x / r
+    c = _SQRT_5 / r
+    return 0.5 + (math.atan2(x, _SQRT_5) + s * c + (2.0 / 3.0) * s * (c ** 3)) / math.pi
+
+
 def _finite(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
@@ -135,18 +146,31 @@ def decide(context):
     if not all(_finite(x) for x in (ref, target, remaining)) or remaining <= 10.0 or price is None or fees is None:
         return None
 
-    regime_stats = _path_regime(price)
+    spot_view = context.get("spot")
+    reg_src = spot_view if (spot_view is not None and getattr(spot_view, "has_continuous", lambda s: False)(180)) else price
+    regime_stats = _path_regime(reg_src)
     if regime_stats is None:
         return None
     vr, er = regime_stats
 
     bucket, trend_mult, mr_mult, is_handover = _clock_context(price.now_ms)
-    dist = float(ref) - float(target)
+    spot_price = context.get("spot_price")
+    fair_px = float(ref)
+    if _finite(spot_price) and spot_view is not None:
+        pts_b = spot_view.points(60)
+        diffs = []
+        for st, sp in pts_b[::2]:
+            if _finite(sp):
+                rv = price.value_at_ms(st, max_age_ms=3000)
+                if _finite(rv):
+                    diffs.append(float(sp) - float(rv))
+        basis_med = statistics.median(diffs) if len(diffs) >= 5 else context.get("spot_basis")
+        if _finite(basis_med):
+            fair_px = float(spot_price) - float(basis_med)
+
+    dist = fair_px - float(target)
     if dist == 0.0:
         return None
-
-    spot_price = context.get("spot_price")
-    spot_view = context.get("spot")
 
     mode_chosen = None
     side = None
@@ -167,8 +191,8 @@ def decide(context):
                 desired_stake = float(p["trend_stake"])
                 hold_flag = True
 
-    # 2. 均值回归模式（实时 VR/ER 优先）
-    elif vr <= float(p["base_mr_vr"]) * mr_mult:
+    # 2. 均值回归模式（修复符号方向：亚盘 mr_mult=0.90 应放宽 VR 上限 base_mr_vr/mr_mult）
+    elif vr <= float(p["base_mr_vr"]) / max(0.5, float(mr_mult)):
         z120 = price.zscore(120)
         chg_5 = price.change(5)
         fade_dir = -1.0 if dist > 0 else 1.0
@@ -204,9 +228,20 @@ def decide(context):
     if not (ask_min <= float(ask) <= ask_max) or (float(ask) - float(bid)) > float(p["mode_max_spread"]) + 1e-9:
         return None
 
-    be = fees.break_even_probability(float(ask))
+    be = fees.break_even_probability(min(0.99, float(ask) + 0.01))
     if not _finite(be) or be >= 1.0:
         return None
+    rv_180 = reg_src.realized_volatility(window_seconds=180, min_samples=20)
+    rv_30 = reg_src.realized_volatility(window_seconds=30, min_samples=8)
+    valid_v = [float(v) for v in (rv_180, rv_30) if _finite(v) and v > 0.05]
+    if not valid_v:
+        return None
+    sigma_eff = max(valid_v)
+    p_up = _t5_cdf((dist / (sigma_eff * math.sqrt(float(remaining)))) * _SCALE_T5)
+    p_side = p_up if side == "up" else (1.0 - p_up)
+    if p_side - float(be) < 0.025:
+        return None
+    hold_flag = True
 
     stake = round(min(desired_stake, max_order, safe_budget), 2)
     if stake < min_stake:

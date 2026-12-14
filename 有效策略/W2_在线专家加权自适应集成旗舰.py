@@ -27,10 +27,10 @@ ENABLED = True
 STRATEGY = {
     "name": "W2_在线专家加权_自适应集成",
     "mode": "momentum",
-    "allow_reentry": True,
-    "stake": 1.50,
-    "entry_start": 35,
-    "entry_end": 270,
+    "allow_reentry": False,
+    "stake": 2.00,
+    "entry_start": 120,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -56,15 +56,15 @@ STRATEGY = {
     "reentry_cooldown_seconds": 25.0,
     "min_stake": 1.00,
     "daily_safety_buffer": 0.50,
-    # Stage 1 剥头皮 & Stage 2 持有
-    "scalp_end": 170,
-    "scalp_min_score": 0.26,
+    # 纯持有集成（已移除高摩擦前段 Taker 剥头皮并修复 Stage2 误强平与前视 Bug）
+    "scalp_end": 0,
+    "scalp_min_score": 9.99,
     "scalp_max_spread": 0.01,
     "scalp_max_stake": 1.50,
-    "hold_start": 175,
-    "hold_min_score": 0.32,
-    "hold_min_edge": 0.055,
-    "hold_max_stake": 3.00,
+    "hold_start": 120,
+    "hold_min_score": 0.28,
+    "hold_min_edge": 0.045,
+    "hold_max_stake": 3.50,
     "scalp_tp_min": 0.15,
     "scalp_tp_ratio": 0.12,
     "scalp_trail_arm": 0.10,
@@ -225,15 +225,16 @@ def _sync_online_weights(context, expert_scores, mid_up):
                 if _finite(fin) and _finite(tgt) and fin != tgt:
                     y = 1.0 if fin > tgt else 0.0
                     qs = rec["qs"]
+                    # 先用更新前（严格因果）的权重计算本局组合 Brier，杜绝样本内前视偏差
+                    ens_q_oos = sum(w * q for w, q in zip(sess["weights"], qs))
+                    sess["ens_brier"].append((y - ens_q_oos) ** 2)
+                    sess["mkt_brier"].append((y - rec["mid_up"]) ** 2)
                     new_w = []
                     for w, q in zip(sess["weights"], qs):
                         loss = (y - q) ** 2
                         new_w.append(max(1e-4, w * math.exp(-lr * loss)))
                     tot = sum(new_w)
                     sess["weights"] = [w / tot for w in new_w]
-                    ens_q = sum(w * q for w, q in zip(sess["weights"], qs))
-                    sess["ens_brier"].append((y - ens_q) ** 2)
-                    sess["mkt_brier"].append((y - rec["mid_up"]) ** 2)
                     if len(sess["ens_brier"]) > 60:
                         sess["ens_brier"].pop(0)
                         sess["mkt_brier"].pop(0)
@@ -281,8 +282,8 @@ def decide(context):
         return None
 
     rstate = context["state"]["round"]
-    entries = int(rstate.get("w2_entries", 0))
-    spent = float(rstate.get("w2_spent", 0.0))
+    entries = int(rstate.get("_filled_entries", 0))
+    spent = float(rstate.get("_filled_spent", 0.0))
     if entries >= int(p["max_trades_per_round"]):
         return None
     round_rem = float(p["max_round_spend"]) - spent
@@ -367,13 +368,10 @@ def decide(context):
     if _finite(ask_size) and float(ask_size) * float(ask) < 1.5 * stake:
         return None
 
-    rstate["w2_entries"] = entries + 1
-    rstate["w2_spent"] = round(spent + stake, 4)
-
     return {
         "side": side,
         "amount": stake,
-        "hold_to_settlement": False,
+        "hold_to_settlement": hold_flag,
         "reason": f"W2_{'hold' if hold_flag else 'scalp'}_sc={comp_score:+.2f}_c={consensus:.2f}",
         "metadata": {
             "stage": "hold" if hold_flag else "scalp",

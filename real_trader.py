@@ -622,6 +622,98 @@ class PredictRealClient:
         return dict(totals,order_id=created.get('orderId'),order_hash=order_hash,status=status,
                     market_id=int(market_id),logical_side=logical_side,action=action)
 
+    def _prepare_limit_order(self, market_id, logical_side, action, value_or_shares, limit_price, post_only=True):
+        from predict_sdk import BuildOrderInput, LimitHelperInput, Side
+        market = self.market(market_id)
+        outcomes = market.get("outcomes") or []
+        yes = next((item for item in outcomes if int(item.get("indexSet", 0)) == 1), None)
+        no = next((item for item in outcomes if int(item.get("indexSet", 0)) == 2), None)
+        if not yes or not no or not yes.get("onChainId") or not no.get("onChainId"):
+            raise PredictAPIError("市场结果代币信息不完整", safe_to_skip=True)
+        yes_name = str(yes.get("name", "")).strip().lower()
+        yes_up = yes_name in ("up", "涨", "上涨")
+        wants_yes = (logical_side == "up") == yes_up
+        outcome = yes if wants_yes else no
+        lp = round(max(0.01, min(0.99, float(limit_price))), 4)
+        price_wei = int(round(lp * WEI))
+        sdk_side = Side.BUY if action == "buy" else Side.SELL
+        if action == "buy":
+            qty_wei = int(round((float(value_or_shares) / lp) * WEI))
+        else:
+            req_wei = int(round(float(value_or_shares) * WEI))
+            qty_wei = self._sellable_shares_wei(market_id, outcome["onChainId"], req_wei)
+            if qty_wei <= 0:
+                raise PredictAPIError("insufficient_shares_balance: 可卖份额不足", safe_to_skip=True)
+        helper = LimitHelperInput(side=sdk_side, price_per_share_wei=price_wei, quantity_wei=qty_wei)
+        amounts = self.builder.get_limit_order_amounts(helper)
+        order = self.builder.build_order("LIMIT", BuildOrderInput(
+            side=sdk_side, token_id=outcome["onChainId"], maker_amount=amounts.maker_amount,
+            taker_amount=amounts.taker_amount, fee_rate_bps=market.get("feeRateBps", 0),
+        ))
+        typed = self.builder.build_typed_data(order, is_neg_risk=bool(market.get("isNegRisk")),
+                                              is_yield_bearing=bool(market.get("isYieldBearing")))
+        signed = self.builder.sign_typed_data_order(typed)
+        order_hash = self.builder.build_typed_data_hash(typed)
+        data = {
+            "order": self._order_payload(signed, order_hash),
+            "pricePerShare": str(amounts.price_per_share),
+            "strategy": "LIMIT",
+            "isPostOnly": bool(post_only),
+            "isFillOrKill": False,
+            "selfTradePrevention": "CANCEL_TAKER",
+        }
+        return data, amounts, market
+
+    def place_limit_order(self, market_id, logical_side, action, value_or_shares, limit_price, round_end=None, ttl_seconds=12.0, cancel_remaining=20.0, post_only=True):
+        if not self.jwt:
+            self.authenticate()
+        if round_end is not None and time.time() + float(cancel_remaining) >= float(round_end):
+            raise PredictAPIError("距离关盘不足以覆盖Maker限价挂单保护期", safe_to_skip=True)
+        data, amounts, market = self._prepare_limit_order(market_id, logical_side, action, value_or_shares, limit_price, post_only=post_only)
+        if self.audit:
+            self.audit.write("order", "准备提交Maker限价单(Post-Only)", market_id=int(market_id), side=logical_side,
+                             action=action, requested=float(value_or_shares), limit_price=float(limit_price))
+        created = self.request("POST", "/orders", {"data": data}, auth=True)["data"]
+        order_hash = created["orderHash"]
+        deadline = time.time() + max(2.0, float(ttl_seconds))
+        if round_end is not None:
+            deadline = min(deadline, float(round_end) - max(5.0, float(cancel_remaining)))
+        final = None
+        while time.time() < deadline:
+            time.sleep(0.35)
+            result = self.request("GET", "/orders/%s" % urllib.parse.quote(order_hash, safe=""), auth=True, allow_not_found=True)
+            if result is None:
+                continue
+            final = result.get("data", result)
+            status = str(final.get("status", "")).upper()
+            if status in ("FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"):
+                break
+        status = str((final or {}).get("status", "")).upper()
+        if status not in ("FILLED", "CANCELLED", "EXPIRED", "INVALIDATED"):
+            try:
+                self.request("POST", "/orders/remove-by-hash", {"data": {"hashes": [order_hash]}}, auth=True)
+            except Exception:
+                pass
+            time.sleep(0.35)
+            recheck = self.request("GET", "/orders/%s" % urllib.parse.quote(order_hash, safe=""), auth=True, allow_not_found=True)
+            if recheck is not None:
+                final = recheck.get("data", recheck)
+                status = str(final.get("status", "")).upper()
+        filled_wei = int((final or {}).get("amountFilled", 0) or 0)
+        filled = filled_wei / WEI
+        if filled <= 0:
+            if self.audit:
+                self.audit.write("liquidity", "Maker限价单未成交并已撤回", level="INFO", market_id=int(market_id),
+                                 side=logical_side, action=action, status=status or "TIMEOUT", order_hash=order_hash)
+            raise PredictAPIError("真实订单未成交：%s" % (status or "LIMIT_TTL_CANCELLED"), safe_to_skip=True)
+        actual_cost = filled * (int(amounts.price_per_share) / WEI) if action == "buy" else int(amounts.maker_amount) / WEI
+        return {
+            "order_id": created.get("orderId"), "order_hash": order_hash, "status": status or "PARTIAL_FILLED",
+            "filled_shares": filled, "gross_filled_shares": filled, "market_id": int(market_id),
+            "logical_side": logical_side, "action": action, "maker_amount": actual_cost,
+            "taker_amount": filled, "fees_usdt": 0.0, "executed_ms": int(time.time() * 1000),
+        }
+
     def _matched_amounts(self,order_hash,action,filled_wei):
         deadline=time.monotonic()+10
         while True:
@@ -1148,6 +1240,7 @@ class RealTradingPanel:
         # default 100 USDT account.
         runtime["settings"]["initial_cash"] = max(0.0, self.remote_balance)
         runtime["settings"]["latency_ms"] = 0
+        runtime["settings"]["real_limit_direct"] = True
         lookback=max(runtime["profile"]["trend_lookback"],runtime["profile"]["lookback"],runtime["profile"].get("stability_lookback_seconds",0))+15
         self.session=PaperSession(runtime,self.preload(lookback),self.ledger.daily_pnl(),datetime.now(TZ).strftime("%Y-%m-%d"))
         self.session.history_db_path = self.cb["history_db"]()
@@ -1212,6 +1305,16 @@ class RealTradingPanel:
                              snapshot_id=event.get('snapshot_id'),source_ms=event.get('source_ms'),observed_ms=int(time.time()*1000),
                              context=self.real_risk_context(round_info),approval_previously_verified=bool(self.approvals_ready),
                              note='本地账户与先前授权状态；失败后异步只读补查链上状态，不增加下单前网络请求')
+            if action=="limit_buy":
+                refusal=self.actual_risk_refusal(event,round_info)
+                if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
+                side=event["side"];amount=float(event["amount"]);lp=float(event["limit_price"])
+                result=self.client.place_limit_order(
+                    mid,side,"buy",amount,lp,round_info["end"],
+                    ttl_seconds=float(event.get("ttl_seconds",12.0)),
+                    cancel_remaining=float(event.get("cancel_remaining",20.0)),post_only=True)
+                self.ledger.add(rid,mid,side,"limit_buy",amount,result=result)
+                return {"kind":"buy","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":0.0,"executed_ms":result.get("executed_ms"),"result":result}
             if action=="buy":
                 refusal=self.actual_risk_refusal(event,round_info)
                 if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
@@ -1256,9 +1359,9 @@ class RealTradingPanel:
                             end=round_info.get('end'),reason='交易所当前不接受市价成交；跳过当前市场，继续看盘',
                             rejection_code=getattr(error,'api_error',None),market_restricted=True)
             soft_keys = ("信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
-            if (action in ("buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
+            if (action in ("buy", "limit_buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
                     and any(k.lower() in msg.lower() for k in soft_keys)):
-                return {"kind": "skipped", "action": action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
+                return {"kind": "skipped", "action": "buy" if action == "limit_buy" else action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
             raise
 
     def dispatch_real_event(self,event,round_info):
@@ -1456,11 +1559,11 @@ class RealTradingPanel:
                              category='risk_status' if event_kind=='risk_status' else 'strategy',
                              level='WARNING' if event_kind=='risk_status' and event.get('blocked') else 'INFO',
                              event_kind=event_kind, event_data=event_details)
-                if event_kind=="buy" and self.actual_positions:
+                if event_kind in ("buy","limit_buy") and self.actual_positions:
                     self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
-                    if self.session: self.session.position=None; self.session.pending=None
+                    if self.session: self.session.position=None; self.session.pending=None; self.session.resting_order=None
                     continue
-                if event_kind in ("buy","sell","flip"):
+                if event_kind in ("buy","limit_buy","sell","flip"):
                     self.dispatch_real_event(event,snapshot["round"]);break
                 if event_kind=="settlement" and self.actual_positions:
                     self.settle_expired_real_positions(snapshot, settlement_event=event)

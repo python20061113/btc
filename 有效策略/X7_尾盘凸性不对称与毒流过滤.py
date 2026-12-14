@@ -11,7 +11,15 @@
 4. 盘口订单流（OFI_10 >= -0.20）+ 短线 10s 未明显逆转 + t4 含滑点净期望 Edge >= 0.035。
 5. 0.25x 分数凯利仓位 + API v3 账户日内风控约束。
 """
+import importlib.util
 import math
+import statistics
+from pathlib import Path
+
+_PS_PATH = Path(__file__).resolve().with_name("_path_stability_factor.py")
+_PS_SPEC = importlib.util.spec_from_file_location("_btc_path_stability_factor", str(_PS_PATH))
+_PS_MOD = importlib.util.module_from_spec(_PS_SPEC)
+_PS_SPEC.loader.exec_module(_PS_MOD)
 
 ENABLED = True
 
@@ -19,8 +27,8 @@ STRATEGY = {
     "name": "X7_尾盘凸性_防毒流锁胜",
     "mode": "momentum",
     "stake": 2.40,
-    "entry_start": 215,
-    "entry_end": 278,
+    "entry_start": 205,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -36,8 +44,8 @@ STRATEGY = {
     "flip_min_impulse": 9999.0,
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
-    # 尾盘防毒流参数
-    "min_remaining": 22.0,
+    # 尾盘防毒流与防结算操纵参数（严格避开最后 35s，规避尾盘 10s 现货操纵）
+    "min_remaining": 35.0,
     "max_vol_expansion": 2.0,
     "min_z_lead": 1.25,
     "min_ofi_10": -0.20,
@@ -98,14 +106,20 @@ def decide(context):
     ):
         return None
 
+    spot_view = context.get("spot")
     rv_180 = price.realized_volatility(window_seconds=180, min_samples=20)
     rv_15 = price.realized_volatility(window_seconds=15, min_samples=5)
-    if not _finite(rv_180) or rv_180 <= 0.05:
+    sp_180 = spot_view.realized_volatility(window_seconds=180, min_samples=20) if spot_view is not None else None
+    sp_15 = spot_view.realized_volatility(window_seconds=15, min_samples=5) if spot_view is not None else None
+    base_180 = max([float(v) for v in (rv_180, sp_180) if _finite(v) and v > 0.05] or [0.0])
+    if base_180 <= 0.05:
         return None
-    if _finite(rv_15) and float(rv_15) / float(rv_180) > float(p["max_vol_expansion"]):
+    if _finite(rv_15) and _finite(rv_180) and rv_180 > 0.05 and float(rv_15) / float(rv_180) > float(p["max_vol_expansion"]):
+        return None
+    if _finite(sp_15) and _finite(sp_180) and sp_180 > 0.05 and float(sp_15) / float(sp_180) > float(p["max_vol_expansion"]):
         return None
 
-    sigma_eff = max(float(rv_180), float(rv_15) if _finite(rv_15) else 0.0)
+    sigma_eff = max([base_180] + [float(v) for v in (rv_15, sp_15) if _finite(v)])
     denom = sigma_eff * math.sqrt(float(remaining))
     if denom <= 0:
         return None
@@ -120,7 +134,19 @@ def decide(context):
 
     spot_price = context.get("spot_price")
     if _finite(spot_price):
-        z_spot = (float(spot_price) - float(target)) / denom
+        fair_spot = float(spot_price)
+        if spot_view is not None:
+            pts_b = spot_view.points(60)
+            diffs = []
+            for st, sp in pts_b[::2]:
+                if _finite(sp):
+                    rv = price.value_at_ms(st, max_age_ms=3000)
+                    if _finite(rv):
+                        diffs.append(float(sp) - float(rv))
+            basis_med = statistics.median(diffs) if len(diffs) >= 5 else context.get("spot_basis")
+            if _finite(basis_med):
+                fair_spot = float(spot_price) - float(basis_med)
+        z_spot = (fair_spot - float(target)) / denom
         if z_spot * direction <= 0 or abs(z_spot) < float(p["min_z_lead"]):
             return None
         eff_z = min(eff_z, abs(z_spot))
@@ -152,8 +178,16 @@ def decide(context):
     if edge < float(p["min_edge"]):
         return None
 
+    # 融合 v13 无量纲路径稳定度因子：剔除锯齿扫盘局，稳态单边局适度放行加权
+    ps = _PS_MOD.compute_path_stability(context, window_seconds=150.0, band_sigma_mult=0.35)
+    stab_mult = 1.0
+    if ps is not None:
+        if ps["is_choppy"]:
+            return None
+        stab_mult = 0.75 + 0.35 * ps["stability_score"]
+
     kelly_f = float(p["kelly_fraction"]) * edge / max(1e-6, 1.0 - float(be_eff))
-    raw_stake = kelly_f * float(p["kelly_bankroll"])
+    raw_stake = kelly_f * float(p["kelly_bankroll"]) * stab_mult
     stake = round(min(float(p["max_stake"]), max_order, safe_budget, raw_stake), 2)
     if stake < min_stake:
         return None

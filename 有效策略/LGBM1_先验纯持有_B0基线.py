@@ -46,7 +46,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.00,
     "entry_start": 30,
-    "entry_end": 275,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -63,7 +63,7 @@ STRATEGY = {
     "continuous_lookback_seconds": 180,
     "min_clean_rounds": 0,
     # B0 对照专属参数
-    "min_remaining": 25.0,
+    "min_remaining": 35.0,
     "slippage_buffer": 0.01,
     "min_ev": 0.040,
     "min_stake": 1.00,

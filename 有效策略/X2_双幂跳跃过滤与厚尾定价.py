@@ -12,6 +12,7 @@
 5. 跳跃惩罚分数凯利动态仓位，严格遵守 API v3 账户风控与单日护栏。
 """
 import math
+import statistics
 
 ENABLED = True
 
@@ -20,7 +21,7 @@ STRATEGY = {
     "mode": "momentum",
     "stake": 2.20,
     "entry_start": 120,
-    "entry_end": 270,
+    "entry_end": 265,
     "lookback": 15,
     "trend_lookback": 180,
     "min_speed": 0.0,
@@ -125,47 +126,60 @@ def decide(context):
     target = context.get("target")
     remaining = context.get("remaining")
     price = context.get("price")
+    spot_view = context.get("spot")
     fees = context.get("fees")
     book = context.get("book")
-    if not all(_finite(x) for x in (ref, target, remaining)) or remaining <= 5.0 or price is None or fees is None:
+    if not all(_finite(x) for x in (ref, target, remaining)) or remaining <= 15.0 or price is None or fees is None:
         return None
 
-    metrics = _bipower_metrics(price, int(p["bv_window"]), int(p["sample_step_ms"]))
+    # 优先使用连续高频币安现货计算双幂变差，避免 Chainlink 阶梯零增量虚高跳跃占比
+    bpv_src = spot_view if (spot_view is not None and len(spot_view.points(int(p["bv_window"]))) >= 20) else price
+    metrics = _bipower_metrics(bpv_src, int(p["bv_window"]), int(p["sample_step_ms"]))
     if metrics is None:
         return None
     sigma_c, jump_ratio = metrics
     if jump_ratio > float(p["max_jump_ratio"]):
         return None
 
-    rv_60 = price.realized_volatility(window_seconds=60, min_samples=10)
+    rv_60 = bpv_src.realized_volatility(window_seconds=60, min_samples=10)
+    rf_180 = price.realized_volatility(window_seconds=180, min_samples=20)
+    cand_vols = [sigma_c]
     if _finite(rv_60):
-        sigma_eff = max(sigma_c, 0.85 * float(rv_60))
-    else:
-        sigma_eff = sigma_c
+        cand_vols.append(0.90 * float(rv_60))
+    if _finite(rf_180):
+        cand_vols.append(float(rf_180))
+    sigma_eff = max(cand_vols)
     if sigma_eff <= 0.05:
         return None
 
-    slope_30 = price.slope(30)
-    if _finite(slope_30):
-        capped_slope = max(-0.5 * sigma_eff, min(0.5 * sigma_eff, float(slope_30)))
-        drift = capped_slope * min(float(remaining), 20.0) * 0.35
-    else:
-        drift = 0.0
+    # 去偏领跑现货无漂移定价（剔除滞后 Chainlink 斜率外推噪音）
+    spot_price = context.get("spot_price")
+    fair_px = float(ref)
+    if _finite(spot_price) and spot_view is not None:
+        pts_b = spot_view.points(60)
+        diffs = []
+        for st, sp in pts_b[::2]:
+            if _finite(sp):
+                rv = price.value_at_ms(st, max_age_ms=3000)
+                if _finite(rv):
+                    diffs.append(float(sp) - float(rv))
+        basis_med = statistics.median(diffs) if len(diffs) >= 5 else context.get("spot_basis")
+        if _finite(basis_med):
+            fair_px = float(spot_price) - float(basis_med)
 
     denom = sigma_eff * math.sqrt(float(remaining))
     if denom <= 0:
         return None
-    z_adj = (float(ref) + drift - float(target)) / denom
+    z_adj = (fair_px - float(target)) / denom
     p_up = _t4_cdf(z_adj * _SCALE_T4)
 
     side = "up" if p_up >= 0.5 else "down"
     p_side = p_up if side == "up" else (1.0 - p_up)
     direction = 1.0 if side == "up" else -1.0
 
-    spot_price = context.get("spot_price")
-    if _finite(spot_price):
-        if (float(spot_price) - float(target)) * direction < -0.25 * denom:
-            return None
+    # 去偏现货与参考价不发生严重逆向背离
+    if (fair_px - float(target)) * direction < -0.20 * denom:
+        return None
 
     ask = context.get(side + "_ask")
     bid = context.get(side + "_bid")

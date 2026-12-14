@@ -92,6 +92,11 @@ None
 {
     "side": "up",                    # 只能是 "up" 或 "down"
     "amount": 3.0,                   # 可选，省略则用 STRATEGY["stake"]
+    "order_type": "market",          # 可选："market"（默认 Taker FOK）或 "limit_post_only"（Maker 0%费率被动挂单）
+    "limit_price": 0.62,             # 仅 limit_post_only 必填：严格低于 best_ask 的挂单价 (0.01~0.99)
+    "ttl_seconds": 12.0,             # 仅 limit_post_only 可选：挂单最长存活秒数，超时自动撤单
+    "cancel_remaining": 20.0,        # 仅 limit_post_only 可选：距离关盘 <= N 秒强制撤单（防尾盘操纵）
+    "cancel_on_spot_shock_sigma": 1.4,  # 仅 limit_post_only 可选：挂单期间现货不利冲击 >= k*sigma*sqrt(age) 立即撤单
     "hold_to_settlement": True,      # True=持有到期结算，跳过普通卖出与时间退出
     "reason": "signal_reason",
     "metadata": {"score": 0.85},     # 会原样传递给 should_exit()
@@ -136,8 +141,8 @@ acct["daily_remaining_risk"]  # 当日距离爆仓线剩余安全额度 = max(0,
 - `context["price"]`：Chainlink 参考价 `PriceSeriesView`（断安全，断点后自动重新计时）。
 - `context["book"]`：`BookSeriesView`（`.current` / `.snapshots(window)` / `.spread(side)` / `.imbalance(side)` / `.order_flow_imbalance(side, window)`）。
 - `context["rounds"]`：`RoundHistoryView`（`.at_elapsed(elapsed, lookback_seconds)` 返回 `{"start", "target", "probe", "final", "distance", "lead", "winner", "stable"}`；`.stability(...)`）。
-- `context["fees"]`：`FeeView`（`.buy_net_shares(budget, ask)`、`.break_even_probability(ask)`）。
-- `context["state"]`：`round`（换局清空）、`continuous`（断点清空）、`session`（全程保留）。
+- `context["fees"]`：`FeeView`（`.buy_net_shares(budget, ask)`、`.break_even_probability(ask)`、`.maker_buy_net_shares(budget, limit_price)`、`.maker_break_even_probability(limit_price)`）。
+- `context["state"]`：`round`（换局清空；引擎成交后自动维护 `_filled_entries` 与 `_filled_spent`）、`continuous`（断点清空）、`session`（全程保留）。
 
 ---
 

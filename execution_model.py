@@ -9,6 +9,8 @@ REFERENCE_EVENT_MAX_AGE_MS = 10000
 REFERENCE_RECV_MAX_AGE_MS = 6000
 DEFAULT_SLIPPAGE_BPS = 200
 PRE_CLOSE_BUY_GUARD_MS = 10000
+MAKER_FEE_BPS = 0.0
+MAKER_MIN_REST_MS = 1000
 # Live paper and historical replay both make their once-per-second decision at
 # this phase. Keep it here so the two independently running engines cannot
 # silently drift apart.
@@ -135,3 +137,40 @@ def market_speed_bump_ms(market, now_ms=None):
         return max(0, int(delay))
     except (TypeError, ValueError):
         return 0
+
+
+def round_tick_down(price, tick=0.01):
+    """Floor a probability price onto the exchange tick grid."""
+    if price is None or not math.isfinite(float(price)):
+        return None
+    t = max(1e-4, float(tick))
+    val = math.floor(float(price) / t + 1e-9) * t
+    return round(max(t, min(1.0 - t, val)), 4)
+
+
+def maker_post_only_valid(limit_price, ask_levels):
+    """Strict Post-Only check: limit buy must rest strictly below current best ask."""
+    if limit_price is None or not ask_levels:
+        return False
+    best_ask = float(ask_levels[0][0])
+    return 0.01 <= float(limit_price) < best_ask - 1e-9
+
+
+def maker_buy_filled(limit_price, budget, ask_levels, fee_bps=MAKER_FEE_BPS, strict_cross=True, breakdown=None):
+    """Conservative passive Maker buy fill check (0% default fee, strict cross clearance)."""
+    if limit_price is None or budget is None or float(budget) <= 0 or not ask_levels:
+        return None
+    lp = float(limit_price)
+    best_ask = float(ask_levels[0][0])
+    if strict_cross:
+        if best_ask > lp + 1e-9:
+            return None
+    else:
+        if best_ask > lp + 0.01 + 1e-9:
+            return None
+    gross = float(budget) / lp
+    fee_val = (float(fee_bps) / 10000.0) * min(lp, 1.0 - lp) * gross
+    net_shares = gross - fee_val / lp
+    if breakdown is not None:
+        breakdown['fees_usdt'] = fee_val
+    return net_shares if net_shares > 0 else None
