@@ -43,7 +43,12 @@ class RealAuditLog:
 
     def __init__(self, folder):
         self.folder = Path(folder)
-        self.folder.mkdir(parents=True, exist_ok=True)
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            fallback = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "BTCReplay" / "data" / "真实交易日志"
+            fallback.mkdir(parents=True, exist_ok=True)
+            self.folder = fallback
         self.lock = threading.RLock()
         self._secret_values = ()
 
@@ -826,7 +831,12 @@ class PredictRealClient:
 class RealLedger:
     def __init__(self, path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            fallback = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / ".local" / "share"))) / "BTCReplay" / "data" / "真实盘账本" / self.path.name
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            self.path = fallback
         db = self.connect()
         try:
             db.executescript("""

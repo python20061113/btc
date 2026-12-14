@@ -51,6 +51,26 @@ ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else P
 TZ=timezone(timedelta(hours=8))
 USER_DIR=Path(os.environ.get('LOCALAPPDATA',str(Path.home()/'.local'/'share')))/'BTCReplay'
 USER_DIR.mkdir(parents=True,exist_ok=True)
+
+
+def default_data_root():
+ return Path(r'E:\预测数据') if Path('E:\\').exists() else (USER_DIR/'data')
+
+
+def default_database_path():
+ for candidate in (Path(r'E:\预测数据\BTC五分钟_当前长期数据.sqlite'),Path(r'D:\BTC五分钟_当前长期数据\BTC五分钟_当前长期数据.sqlite')):
+  if candidate.is_file():
+   return str(candidate)
+ return str(default_data_root()/'BTC五分钟_当前长期数据.sqlite')
+
+
+def default_strategy_folder():
+ for candidate in (ROOT/'有效策略',ROOT/'BTC'/'有效策略',ROOT/'btc_recorder_v2'/'有效策略',Path.cwd()/'有效策略'):
+  if candidate.is_dir():
+   return str(candidate)
+ return str(ROOT/'有效策略')
+
+
 CONFIG=USER_DIR/'settings.json'
 MAX_IMPUTED_SAMPLE_SECONDS=2
 STRATEGY_SIGNALS={}
@@ -58,7 +78,7 @@ STRATEGY_EXITS={}
 STRATEGY_SIZERS={}
 SAFETY_MODULE=None
 DEFAULTS={
- 'database':r'E:\预测数据\BTC五分钟_当前长期数据.sqlite','output':'',
+ 'database':default_database_path(),'output':'',
  'day':'','coverage_mode':'window','initial_cash':100.0,'latency_ms':1000,'signal_max_age_seconds':2,
  'fee_bps_override':None,'slippage_bps':BUILTIN_SAFETY.REAL_EXECUTION['slippage_bps'],'beijing_hours':[],
  'profiles':[
@@ -1491,9 +1511,7 @@ def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
  settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
  # Migrate only when this new build is launched by the user, never while editing files.
- local_strategies=ROOT/'有效策略'
- if not local_strategies.is_dir() and (ROOT/'btc_recorder_v2'/'有效策略').is_dir():
-  local_strategies=ROOT/'btc_recorder_v2'/'有效策略'
+ local_strategies=Path(default_strategy_folder())
  settings.setdefault('strategy_folder',str(local_strategies))
  if settings.get('_letter_selector_revision',0)<1 and any(local_strategies.glob('A1.0_*.py')):
   settings['strategy_folder']=str(local_strategies)
@@ -2019,8 +2037,8 @@ class DesktopApp:
   self.real_panel=RealTradingPanel(self.real_host,tk,ttk,dict(
    profiles=lambda:self.settings['profiles'],runtime=self.live_runtime,
    history_db=lambda:self.dataset['path'] if self.dataset and self.dataset.get('kind')=='sqlite' else self.settings.get('database',''),
-   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:Path(r'E:\预测数据\真实盘账本\real_trading.sqlite'),
-   log_dir=lambda:Path(r'E:\预测数据\真实交易日志')))
+   config_path=lambda:USER_DIR/'real_trading.json',ledger_path=lambda:default_data_root()/'真实盘账本'/'real_trading.sqlite',
+   log_dir=lambda:default_data_root()/'真实交易日志'))
   self.show_mode('history')
   self.install_drop();root.after(100,self.poll);root.after(150,lambda:self.reload_strategies(quiet=True))
   root.after(250,self.load_default_database)
