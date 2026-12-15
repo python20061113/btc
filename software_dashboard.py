@@ -440,7 +440,7 @@ def make_live_panel(Base, PaperSession, timezone):
                                  unrealized_pnl=floating,closed_rounds=count,winning_rounds=session.wins,losing_rounds=session.losses,
                                  win_rate=session.wins/count if count else None,max_realized_drawdown=session.max_drawdown,
                                  risk_status=status,day=session.daily_key,day_fees=session.fees_by_day.get(session.daily_key,0.),
-                                 entry_available=budget.get('available'),risk_note=budget.get('text','')+('｜叠加真实账户额度约束' if session.real_account_constraint else ''),
+                                 entry_available=budget.get('available'),risk_note=budget.get('text',''),
                                  day_uncertain=session.unresolved_by_day.get(session.daily_key,0),liquidation_time=trigger,liquidation_loss=loss,
                                  daily_realized=session.daily_realized,cash=session.cash,fees_usdt=session.fees_usdt,unresolved=session.unresolved_count,
                                  position=copy.deepcopy(session.position),pending=copy.deepcopy(session.pending),

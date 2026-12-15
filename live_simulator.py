@@ -869,7 +869,7 @@ class PaperSession:
         if self._entry_status_second != strategy_second:
             self._entry_status_second = strategy_second
             self.entry_status = entry_budget_status(self.profile, self.account_snapshot())
-            marker = (self.entry_status['blocked'], self.entry_status['reason'], bool(self.real_account_constraint))
+            marker = (self.entry_status['blocked'], self.entry_status['reason'])
             if marker != self._entry_status_key:
                 previous = self._entry_status_key
                 self._entry_status_key = marker
@@ -1438,11 +1438,6 @@ class PaperSession:
         if self.account_provider is not None:
             actual = self.account_provider()
             return build_account_context(actual["available_cash"], actual["daily_realized_pnl"], actual["total_realized_pnl"], limits)
-        actual = self.real_account_constraint
-        if actual:
-            return build_account_context(min(self.cash, actual['available_cash']),
-                min(self.daily_realized, actual['daily_realized_pnl']),
-                min(self.realized, actual['total_realized_pnl']), limits)
         return build_account_context(self.cash, self.daily_realized, self.realized, limits)
 
 
