@@ -806,9 +806,22 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    details={}
    ex_p,ex_q=h.top_of_book(b,side,True)
    if ex_p is not None and ex_q is not None and 0.0<ex_p<1.0 and ex_p<=limit_price+1e-12 and ex_q>=amount/ex_p:
+    arrival_best_ask=float(ex_p)
+    min_ask_floor=p.get('min_entry_ask')
+    if min_ask_floor is not None and arrival_best_ask<float(min_ask_floor)-0.05-1e-9:
+     result['reason']='flash_crash_below_min_ask'
+     if not allow_reentry:break
+     continue
     qty=buy(((ex_p,ex_q),),amount,fee,details)
    else:
     raw_asks=h.levels(b,side,True);exec_asks=filter_buy_levels(raw_asks,limit_price)
+    arrival_best_ask=float(exec_asks[0][0]) if exec_asks else None
+    min_ask_floor=p.get('min_entry_ask')
+    if arrival_best_ask is not None and min_ask_floor is not None and arrival_best_ask<float(min_ask_floor)-0.05-1e-9:
+     del raw_asks
+     result['reason']='flash_crash_below_min_ask'
+     if not allow_reentry:break
+     continue
     qty=buy(exec_asks,amount,fee,details)
    if qty is None:
     if 'raw_asks' not in locals():raw_asks=h.levels(b,side,True)
@@ -823,7 +836,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    strategy_state['round']['_filled_spent']=float(strategy_state['round'].get('_filled_spent',0.0))+amount
    result.update(status='holding',reason='',entry_time=local(arrival/1000),side=side,cost=cost,
     entry_reference=info['reference'],entry_distance=info['distance'],entry_impulse=info['impulse'],entry_speed=info['speed'],
-    entry_ask=ask_p,entry_bid=bid_p)
+    entry_ask=arrival_best_ask if arrival_best_ask is not None else ask_p,entry_bid=bid_p)
    trace.append(dict(time=local(ms/1000),event='buy',side=side,amount=amount,net_shares=qty))
    continue
   if ms<entry_ms:continue

@@ -1029,7 +1029,7 @@ class PaperSession:
                 round_id=round_info["id"],
             )
         limit_price = buy_limit_price(ask, self._slippage_bps())
-        self.pending = {"kind": "buy", "due_ms": now_ms + latency, "round_id": round_info["id"], "side": side, "amount": amount, "entry_elapsed": elapsed, "info": info, "plan": plan, "limit_price":limit_price}
+        self.pending = {"kind": "buy", "due_ms": now_ms + latency, "round_id": round_info["id"], "side": side, "amount": amount, "entry_elapsed": elapsed, "info": info, "plan": plan, "limit_price":limit_price, "decision_ask": ask}
         safety_reentry = bool((getattr(self.safety, "LIMITS", None) or {}).get("allow_reentry", False))
         if not (safety_reentry and self.profile.get("allow_reentry")):
             self.traded_rounds.add(round_info["id"])
@@ -1132,6 +1132,9 @@ class PaperSession:
                 if pending['amount'] > budget['available']+1e-9:
                     return [self.event('cancel','订单到达时额度不足，取消模拟买入', **{k:v for k,v in budget.items() if k!='text'})]
                 buy_levels = filter_buy_levels(buy_levels, pending.get('limit_price'))
+                min_ask_floor = self.profile.get("min_entry_ask")
+                if buy_levels and min_ask_floor is not None and float(buy_levels[0][0]) < float(min_ask_floor) - 0.05 - 1e-9:
+                    return [self.event("cancel", "订单到达时盘口闪跌破策略最低买价保护(%.3f < %.3f)，取消模拟成交" % (float(buy_levels[0][0]), float(min_ask_floor) - 0.05))]
             details = {}
             quantity = buy(buy_levels, pending["amount"], fee, details)
             if quantity is None:
@@ -1151,7 +1154,8 @@ class PaperSession:
                 "entry_reference_event_ms": (snapshot.get("reference") or {}).get("event_ms")}
             self.trade_count += 1
             return [self.event("buy", "模拟买%s %.2f USDT" % ("涨" if pending["side"] == "up" else "跌", pending["amount"]),
-                               amount=pending["amount"], side=pending["side"], round_id=round_info["id"])]
+                               amount=pending["amount"], side=pending["side"], round_id=round_info["id"],
+                               limit_price=pending.get("limit_price"), decision_ask=pending.get("decision_ask"))]
         position = self.position
         if not position:
             return []
@@ -1183,7 +1187,7 @@ class PaperSession:
             return [self.event("flip", "模拟换边：先买%s %.2f USDT，再卖出原%s仓" %
                                ("涨" if other == "up" else "跌", amount, "涨" if old_side == "up" else "跌"),
                                old_side=old_side, new_side=other, amount=amount, old_return=old_return,
-                               round_id=round_info["id"])]
+                               round_id=round_info["id"], buy_limit_price=pending.get("buy_limit_price"))]
         details = {}
         raw_sell = levels(snapshot["book"], round_info, position["side"], False)
         sell_lvls = filter_sell_levels(raw_sell, pending.get("limit_price")) if self.account_provider is None else raw_sell
@@ -1301,7 +1305,11 @@ class PaperSession:
         position = self.position
         if not position:
             return []
-        final = self.ref_at(position["end_ms"], max_age_ms=10000)
+        end_ms = int(position["end_ms"])
+        latest_ref_ms = self.ref_times[-1] if self.ref_times else -1
+        if latest_ref_ms < end_ms and now_ms - end_ms < 3500:
+            return []
+        final = self.ref_at(end_ms, max_age_ms=10000)
         target = position.get("target")
         if final is None or target is None:
             if now_ms - position["end_ms"] <= 10000:

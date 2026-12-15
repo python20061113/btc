@@ -861,6 +861,7 @@ def strategy_run_key(db_key, config, profile, first_round_token, aux_sig):
             "day": config.get("day", ""),
             "beijing_hours": sorted(config.get("beijing_hours") or []),
             "data_quality_revision": config.get("data_quality_revision"),
+            "execution_model_revision": 2,
             "cache_version": CACHE_VERSION,
         }
     )

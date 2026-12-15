@@ -431,7 +431,7 @@ class PredictRealClient:
                 continue
         raise PredictAPIError("insufficient_shares_balance: 链上份额同步中，稍后自动重卖")
 
-    def _prepare_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps):
+    def _prepare_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, max_price=None):
         from predict_sdk import (BuildOrderInput, MarketHelperInput, MarketHelperValueInput, Side)
         prepare_started=time.monotonic()
         snapshot=self.market_source(market_id) if self.market_source else None
@@ -466,6 +466,13 @@ class PredictRealClient:
         book = self._side_book(raw_book, wants_yes, market.get("decimalPrecision", 4))
         if (action == "buy" and not book.asks) or (action == "sell" and not book.bids):
             raise PredictAPIError("真实盘口深度不足")
+        if action == "buy" and max_price is not None:
+            best_ask_now = float(book.asks[0][0])
+            if best_ask_now > float(max_price) + 1e-9:
+                raise PredictAPIError(
+                    "真实盘口卖一已涨超信号限价(%.4f > %.4f)，放弃追高" % (best_ask_now, float(max_price)),
+                    safe_to_skip=True,
+                )
         metadata_ms=round((time.monotonic()-prepare_started)*1000)
         sdk_side = Side.BUY if action == "buy" else Side.SELL
         if action == "buy":
@@ -498,6 +505,11 @@ class PredictRealClient:
         # Signed amount ratio is the enforceable minimum-output ratio, not a promised fill.
         maker=int(amounts.maker_amount);taker=int(amounts.taker_amount)
         ratio=(maker/taker if action=='buy' and taker else taker/maker if maker else None)
+        if action == "buy" and max_price is not None and ratio is not None and ratio > float(max_price) + 1e-9:
+            raise PredictAPIError(
+                "真实盘口含滑点成交价已超信号限价(%.4f > %.4f)，放弃追高" % (ratio, float(max_price)),
+                safe_to_skip=True,
+            )
         side_levels=book.asks if action=='buy' else book.bids
         within=[(float(price),float(qty)) for price,qty in side_levels
                 if ratio is not None and (float(price)<=ratio if action=='buy' else float(price)>=ratio)]
@@ -527,7 +539,7 @@ class PredictRealClient:
                 pass
         return max(0, int(delay))
 
-    def place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None):
+    def place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None, max_price=None):
         attempt_id=uuid.uuid4().hex
         started=time.monotonic()
         self._http_local.attempt_id=attempt_id
@@ -535,7 +547,7 @@ class PredictRealClient:
         self._http_local.order_hash=None
         self._http_local.order_stage='authentication'
         try:
-            return self._place_market_order(market_id,logical_side,action,value_or_shares,slippage_bps,round_end,signal_ms,max_signal_age_ms)
+            return self._place_market_order(market_id,logical_side,action,value_or_shares,slippage_bps,round_end,signal_ms,max_signal_age_ms,max_price=max_price)
         except Exception as error:
             # Only this exact explicit 400 rejection proves no order was accepted.
             # Network timeouts/unknown responses must retain the existing lock-stop.
@@ -554,11 +566,11 @@ class PredictRealClient:
             raise
         finally:self._http_local.attempt_id=None
 
-    def _place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None):
+    def _place_market_order(self, market_id, logical_side, action, value_or_shares, slippage_bps, round_end=None, signal_ms=None, max_signal_age_ms=None, max_price=None):
         if not self.jwt:
             self.authenticate()
         self._http_local.order_stage='preparation'
-        data, amounts, market = self._prepare_market_order(market_id, logical_side, action, value_or_shares, slippage_bps)
+        data, amounts, market = self._prepare_market_order(market_id, logical_side, action, value_or_shares, slippage_bps, max_price=max_price)
         if self.audit:
             self.audit.write("order", "准备提交真实市价单", market_id=int(market_id), side=logical_side,
                              action=action, requested=float(value_or_shares), slippage_bps=int(slippage_bps))
@@ -1361,7 +1373,7 @@ class RealTradingPanel:
                 refusal=self.actual_risk_refusal(event,round_info)
                 if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
                 side=event["side"];amount=float(event["amount"])
-                result=self.client.place_market_order(mid,side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000))
+                result=self.client.place_market_order(mid,side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000),max_price=event.get("limit_price"))
                 record_real_latency(event.get('source_ms'),result.get('executed_ms'))
                 self.ledger.add(rid,mid,side,"buy",amount,result=result)
                 return {"kind":"buy","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":result.get("fees_usdt"),"executed_ms":result.get("executed_ms"),"result":result}
@@ -1382,7 +1394,7 @@ class RealTradingPanel:
                 if refusal:raise PredictAPIError(refusal)
                 old=self.actual_positions.get(old_side)
                 if not old:raise PredictAPIError("换边时没有原真实仓位")
-                bought=self.client.place_market_order(mid,new_side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000));self.ledger.add(rid,mid,new_side,"flip_buy",amount,result=bought)
+                bought=self.client.place_market_order(mid,new_side,"buy",amount,slip,round_info["end"],signal_ms=event.get("source_ms"),max_signal_age_ms=int(self.session.settings.get("signal_max_age_seconds",2)*1000),max_price=event.get("buy_limit_price"));self.ledger.add(rid,mid,new_side,"flip_buy",amount,result=bought)
                 sold=self.client.place_market_order(mid,old_side,"sell",old["shares"],slip,round_info["end"]);self.ledger.add(rid,mid,old_side,"flip_sell",old["shares"],result=sold)
                 sold_quantity=min(float(old['shares']),float(sold['gross_filled_shares']))
                 ratio=sold_quantity/float(old['shares'])
@@ -1400,7 +1412,7 @@ class RealTradingPanel:
                 return dict(kind='skipped',action='buy',side=event.get('side'),round_id=rid,market_id=mid,
                             end=round_info.get('end'),reason='交易所当前不接受市价成交；跳过当前市场，继续看盘',
                             rejection_code=getattr(error,'api_error',None),market_restricted=True)
-            soft_keys = ("信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
+            soft_keys = ("放弃追高", "信号限价", "信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
             if (action in ("buy", "limit_buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
                     and any(k.lower() in msg.lower() for k in soft_keys)):
                 return {"kind": "skipped", "action": "buy" if action == "limit_buy" else action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
