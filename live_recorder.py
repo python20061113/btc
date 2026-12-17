@@ -61,6 +61,16 @@ def _compress_json(obj) -> bytes:
     return zlib.compress(raw, level=6)
 
 
+def _top_price_pair(msg: dict):
+    """Extract (best_bid_price, best_ask_price) for 0ms price-change detection."""
+    data = msg.get("data")
+    if not isinstance(data, dict):
+        return (None, None)
+    bids = [float(lv[0]) for lv in (data.get("bids") or []) if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
+    asks = [float(lv[0]) for lv in (data.get("asks") or []) if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
+    return (max(bids) if bids else None, min(asks) if asks else None)
+
+
 def _prune_orderbook_msg(msg: dict, top_n: int = 10) -> dict:
     """Trim deep junk levels beyond top_n best bids (highest) and asks (lowest).
     Preserves exact top-of-book & FOK depth for BOTH Up and Down sides (100% lossless for backtesting).
@@ -225,7 +235,7 @@ class LiveSQLiteRecorder:
     """Headless 24/7 recorder writing 100% btc_simulator_gui-compatible SQLite live data."""
 
     def __init__(self, db_path: Path, api_key: str, proxy_cfg: dict, verbose: bool = True,
-                 compact: bool = True, book_top_n: int = 10, book_min_interval_ms: int = 200):
+                 compact: bool = True, book_top_n: int = 10, book_min_interval_ms: int = 150):
         self.db_path = db_path
         self.api_key = api_key.strip()
         self.proxy_cfg = proxy_cfg
@@ -234,6 +244,7 @@ class LiveSQLiteRecorder:
         self.book_top_n = max(1, int(book_top_n))
         self.book_min_interval_ms = max(0, int(book_min_interval_ms))
         self._last_book_frame_ms: dict[int | None, int] = {}
+        self._last_book_top_px: dict[int | None, tuple] = {}
 
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -414,10 +425,14 @@ class LiveSQLiteRecorder:
                     if topic.startswith("predictOrderbook/"):
                         should_write = True
                         if self.compact and self.book_min_interval_ms > 0:
+                            cur_top_px = _top_price_pair(msg)
+                            prev_top_px = self._last_book_top_px.get(frame_mid)
                             prev_ms = self._last_book_frame_ms.get(frame_mid, 0)
-                            if recv_ms - prev_ms < self.book_min_interval_ms:
+                            # 变价 0ms 瞬记（绝不丢任何买一/卖一跳价与 OFI 关键帧），仅对同价挂单量抖动做节流
+                            if cur_top_px == prev_top_px and (recv_ms - prev_ms < self.book_min_interval_ms):
                                 should_write = False
                             else:
+                                self._last_book_top_px[frame_mid] = cur_top_px
                                 self._last_book_frame_ms[frame_mid] = recv_ms
                         if should_write:
                             frame_obj = _prune_orderbook_msg(msg, self.book_top_n) if self.compact else msg
@@ -651,7 +666,7 @@ class LiveSQLiteRecorder:
             conn.close()
 
     def run(self, duration_seconds: float | None = None):
-        mode_str = f"精简无损模式 (Top-{self.book_top_n}档, {self.book_min_interval_ms}ms节流)" if self.compact else "全量原始模式"
+        mode_str = f"智能精简模式 (Top-{self.book_top_n}档, 变价0ms瞬记/同价{self.book_min_interval_ms}ms节流)" if self.compact else "全量原始模式"
         self._log(f"启动独立实盘录制器 [{mode_str}] -> {self.db_path}")
         self._log(f"代理配置: {self.proxy_cfg['url'] or '直连 / 系统透明代理'}")
         threads = [
@@ -759,7 +774,7 @@ def main():
     parser.add_argument("--duration", type=float, default=None, help="可选：录制指定秒数后自动退出")
     parser.add_argument("--full", action="store_true", help="关闭默认精简模式，录制全量 99 档不节流盘口（约 2.8GB/天）")
     parser.add_argument("--top-levels", type=int, default=10, help="精简模式保留买卖最优档位数（默认 10 档）")
-    parser.add_argument("--book-interval-ms", type=int, default=200, help="精简模式盘口帧最小写入间隔毫秒（默认 200ms = 5Hz）")
+    parser.add_argument("--book-interval-ms", type=int, default=150, help="精简模式同价盘口帧最小写入间隔毫秒（默认 150ms；买一/卖一变价始终 0ms 瞬记）")
     parser.add_argument("--selftest", action="store_true", help="运行离线格式与官方回测引擎兼容性自检")
     args = parser.parse_args()
 
