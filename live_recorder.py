@@ -251,6 +251,7 @@ class LiveSQLiteRecorder:
         self.write_q: queue.Queue = queue.Queue(maxsize=20000)
 
         self.rounds: dict[str, dict] = {}
+        self.pending_settle: dict[str, float] = {}  # round_id -> end_ts awaiting official final price
         self.last_fee_bps: dict[int, float] = {}
         self.book: dict | None = None
         self.book_market_id: int | None = None
@@ -332,9 +333,27 @@ class LiveSQLiteRecorder:
                     self._enqueue("fee", (recv_ms, mid, float(fee_bps)))
             with self.lock:
                 self.rounds[parsed["id"]] = parsed
+                if parsed["final"] is None:
+                    self.pending_settle[parsed["id"]] = float(parsed["end"])
+                else:
+                    self.pending_settle.pop(parsed["id"], None)
+
+    def _seed_pending_from_db(self):
+        """Load any previously recorded rounds that are missing official final price."""
+        try:
+            conn = sqlite3.connect(str(self.db_path), timeout=10)
+            rows = conn.execute("SELECT id, end FROM rounds WHERE final IS NULL OR target IS NULL").fetchall()
+            conn.close()
+            with self.lock:
+                for rid, end_ts in rows:
+                    if rid and end_ts is not None:
+                        self.pending_settle[str(rid)] = float(end_ts)
+        except Exception:
+            pass
 
     def _discovery_loop(self):
-        last_resolved_poll = 0.0
+        self._seed_pending_from_db()
+        last_settle_poll = 0.0
         while not self.stop_event.is_set():
             try:
                 path = "/series/btc-updown-5m/rounds?status=ACTIVE&first=20"
@@ -342,12 +361,20 @@ class LiveSQLiteRecorder:
                 if isinstance(cats, list):
                     self._ingest_categories(cats, path)
                 now = time.time()
-                if now - last_resolved_poll >= 25.0:
-                    last_resolved_poll = now
-                    rpath = "/series/btc-updown-5m/rounds?status=RESOLVED&first=20"
-                    rcats = self._api_get(rpath)
-                    if isinstance(rcats, list):
-                        self._ingest_categories(rcats, rpath)
+                if now - last_settle_poll >= 15.0:
+                    last_settle_poll = now
+                    with self.lock:
+                        due = [rid for rid, end_ts in sorted(self.pending_settle.items(), key=lambda kv: kv[1], reverse=True) if now >= end_ts + 25.0][:8]
+                    for rid in due:
+                        if self.stop_event.is_set():
+                            break
+                        try:
+                            cpath = f"/categories/{rid}"
+                            cat = self._api_get(cpath)
+                            if isinstance(cat, dict):
+                                self._ingest_categories([cat], cpath)
+                        except Exception:
+                            continue
                 with self.lock:
                     self.rounds = {k: v for k, v in self.rounds.items() if v["end"] >= now - 1800}
             except Exception as err:
