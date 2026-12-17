@@ -60,36 +60,39 @@ STRATEGY = {
 
 
 def _prior_streak(context):
+    """P1-8 修复：直接基于因果 price_view 端点核验前序 5m 局胜负，不再因局中 t=150s 偶发缺点中断连胜计数。"""
     r_state = context["state"]["round"]
     cached = r_state.get("_e_streak")
     if cached is not None:
         return cached
-    rounds_view = context.get("rounds")
+    pv = context.get("price")
     r_info = context.get("round") or {}
     cur_start = r_info.get("start")
-    if rounds_view is None or not _KS.finite(cur_start):
+    if pv is None or not _KS.finite(cur_start):
         r_state["_e_streak"] = (None, 0)
         return r_state["_e_streak"]
 
-    rows = rounds_view.at_elapsed(150.0, 2400.0)
-    if not rows:
-        r_state["_e_streak"] = (None, 0)
-        return r_state["_e_streak"]
-
-    expected_start = int(float(cur_start)) - 300
-    if int(rows[0]["start"]) != expected_start:
-        r_state["_e_streak"] = (None, 0)
-        return r_state["_e_streak"]
-
-    first_win = int(rows[0]["winner"])
+    expected_start = int(float(cur_start)) // 300 * 300 - 300
+    first_win = None
     cnt = 0
-    for row in rows:
-        if int(row["start"]) != expected_start or int(row["winner"]) != first_win:
+    for _ in range(8):
+        s_ms = expected_start * 1000
+        e_ms = (expected_start + 300) * 1000
+        p0 = pv.value_at_ms(s_ms, max_age_ms=3000)
+        p1 = pv.value_at_ms(e_ms, max_age_ms=3000)
+        if not (_KS.finite(p0) and _KS.finite(p1)) or float(p1) == float(p0):
             break
-        cnt += 1
+        w = 1 if float(p1) > float(p0) else -1
+        if first_win is None:
+            first_win = w
+            cnt = 1
+        elif w == first_win:
+            cnt += 1
+        else:
+            break
         expected_start -= 300
 
-    res = ("up" if first_win > 0 else "down", cnt)
+    res = (("up" if first_win > 0 else "down"), cnt) if first_win is not None else (None, 0)
     r_state["_e_streak"] = res
     return res
 
@@ -125,13 +128,14 @@ def eval_night_cores(context, p, hour, tag_prefix="E1.0"):
     if sp is None or not sp.has_continuous(60) or not _KS.finite(sp.at(0, max_age_seconds=3)):
         return None
 
-    # Night Core 1: Spot-led V-shape cross-target reversal (120~245s, ask ∈ [0.30, 0.62])
+    # Night Core 1: Spot-led V-shape cross-target reversal (120~245s, ask ∈ [0.30, 0.62], 无量纲价格比例缩放)
+    sc = _KS.price_scale(target)
     sp5 = sp.change(5)
     sp15 = sp.change(15)
-    if _KS.finite(sp5) and _KS.finite(sp15) and abs(float(sp5)) >= 5.0 and abs(float(sp15)) >= 15.0:
+    if _KS.finite(sp5) and _KS.finite(sp15) and abs(float(sp5)) >= 5.0 * sc and abs(float(sp15)) >= 15.0 * sc:
         cand_side = "up" if float(sp15) > 0.0 else "down"
         sgn = 1.0 if cand_side == "up" else -1.0
-        if float(sp5) * sgn >= 5.0 and float(sp15) * sgn >= 15.0:
+        if float(sp5) * sgn >= 5.0 * sc and float(sp15) * sgn >= 15.0 * sc:
             ask = context.get(cand_side + "_ask")
             bid = context.get(cand_side + "_bid")
             if (
@@ -143,7 +147,7 @@ def eval_night_cores(context, p, hour, tag_prefix="E1.0"):
                 if _KS.finite(fair_sp):
                     d_sp = (float(fair_sp) - target) * sgn
                     lead = (float(fair_sp) - ref) * sgn
-                    if d_sp >= 10.0 and lead >= 5.0 and pv.has_continuous(180):
+                    if d_sp >= 10.0 * sc and lead >= 5.0 * sc and pv.has_continuous(180):
                         vr = _KS.vol_ratio(pv, 15, 180)
                         if _KS.finite(vr) and float(vr) <= 1.55:
                             ofi_ok = True
@@ -159,8 +163,8 @@ def eval_night_cores(context, p, hour, tag_prefix="E1.0"):
                                         exc = -sgn * (float(vk) - target)
                                         if exc > opp_ext:
                                             opp_ext = exc
-                                if opp_ext >= 30.0:
-                                    alpha = 0.28 if (opp_ext >= 45.0 and lead >= 8.0) else 0.24
+                                if opp_ext >= 30.0 * sc:
+                                    alpha = 0.28 if (opp_ext >= 45.0 * sc and lead >= 8.0 * sc) else 0.24
                                     sized = _KS.proportional_kelly_stake(context, cand_side, ask, alpha, params=p, depth_multiplier=1.25)
                                     if sized is not None:
                                         amt, be_p, edge, eff_alpha = sized
@@ -178,7 +182,7 @@ def eval_night_cores(context, p, hour, tag_prefix="E1.0"):
         if st_cnt >= 3 and st_side in ("up", "down"):
             side = "down" if st_side == "up" else "up"
             sgn = 1.0 if side == "up" else -1.0
-            if (ref - target) * sgn >= 15.0:
+            if (ref - target) * sgn >= 15.0 * sc:
                 sp3 = sp.change(3)
                 if not _KS.finite(sp3) or float(sp3) * sgn >= 0.0:
                     ask = context.get(side + "_ask")
@@ -187,9 +191,10 @@ def eval_night_cores(context, p, hour, tag_prefix="E1.0"):
                         _KS.finite(ask) and _KS.finite(bid) and 0.0 < float(bid) <= float(ask) < 1.0
                         and 0.48 <= float(ask) <= 0.78
                         and float(ask) - float(bid) <= 0.025 + 1e-9
+                        and _KS.t4_fair_floor_ok(context, side, ask, floor_edge=-0.04, high_ask_floor=-0.015)
                     ):
                         fair_sp = _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
-                        if _KS.finite(fair_sp) and (float(fair_sp) - target) * sgn >= 15.0:
+                        if _KS.finite(fair_sp) and (float(fair_sp) - target) * sgn >= 15.0 * sc:
                             c60 = _count_crossings_60(pv, ref, target)
                             if c60 >= 1:
                                 alpha = 0.30 if st_cnt >= 4 else 0.26

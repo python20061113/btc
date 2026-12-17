@@ -7,6 +7,49 @@ Strategies import it via importlib.util.spec_from_file_location using Path(__fil
 import math
 
 SCALE_T4 = math.sqrt(2.0)
+REF_BTC_PRICE = 55000.0
+
+
+def price_scale(target, ref_price=REF_BTC_PRICE):
+    """Dimensionless BTC price scaling factor relative to 55k baseline (bps-invariant across price regimes)."""
+    if not finite(target) or float(target) <= 0.0:
+        return 1.0
+    return max(0.25, min(4.0, float(target) / float(ref_price)))
+
+
+def t4_fair_floor_ok(context, side, ask, floor_edge=-0.025, high_ask_floor=-0.005, high_ask_cutoff=0.70, use_spot=True):
+    """Verify physical Student-t(df=4) fair probability does not severely trail market break-even ask.
+
+    Prevents constant-alpha pseudo-Kelly cores from overpaying in empirically overpriced ask zones (e.g., 0.70-0.80).
+    """
+    pv = context.get("price")
+    fees = context.get("fees")
+    ref = context.get("reference")
+    target = context.get("target")
+    rem = context.get("remaining")
+    if pv is None or fees is None or not all(finite(v) for v in (ref, target, rem, ask)) or float(rem) <= 1.0:
+        return True
+    be = fees.break_even_probability(float(ask))
+    if not finite(be):
+        return False
+    rv180 = pv.realized_volatility(window_seconds=180, min_samples=20)
+    rv60 = pv.realized_volatility(window_seconds=60, min_samples=12)
+    sig_cands = [float(v) for v in (rv180, rv60) if finite(v) and float(v) > 0.05]
+    if not sig_cands:
+        return True
+    sigma = max(sig_cands)
+    sgn = 1.0 if side == "up" else -1.0
+    d_ref = (float(ref) - float(target)) * sgn
+    dist = d_ref
+    if use_spot:
+        fsp = fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
+        if finite(fsp):
+            d_sp = (float(fsp) - float(target)) * sgn
+            dist = min(d_ref, d_sp) if (d_ref > 0.0 and d_sp > 0.0) else 0.5 * (d_ref + d_sp)
+    z = dist / (sigma * math.sqrt(float(rem)))
+    p_t4 = t4_cdf(z * SCALE_T4)
+    min_req = float(high_ask_floor) if float(ask) > float(high_ask_cutoff) else float(floor_edge)
+    return (p_t4 - float(be)) >= min_req
 
 
 def finite(value):
@@ -269,15 +312,16 @@ def screen_v13(context, p, state_prefix="v13"):
             squared += (x1 - x0) ** 2 / sec
             steps += 1
     sigma = math.sqrt(squared / steps) if steps else 0.0
+    sc = price_scale(target)
     max_sigma = p.get("max_screen_sigma", 6.5)
-    if max_sigma is not None and sigma > float(max_sigma):
+    if max_sigma is not None and sigma > float(max_sigma) * sc:
         state[blk_key] = True
         return None
 
     near_band = max(
-        float(p.get("minimum_near_band", 8.0)),
+        float(p.get("minimum_near_band", 8.0)) * sc,
         min(
-            float(p.get("maximum_near_band", 30.0)),
+            float(p.get("maximum_near_band", 30.0)) * sc,
             float(p.get("near_band_vol_multiple", 0.80)) * sigma * math.sqrt(10.0),
         ),
     )

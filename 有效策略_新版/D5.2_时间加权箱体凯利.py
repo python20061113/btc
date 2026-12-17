@@ -37,7 +37,7 @@ STRATEGY = {
     "trend_lookback": 140,
     "continuous_lookback_seconds": 120,
     "history_lookback_seconds": 3600,
-    "min_clean_rounds": 3,
+    "min_clean_rounds": 0,
     "min_speed": 0.0,
     "min_impulse": 0.0,
     "min_distance": 0.0,
@@ -154,23 +154,24 @@ def decide(context):
         return None
     if not sp.has_continuous(p["continuous_lookback_seconds"]) or not _KS.finite(sp.at(0, max_age_seconds=3)):
         return None
-    if _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000) is None:
+    fair_sp = _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
+    if not _KS.finite(fair_sp):
         return None
 
     vr = _variance_ratio(pv, 120)
     if vr is None or vr < float(p["min_trend_vr"]):
         return None
 
-    rid = _get(context.get("round"), "id")
-    sess = context["state"]["session"].setdefault(STRATEGY["name"], {})
-    if not rid or sess.get("last_signal_round") == rid:
+    # P1-6 修复：改用引擎成交计数 _filled_entries 防重入，避免实盘 FOK 拒单后整局自锁
+    if int((context.get("state") or {}).get("round", {}).get("_filled_entries", 0) or 0) > 0:
         return None
 
     base = _time_weighted_base(context)
     if base is None:
         return None
     high, low, std = base
-    if (high - low) > 52.0 or not (0.5 <= std <= 16.0):
+    sc = _KS.price_scale(target)
+    if (high - low) > 52.0 * sc or not (0.5 * sc <= std <= 16.0 * sc):
         return None
 
     c15, c5 = pv.change(15), pv.change(5)
@@ -178,11 +179,19 @@ def decide(context):
         return None
 
     side = None
-    if float(ref) > high + 4.0 and float(ref) > float(target) + 8.0 and float(c15) >= 20.0 and float(c5) >= 2.0:
+    if float(ref) > high + 4.0 * sc and float(ref) > float(target) + 8.0 * sc and float(c15) >= 20.0 * sc and float(c5) >= 2.0 * sc:
         side = "up"
-    elif float(ref) < low - 4.0 and float(ref) < float(target) - 8.0 and float(c15) <= -20.0 and float(c5) <= -2.0:
+    elif float(ref) < low - 4.0 * sc and float(ref) < float(target) - 8.0 * sc and float(c15) <= -20.0 * sc and float(c5) <= -2.0 * sc:
         side = "down"
     if side is None:
+        return None
+
+    # P1-5 修复：真正用去偏现货 fair_sp 校验突破方向且 3s 现货未回砸假突破
+    direction = 1.0 if side == "up" else -1.0
+    if (float(fair_sp) - float(target)) * direction <= 0.0:
+        return None
+    sp_chg3 = sp.change(3)
+    if _KS.finite(sp_chg3) and float(sp_chg3) * direction < -3.0 * sc:
         return None
 
     ask = context.get(side + "_ask")
@@ -199,7 +208,6 @@ def decide(context):
     amt, be_p, edge, eff_alpha = sized
     p_win = min(0.95, be_p + eff_alpha * (1.0 - be_p))
 
-    sess["last_signal_round"] = rid
     return {
         "side": side,
         "amount": amt,
@@ -223,12 +231,27 @@ def should_exit(context):
     pos = context.get("position") or {}
     side = pos.get("side")
     ref, target = context.get("reference"), context.get("target")
+    r_state = (context.get("state") or {}).get("round")
     if side not in ("up", "down") or not (_KS.finite(ref) and _KS.finite(target)):
+        if isinstance(r_state, dict):
+            r_state["_d52_collapse_ticks"] = 0
         return None
     direction = 1.0 if side == "up" else -1.0
-    if (float(ref) - float(target)) * direction >= 0.0:
-        return None
     bid = context.get(side + "_bid")
-    if _KS.finite(bid) and float(bid) <= float(p.get("collapse_exit_max_bid", 0.25)):
-        return "box_reversal_collapse_stop"
+    crossed_ref = (float(ref) - float(target)) * direction < 0.0
+    bid_collapsed = _KS.finite(bid) and float(bid) <= float(p.get("collapse_exit_max_bid", 0.25))
+    # P1-6 修复：要求连续 2 秒跨线塌陷 + 去偏现货未回到有利侧，防止单帧插针砍在地板价
+    spot_recovered = False
+    fsp = _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
+    if _KS.finite(fsp) and (float(fsp) - float(target)) * direction > 0.0:
+        spot_recovered = True
+    if crossed_ref and bid_collapsed and not spot_recovered:
+        ticks = int(r_state.get("_d52_collapse_ticks", 0)) + 1 if isinstance(r_state, dict) else 2
+        if isinstance(r_state, dict):
+            r_state["_d52_collapse_ticks"] = ticks
+        if ticks >= 2:
+            return "box_reversal_collapse_stop"
+        return None
+    if isinstance(r_state, dict):
+        r_state["_d52_collapse_ticks"] = 0
     return None

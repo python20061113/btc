@@ -96,6 +96,7 @@ def _decide_ae(context, p, hour):
         return None
 
     # AE Core 1: B1.2 v13 亚欧路径稳态 (180~188s, ask ∈ [0.48, 0.78])
+    sc = _KS.price_scale(target)
     if 180.0 <= el <= 188.0 and sp.has_continuous(180) and 0.48 <= float(ask) <= 0.78 and float(ask) - float(bid) <= 0.03 + 1e-9:
         p_ae = dict(p, max_screen_sigma=6.5)
         scr = _KS.screen_v13(context, p_ae, state_prefix="v13_ae")
@@ -107,9 +108,10 @@ def _decide_ae(context, p, hour):
                 _KS.finite(slope_60) and float(slope_60) * direction > 0.0
                 and _KS.finite(sp_chg3) and float(sp_chg3) * direction >= 0.0
                 and _KS.finite(vr) and float(vr) <= 2.0
+                and _KS.t4_fair_floor_ok(context, side, ask, floor_edge=-0.03, high_ask_floor=-0.01)
             ):
                 d3 = scr["crossings"][2]
-                alpha = 0.28 if (d3 == 0 and abs(d_ref) >= 15.0) else (0.24 if d3 == 0 else 0.18)
+                alpha = 0.28 if (d3 == 0 and abs(d_ref) >= 15.0 * sc) else (0.24 if d3 == 0 else 0.18)
                 sized = _KS.proportional_kelly_stake(context, side, ask, alpha, params=p, depth_multiplier=1.15)
                 if sized is not None:
                     amt, be_p, edge, eff_alpha = sized
@@ -139,7 +141,7 @@ def _decide_ae(context, p, hour):
             rv60 = pv.realized_volatility(window_seconds=60, min_samples=15)
             if _KS.finite(rv180) and _KS.finite(rv60):
                 sigma = max(float(rv180), float(rv60))
-                if 0.12 <= sigma <= 5.50:
+                if 0.12 * sc <= sigma <= 5.50 * sc:
                     z = min(abs(d_ref), abs(d_sp)) / (sigma * math.sqrt(rem))
                     if z >= 1.10:
                         p_t4 = _KS.t4_cdf(z * _KS.SCALE_T4)
@@ -203,8 +205,10 @@ def _decide_night(context, p, hour):
         return None
 
     # Night Core 1: v13 (180~185s, ask ∈ [0.48, 0.80], spread <= 0.04)
+    sc = _KS.price_scale(target)
     if 180.0 <= el <= 185.0:
-        p_nt = dict(p, max_screen_sigma=None)
+        # P1-7 修复：设宏观插针波动上限 (11.0 * sc) + 不因单帧瞬时负斜率永久锁死整窗 + 去偏现货同侧校验
+        p_nt = dict(p, max_screen_sigma=11.0)
         scr = _KS.screen_v13(context, p_nt, state_prefix="v13_nt")
         if scr is not None:
             dist = ref - target
@@ -212,15 +216,24 @@ def _decide_night(context, p, hour):
                 side = "up" if dist > 0.0 else "down"
                 direction = 1.0 if side == "up" else -1.0
                 slope_60 = pv.slope(60)
-                if _KS.finite(slope_60) and float(slope_60) * direction < 0.0:
-                    context["state"]["round"]["v13_nt_blocked"] = True
-                else:
+                spot_ok = False
+                if sp is not None and sp.has_continuous(60):
+                    fair_sp_nt = _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
+                    sp_chg3_nt = sp.change(3)
+                    if (
+                        _KS.finite(fair_sp_nt)
+                        and (float(fair_sp_nt) - target) * direction > 0.0
+                        and (not _KS.finite(sp_chg3_nt) or float(sp_chg3_nt) * direction >= -4.0 * sc)
+                    ):
+                        spot_ok = True
+                if spot_ok and not (_KS.finite(slope_60) and float(slope_60) * direction < 0.0):
                     ask = context.get(side + "_ask")
                     bid = context.get(side + "_bid")
                     if (
                         _KS.finite(ask) and _KS.finite(bid) and 0.0 < float(bid) <= float(ask) < 1.0
                         and 0.48 <= float(ask) <= 0.80
                         and float(ask) - float(bid) <= 0.04 + 1e-9
+                        and _KS.t4_fair_floor_ok(context, side, ask, floor_edge=-0.03, high_ask_floor=-0.01)
                     ):
                         d3 = scr["crossings"][2]
                         alpha = 0.29 if d3 == 0 else 0.20
@@ -292,20 +305,23 @@ def _decide_night(context, p, hour):
             mid_up = 0.5 * (float(ua) + float(ub))
             if 0.04 < mid_up < 0.96:
                 sig = pv.realized_volatility(window_seconds=180, min_samples=20)
-                if _KS.finite(sig) and 0.15 <= float(sig) <= 9.0:
+                if _KS.finite(sig) and 0.15 * sc <= float(sig) <= 9.0 * sc:
                     z_chain = (ref - target) / (float(sig) * math.sqrt(rem))
                     z_opt = _NORM_INV(mid_up)
                     z_diff = z_opt - z_chain
                     if abs(z_diff) >= 0.80:
                         side = "up" if z_diff > 0.0 else "down"
                         direction = 1.0 if side == "up" else -1.0
-                        spot_ok = True
+                        # P1-4 修复：现货断流 fail-closed，且真正用 fair_sp 校验现货未显著背离信号方向
+                        spot_ok = False
                         if sp is not None and sp.has_continuous(60):
                             fair_sp = _KS.fair_spot(context, window_seconds=60, min_samples=15, max_age_ms=2000)
                             if _KS.finite(fair_sp):
                                 sp_chg3 = sp.change(3)
-                                if _KS.finite(sp_chg3) and float(sp_chg3) * direction < -3.0:
-                                    spot_ok = False
+                                div_ok = (float(fair_sp) - ref) * direction >= -6.0 * sc
+                                chg_ok = (not _KS.finite(sp_chg3)) or (float(sp_chg3) * direction >= -3.0 * sc)
+                                if div_ok and chg_ok:
+                                    spot_ok = True
                         if spot_ok:
                             ask = context.get(side + "_ask")
                             bid = context.get(side + "_bid")
