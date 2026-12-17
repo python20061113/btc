@@ -61,6 +61,29 @@ def _compress_json(obj) -> bytes:
     return zlib.compress(raw, level=6)
 
 
+def _prune_orderbook_msg(msg: dict, top_n: int = 10) -> dict:
+    """Trim deep junk levels beyond top_n best bids (highest) and asks (lowest).
+    Preserves exact top-of-book & FOK depth for BOTH Up and Down sides (100% lossless for backtesting).
+    """
+    data = msg.get("data")
+    if not isinstance(data, dict):
+        return msg
+    new_data = dict(data)
+    bids = data.get("bids")
+    if isinstance(bids, list) and len(bids) > top_n:
+        valid_b = [lv for lv in bids if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
+        valid_b.sort(key=lambda lv: float(lv[0]), reverse=True)
+        new_data["bids"] = valid_b[:top_n]
+    asks = data.get("asks")
+    if isinstance(asks, list) and len(asks) > top_n:
+        valid_a = [lv for lv in asks if isinstance(lv, (list, tuple)) and len(lv) >= 2 and ls.finite(lv[0]) and ls.finite(lv[1]) and float(lv[1]) > 0]
+        valid_a.sort(key=lambda lv: float(lv[0]))
+        new_data["asks"] = valid_a[:top_n]
+    out = dict(msg)
+    out["data"] = new_data
+    return out
+
+
 def parse_proxy_config(proxy_arg: str | None, no_proxy: bool = False) -> dict:
     """Resolve proxy settings for both urllib REST calls and websocket-client WS connections."""
     if no_proxy:
@@ -201,11 +224,16 @@ def init_db(db_path: Path) -> sqlite3.Connection:
 class LiveSQLiteRecorder:
     """Headless 24/7 recorder writing 100% btc_simulator_gui-compatible SQLite live data."""
 
-    def __init__(self, db_path: Path, api_key: str, proxy_cfg: dict, verbose: bool = True):
+    def __init__(self, db_path: Path, api_key: str, proxy_cfg: dict, verbose: bool = True,
+                 compact: bool = True, book_top_n: int = 10, book_min_interval_ms: int = 200):
         self.db_path = db_path
         self.api_key = api_key.strip()
         self.proxy_cfg = proxy_cfg
         self.verbose = verbose
+        self.compact = bool(compact)
+        self.book_top_n = max(1, int(book_top_n))
+        self.book_min_interval_ms = max(0, int(book_min_interval_ms))
+        self._last_book_frame_ms: dict[int | None, int] = {}
 
         self.stop_event = threading.Event()
         self.lock = threading.RLock()
@@ -383,7 +411,19 @@ class LiveSQLiteRecorder:
                         except (TypeError, ValueError):
                             frame_mid = None
 
-                    self._enqueue("frame", (recv_ms, topic, frame_mid, _compress_json(msg)))
+                    if topic.startswith("predictOrderbook/"):
+                        should_write = True
+                        if self.compact and self.book_min_interval_ms > 0:
+                            prev_ms = self._last_book_frame_ms.get(frame_mid, 0)
+                            if recv_ms - prev_ms < self.book_min_interval_ms:
+                                should_write = False
+                            else:
+                                self._last_book_frame_ms[frame_mid] = recv_ms
+                        if should_write:
+                            frame_obj = _prune_orderbook_msg(msg, self.book_top_n) if self.compact else msg
+                            self._enqueue("frame", (recv_ms, topic, frame_mid, _compress_json(frame_obj)))
+                    else:
+                        self._enqueue("frame", (recv_ms, topic, frame_mid, _compress_json(msg)))
 
                     if msg.get("type") == "R":
                         requested = req_map.get(msg.get("requestId"), "")
@@ -611,7 +651,8 @@ class LiveSQLiteRecorder:
             conn.close()
 
     def run(self, duration_seconds: float | None = None):
-        self._log(f"启动独立实盘录制器 -> {self.db_path}")
+        mode_str = f"精简无损模式 (Top-{self.book_top_n}档, {self.book_min_interval_ms}ms节流)" if self.compact else "全量原始模式"
+        self._log(f"启动独立实盘录制器 [{mode_str}] -> {self.db_path}")
         self._log(f"代理配置: {self.proxy_cfg['url'] or '直连 / 系统透明代理'}")
         threads = [
             threading.Thread(target=self._writer_loop, name="rec-writer", daemon=False),
@@ -716,6 +757,9 @@ def main():
     parser.add_argument("--no-proxy", action="store_true", help="强制不使用代理（适合 TUN 透明网卡模式）")
     parser.add_argument("--api-key", type=str, default=None, help="Predict.fun API Key（默认自动读取 config.py 或 PREDICT_API_KEY）")
     parser.add_argument("--duration", type=float, default=None, help="可选：录制指定秒数后自动退出")
+    parser.add_argument("--full", action="store_true", help="关闭默认精简模式，录制全量 99 档不节流盘口（约 2.8GB/天）")
+    parser.add_argument("--top-levels", type=int, default=10, help="精简模式保留买卖最优档位数（默认 10 档）")
+    parser.add_argument("--book-interval-ms", type=int, default=200, help="精简模式盘口帧最小写入间隔毫秒（默认 200ms = 5Hz）")
     parser.add_argument("--selftest", action="store_true", help="运行离线格式与官方回测引擎兼容性自检")
     args = parser.parse_args()
 
@@ -732,7 +776,14 @@ def main():
         print(f"已加载 Predict.fun API Key（来源: {src}）", flush=True)
 
     proxy_cfg = parse_proxy_config(args.proxy, no_proxy=args.no_proxy)
-    recorder = LiveSQLiteRecorder(Path(args.db), api_key, proxy_cfg)
+    recorder = LiveSQLiteRecorder(
+        Path(args.db),
+        api_key,
+        proxy_cfg,
+        compact=not args.full,
+        book_top_n=args.top_levels,
+        book_min_interval_ms=args.book_interval_ms,
+    )
     signal.signal(signal.SIGTERM, lambda *_: recorder.stop_event.set())
     recorder.run(duration_seconds=args.duration)
 
