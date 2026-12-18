@@ -27,9 +27,13 @@ from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundH
  build_account_context, build_spot_context, build_segment_index, DEFAULT_MAX_GAP_MS)
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
  STRATEGY_TICK_OFFSET_MS, PRE_CLOSE_BUY_GUARD_MS,
+<<<<<<< HEAD
  MAKER_FEE_BPS, MAKER_MIN_REST_MS,
  buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
  maker_post_only_valid, maker_buy_filled,
+=======
+ buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  market_speed_bump_ms, market_status_allows_trading, price_payout_factors)
 
 TZ = timezone(timedelta(hours=8))
@@ -243,14 +247,14 @@ class LiveFeed:
 
     def prediction(self):
         try:
-            import websocket
+            from websockets.sync.client import connect as ws_connect
         except ImportError:
-            self.emit("fatal", "缺少 websocket-client，请运行：python -m pip install websocket-client")
+            self.emit("fatal", "缺少 websockets，请运行：python -m pip install websockets")
             return
         while not self.stop_event.is_set():
             socket = None
             try:
-                socket = websocket.create_connection(PREDICT_WS, header=["x-api-key: " + self.api_key], timeout=2)
+                socket = ws_connect(PREDICT_WS, additional_headers={"x-api-key": self.api_key}, open_timeout=5, compression="deflate")
                 subscribed, requests, request_id = set(), {}, 0
                 with self.lock:
                     self.pred_connected = True
@@ -271,8 +275,8 @@ class LiveFeed:
                         socket.send(json.dumps({"method": "subscribe", "requestId": request_id, "params": [topic]}))
                         subscribed.add(topic)
                     try:
-                        message = json.loads(socket.recv())
-                    except websocket.WebSocketTimeoutException:
+                        message = json.loads(socket.recv(timeout=2))
+                    except TimeoutError:
                         continue
                     topic = message.get("topic", "")
                     if topic == "heartbeat":
@@ -986,6 +990,7 @@ class PaperSession:
             output.append(self.event("blocked", "安全规则拒绝入场：" + refusal))
             self.traded_rounds.add(round_info["id"])
             return output
+<<<<<<< HEAD
         if order_type == "limit_post_only":
             remaining_s = round_info["end"] - now_ms / 1000.0
             if remaining_s <= float(plan.get("cancel_remaining", 20.0)):
@@ -1021,6 +1026,8 @@ class PaperSession:
             output.append(self.event("limit_place", "提交Maker挂单：%s %.2f U @ %.4f" % ("涨" if side == "up" else "跌", amount, plan["limit_price"]),
                                      side=side, amount=amount, limit_price=plan["limit_price"], round_id=round_info["id"]))
             return output
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         latency = self._order_latency_ms(snapshot, round_info)
         if self.account_provider is None and now_ms + latency + PRE_CLOSE_BUY_GUARD_MS >= int(round_info["end"] * 1000):
             return output + self.diagnostic_once(

@@ -639,6 +639,7 @@ class PredictRealClient:
         return dict(totals,order_id=created.get('orderId'),order_hash=order_hash,status=status,
                     market_id=int(market_id),logical_side=logical_side,action=action)
 
+<<<<<<< HEAD
     def _prepare_limit_order(self, market_id, logical_side, action, value_or_shares, limit_price, post_only=True):
         from predict_sdk import BuildOrderInput, LimitHelperInput, Side
         market = self.market(market_id)
@@ -761,6 +762,8 @@ class PredictRealClient:
                 "taker_amount": filled, "fees_usdt": 0.0, "executed_ms": int(time.time() * 1000),
             }
 
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
     def _matched_amounts(self,order_hash,action,filled_wei):
         deadline=time.monotonic()+10
         while True:
@@ -950,6 +953,8 @@ class RealTradingPanel:
         self.pending_retry_sell = None
         self.round_spend = {}
         self.remote_balance = 0.0
+        self._last_balance_refresh_at = 0.0
+        self._balance_refresh_busy = False
         self.messages = queue.Queue()
         self.config = self.load_config()
         default_log_dir = Path(self.cb["ledger_path"]()).parent / "logs"
@@ -1031,9 +1036,21 @@ class RealTradingPanel:
                               highlightthickness=1, highlightbackground="#172538", font=("Microsoft YaHei UI", 10));self.log.pack(fill="both", expand=True, pady=(8, 0))
         self.update_risk_text()
 
+    def _sync_account_balance_text(self):
+        cur = self.account_text.get()
+        if cur.startswith("余额 "):
+            rest = cur.split("\n", 1)[1] if "\n" in cur else ""
+            updated = ("余额 %.4f U\n" % self.remote_balance) + rest if rest else ("余额 %.4f U" % self.remote_balance)
+            if updated != cur:
+                self.account_text.set(updated)
+
     def update_risk_text(self):
         if threading.get_ident()!=self._main_thread:
             self.messages.put(('refresh_risk',True,None));return
+<<<<<<< HEAD
+=======
+        self._sync_account_balance_text()
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.risk_text.set("单笔 ≤ %.2f U\n单局累计 ≤ %.2f U\n单日亏损停盘 %.2f U\n最大滑点 %.2f%%\n今日真实已实现 %+.4f U" %
             (self.config["max_order_usdt"], self.config["max_round_usdt"], self.config["daily_loss_limit"],
              self.config["slippage_bps"] / 100, self.ledger.daily_pnl()))
@@ -1135,7 +1152,14 @@ class RealTradingPanel:
                 elif name=='balance_refresh':
                     version,value=result
                     with self._state_lock:
+<<<<<<< HEAD
                         if version==self._account_version:self.remote_balance=float(value)
+=======
+                        self._balance_refresh_busy=False
+                        if version==self._account_version:
+                            self.remote_balance=float(value)
+                            if self.session:self.session.cash=self.remote_balance
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
                     self.messages.put(('refresh_risk',True,None))
                 elif name=='settlement':
                     side,pos,client,market=result
@@ -1148,6 +1172,12 @@ class RealTradingPanel:
                 # Keep execution blocked until the main thread handles the error;
                 # never discard an accepted order or automatically submit it again.
                 if name=='execution':self._engine_stop.set()
+<<<<<<< HEAD
+=======
+                if name=='balance_refresh':
+                    with self._state_lock:self._balance_refresh_busy=False
+                    return
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
                 if name=='settlement':
                     with self._state_lock:self._settlement_busy=False
                     self.add_log('真实结算等待核对：'+type(error).__name__,level='WARNING',category='reconciliation')
@@ -1271,6 +1301,11 @@ class RealTradingPanel:
             if state['open_orders'] or state['positions']:
                 raise PredictAPIError('账户存在挂单或未结算持仓，本次未启动；请核对Predict账户')
             self.remote_balance=float(state['balance']);self._account_version+=1
+<<<<<<< HEAD
+=======
+            self._last_balance_refresh_at = time.monotonic()
+            self.update_risk_text()
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             self._activate_real_session(name)
         except Exception as error:
             self.running=False;self._engine_stop.set()
@@ -1357,6 +1392,7 @@ class RealTradingPanel:
                              snapshot_id=event.get('snapshot_id'),source_ms=event.get('source_ms'),observed_ms=int(time.time()*1000),
                              context=self.real_risk_context(round_info),approval_previously_verified=bool(self.approvals_ready),
                              note='本地账户与先前授权状态；失败后异步只读补查链上状态，不增加下单前网络请求')
+<<<<<<< HEAD
             if action=="limit_buy":
                 refusal=self.actual_risk_refusal(event,round_info)
                 if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
@@ -1369,6 +1405,8 @@ class RealTradingPanel:
                     place_spot=event.get("place_spot"),place_sigma=event.get("place_sigma"))
                 self.ledger.add(rid,mid,side,"limit_buy",amount,result=result)
                 return {"kind":"buy","order_type":"limit_post_only","side":side,"cost":result["maker_amount"],"shares":result["filled_shares"],"round_id":rid,"end":round_info.get("end"),"target":round_info.get("target"),"market_id":mid,"fees_usdt":result.get("fees_usdt",0.0),"executed_ms":result.get("executed_ms"),"result":result}
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             if action=="buy":
                 refusal=self.actual_risk_refusal(event,round_info)
                 if refusal:raise PredictAPIError(refusal,safe_to_skip=True)
@@ -1413,9 +1451,15 @@ class RealTradingPanel:
                             end=round_info.get('end'),reason='交易所当前不接受市价成交；跳过当前市场，继续看盘',
                             rejection_code=getattr(error,'api_error',None),market_restricted=True)
             soft_keys = ("放弃追高", "信号限价", "信号已过期", "真实执行已停止", "真实盘口深度不足", "真实订单未成交", "距离关盘不足以覆盖", "行情或盘口不完整", "超过单局", "超过单笔", "可用余额不足", "停盘线", "没有可卖出的真实", "FOK", "CANCELLED", "EXPIRED", "INVALIDATED", "insufficient liquidity", "no liquidity", "not filled", "orderbook", "insufficient_shares_balance", "insufficient shares", "token balance")
+<<<<<<< HEAD
             if (action in ("buy", "limit_buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
                     and any(k.lower() in msg.lower() for k in soft_keys)):
                 return {"kind": "skipped", "action": "buy" if action == "limit_buy" else action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
+=======
+            if (action in ("buy", "sell") and isinstance(error,PredictAPIError) and error.safe_to_skip
+                    and any(k.lower() in msg.lower() for k in soft_keys)):
+                return {"kind": "skipped", "action": action, "side": event.get("side"), "round_id": rid, "market_id": mid, "end": round_info.get("end"), "reason": msg}
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             raise
 
     def dispatch_real_event(self,event,round_info):
@@ -1435,12 +1479,15 @@ class RealTradingPanel:
         if kind in ("buy","sell","flip"):self._account_version+=1
         if kind=="buy":
             self.actual_positions[result["side"]]={"shares":result["shares"],"cost":result["cost"],"round_id":result.get("round_id"),"end":result.get("end"),"target":result.get("target"),"market_id":result.get("market_id") or result.get("result",{}).get("market_id"),"fees_usdt":result.get("fees_usdt"),"paper_state":copy.deepcopy(self.session.position) if self.session else None}
+<<<<<<< HEAD
             if self.session and result.get("order_type")=="limit_post_only":
                 rid=result.get("round_id")
                 safety_reentry = bool((getattr(self.session.safety, "LIMITS", None) or {}).get("allow_reentry", False))
                 if rid and not (safety_reentry and self.session.profile.get("allow_reentry")):
                     self.session.traded_rounds.add(rid)
                 self.session.position={"fees_usdt":result.get("fees_usdt",0.0),"round_id":rid,"side":result["side"],"shares":result["shares"],"cost":result["cost"],"proceeds":0.0,"flipped":False,"entry_ms":result.get("executed_ms") or int(time.time()*1000),"target":result.get("target"),"end_ms":int(float(result["end"])*1000) if result.get("end") else 0,"hold_to_settlement":True,"metadata":{"order_type":"limit_post_only"}}
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             self.remote_balance=max(0.0,self.remote_balance-result["cost"])
             self.round_spend[result["round_id"]]=self.round_spend.get(result["round_id"],0)+result["cost"]
             self.add_log("真实买入成交：%s %.4f份，成本%.4fU"%("涨" if result["side"]=="up" else "跌",result["shares"],result["cost"]))
@@ -1538,6 +1585,7 @@ class RealTradingPanel:
             if ok:
                 self.client,state=payload;self.connected=True;self.approvals_ready=False
                 self.remote_balance=float(state["balance"])
+                self._last_balance_refresh_at = time.monotonic()
                 self.status.set("账户已验证 · 等待授权检查")
                 self.account_text.set("余额 %.4f U\nPredict账户 %s…%s\nPrivy签名钱包 %s…%s\n真实挂单 %d｜未结算持仓 %d" %
                     (state["balance"],state["account"][:8],state["account"][-6:],state["signer_address"][:8],state["signer_address"][-6:],len(state["open_orders"]),len(state["positions"])))
@@ -1619,11 +1667,19 @@ class RealTradingPanel:
                              category='risk_status' if event_kind=='risk_status' else 'strategy',
                              level='WARNING' if event_kind=='risk_status' and event.get('blocked') else 'INFO',
                              event_kind=event_kind, event_data=event_details)
+<<<<<<< HEAD
                 if event_kind in ("buy","limit_buy") and self.actual_positions:
                     self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
                     if self.session: self.session.position=None; self.session.pending=None; self.session.resting_order=None
                     continue
                 if event_kind in ("buy","limit_buy","sell","flip"):
+=======
+                if event_kind=="buy" and self.actual_positions:
+                    self.add_log("存在未平真实持仓，暂跳过新买入", level="WARNING", category="execution")
+                    if self.session: self.session.position=None; self.session.pending=None
+                    continue
+                if event_kind in ("buy","sell","flip"):
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
                     self.dispatch_real_event(event,snapshot["round"]);break
                 if event_kind=="settlement" and self.actual_positions:
                     self.settle_expired_real_positions(snapshot, settlement_event=event)
@@ -1645,6 +1701,13 @@ class RealTradingPanel:
         try:
             for _ in range(100):self.handle_message(*self.messages.get_nowait())
         except queue.Empty:pass
+        if (self.connected and self.client and not self.execution_busy and not self._settlement_busy
+                and not self._balance_refresh_busy and time.monotonic() - self._last_balance_refresh_at >= 60.0):
+            self._last_balance_refresh_at = time.monotonic()
+            self._balance_refresh_busy = True
+            v = self._account_version
+            c = self.client
+            self.worker('balance_refresh', lambda v=v, c=c: (v, c.builder.balance_of('USDT', c.predict_account)/WEI))
         if self.running and self.feed and self.session:
             snapshot=self.last_snapshot
             if snapshot is None:
@@ -1731,6 +1794,11 @@ class RealTradingPanel:
         self.update_risk_text()
         self.add_log('交易所已确认结算：%s，兑付应收%.4fU，净盈亏%+.4fU，今日%+.4fU；可用余额另按账户核对'%('涨' if side=='up' else '跌',proceeds,pnl,daily),category='execution')
         version=self._account_version
+<<<<<<< HEAD
+=======
+        self._last_balance_refresh_at = time.monotonic()
+        self._balance_refresh_busy = True
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.worker('balance_refresh',lambda v=version,c=client:(v,c.builder.balance_of('USDT',c.predict_account)/WEI))
 
     def audit_market_state(self, snapshot):

@@ -5,7 +5,11 @@ import math
 ENABLED = True
 
 STRATEGY = {
-    "name": "合并01_趋势与突破",
+    "name": "旧5.0_合并01趋势与突破",
+    "series": "旧",
+    "version": "1.0",
+    "source_family": "合并01_趋势与突破",
+    "category": "趋势/路径",
     "mode": "momentum",
     "stake": 2.40,
     "entry_start": 120,

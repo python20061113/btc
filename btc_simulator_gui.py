@@ -28,9 +28,13 @@ import safety as BUILTIN_SAFETY
 from market_data_quality import DATA_QUALITY_REVISION, usable_reference, round_quality_reason
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
  STRATEGY_TICK_OFFSET_MS, DEFAULT_SLIPPAGE_BPS, PRE_CLOSE_BUY_GUARD_MS,
+<<<<<<< HEAD
  MAKER_FEE_BPS, MAKER_MIN_REST_MS,
  buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
  maker_post_only_valid, maker_buy_filled,
+=======
+ buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  market_speed_bump_ms, market_status_allows_trading, price_payout_factors)
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -45,6 +49,10 @@ from backtest_cache import (unpack_blob, extract_top_of_book, top_tuple_to_dict,
                             strategy_run_key, load_cached_coverages, save_cached_coverages,
                             load_strategy_checkpoints, save_strategy_checkpoints)
 from software_dashboard import PerformanceBoard
+<<<<<<< HEAD
+=======
+from calendar_views import PagedRows, week_start, chart_lines
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 from strategy_selector import StrategySelector
 
 ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
@@ -656,8 +664,13 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   status='no_entry',reason='no_signal',entry_time='',exit_time='',side='',cost=0.,returned=None,pnl=None,
   flipped=False,entry_reference=None,entry_distance=None,entry_impulse=None,entry_speed=None,entry_ask=None,entry_bid=None,fees_usdt=0.)
  if not rows:return result
+<<<<<<< HEAD
  strategy_state=strategy_state or {'session':{},'round':{},'continuous':{}};strategy_state['round']={'_filled_entries':0,'_filled_spent':0.0}
  positions={};cost=0.;proceeds=0.;entry_ms=None;entry_elapsed=None;entry_plan=None;peak_pnl=None;flip=False;trace=[];gap=bool(r.get('_coverage_gap'));last_ms=None;resting_order=None
+=======
+ strategy_state=strategy_state or {'session':{},'round':{},'continuous':{}};strategy_state['round']={}
+ positions={};cost=0.;proceeds=0.;entry_ms=None;entry_elapsed=None;entry_plan=None;peak_pnl=None;flip=False;trace=[];gap=bool(r.get('_coverage_gap'));last_ms=None
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  cutoff=(r['end']-p['exit_remaining'])*1000
  base_lat=int(c['latency_ms']);lat=max(base_lat,int(getattr(h,'speed_bump_ms',0))) if base_lat>0 else 0
  slip_bps=float(c.get('slippage_bps',DEFAULT_SLIPPAGE_BPS) or 0)
@@ -771,9 +784,13 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
     asks=h.levels(decision_book,side,True);bids=h.levels(decision_book,side,False)
     if not asks or not bids:result['reason']='empty_top';continue
     ask_p,ask_q=asks[0];bid_p,bid_q=bids[0]
+<<<<<<< HEAD
    order_type=entry_plan.get('order_type','market')
    check_px=entry_plan['limit_price'] if order_type=='limit_post_only' else ask_p
    if not p['min_entry_ask']<=check_px<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
+=======
+   if not p['min_entry_ask']<=ask_p<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    amount=float(entry_plan.get('amount',p['stake']));sizer=STRATEGY_SIZERS.get(p['name'])
    if sizer:
     amount=sizer(dict(params=p,side=side,elapsed=elapsed,remaining=remaining_s,
@@ -1524,7 +1541,13 @@ def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
  settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
  # Migrate only when this new build is launched by the user, never while editing files.
+<<<<<<< HEAD
  local_strategies=Path(default_strategy_folder())
+=======
+ local_strategies=ROOT/'有效策略'
+ if not local_strategies.is_dir() and (ROOT/'btc_recorder_v2'/'有效策略').is_dir():
+  local_strategies=ROOT/'btc_recorder_v2'/'有效策略'
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  settings.setdefault('strategy_folder',str(local_strategies))
  if settings.get('_letter_selector_revision',0)<1 and any(local_strategies.glob('A1.0_*.py')):
   settings['strategy_folder']=str(local_strategies)
@@ -1966,7 +1989,11 @@ class DesktopApp:
   ttk.Label(bar,textvariable=self.filename,style='Card.TLabel').pack(side='left',padx=10)
   ttk.Button(bar,text='刷新当前文件',command=self.reload).pack(side='right')
   controls=ttk.Frame(card1_wrap,style='Card.TFrame');controls.pack(fill='x',pady=(3,3))
+<<<<<<< HEAD
   ttk.Label(controls,text='显示范围',style='Muted.TLabel').pack(side='left');self.period_box=ttk.Combobox(controls,textvariable=self.period,values=['全部时间','单日','单局五分钟'],state='readonly',width=11);self.period_box.pack(side='left',padx=(6,4));self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
+=======
+  ttk.Label(controls,text='显示范围',style='Muted.TLabel').pack(side='left');self.period_box=ttk.Combobox(controls,textvariable=self.period,values=['全部时间','每周','单日','单局五分钟'],state='readonly',width=11);self.period_box.pack(side='left',padx=(6,4));self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   ttk.Button(controls,text='回到全部时间',command=self.show_all_time).pack(side='left',padx=4)
   ttk.Label(controls,text='定位日期',style='Muted.TLabel').pack(side='left',padx=(8,0));self.date_box=ttk.Combobox(controls,textvariable=self.date,state='readonly',width=11);self.date_box.pack(side='left',padx=(6,4));self.date_box.bind('<<ComboboxSelected>>',self.date_changed)
   self.previous_round_button=ttk.Button(controls,text='◀ 上一天',command=lambda:self.shift(-1),state='disabled');self.previous_round_button.pack(side='left',padx=3)
@@ -2035,6 +2062,10 @@ class DesktopApp:
   self.chart_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
   for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#7c3aed'),('◆ 结算','#64748b')]:
    tk.Label(self.chart_controls,text=text,bg='#edf2f7',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,12))
+<<<<<<< HEAD
+=======
+  self.canvas.bind('<Map>',lambda event:self.draw())
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Motion>',self.hover);self.canvas.bind('<MouseWheel>',self.wheel)
   self.canvas.bind('<Button-4>',lambda e:self.linux_wheel(e,1));self.canvas.bind('<Button-5>',lambda e:self.linux_wheel(e,-1))
   self.canvas.bind('<ButtonPress-1>',self.drag_start);self.canvas.bind('<B1-Motion>',self.drag_move);self.canvas.bind('<ButtonRelease-1>',self.drag_end)
@@ -2148,7 +2179,10 @@ class DesktopApp:
   if restart:self.restart_after_dataset_load=True
   self.busy=True;self.set_progress('indeterminate','正在读取/刷新数据文件和时间范围…')
   def worker():
-   try:self.events.put(('loaded',read_dataset(path)))
+   try:
+    data=read_dataset(path)
+    data['_plot_times']=[r['_t'] for r in data['rows']]
+    self.events.put(('loaded',data))
    except Exception as e:self.events.put(('error',str(e)))
   threading.Thread(target=worker,daemon=True).start()
 
@@ -2157,11 +2191,21 @@ class DesktopApp:
    while True:
     action,data=self.events.get_nowait()
     if action=='loaded':
-     self.busy=False;self.dataset=data;self.plot_times=[r['_t'] for r in data['rows']];self.cache={};self.filename.set(data['path']);self.date_box['values']=data['dates']
+     self._line_key=None
+     self._line_data=None
+     if getattr(self,'_line_task',None):self._line_task[1].set()
+     self.busy=False
+     self.dataset=data
+     self.plot_times=data.pop('_plot_times')
+     self.cache={}
+     self.clear_view_indexes()
+     self.filename.set(data['path'])
+     self.date_box['values']=data['dates']
      if data['kind']=='sqlite':self.settings['database']=data['path'];self.save_settings()
      self.set_progress('done','✓ 文件加载成功｜%s 至 %s（北京时间）｜%s条采样｜%s个日期｜%s'%(local(data['first']),local(data['last']),len(data['rows']),len(data['dates']),'CSV仅看图' if data['kind']=='csv' else '数据库可回测'))
      self.refresh_backtest_range_choices()
      self.show_day(data['dates'][-1])
+     self.show_result()
      self.metrics.set('文件已识别；选择策略后点击回测，或直接浏览曲线。')
      if self.restart_after_dataset_load:
       self.restart_after_dataset_load=False;self.schedule_backtest_restart(50)
@@ -2186,6 +2230,11 @@ class DesktopApp:
     first=int(self.dataset['first'])//300*300;last=int(self.dataset['last']-1)//300*300
     self.previous_round_button.configure(text='◀ 上一局',state='normal' if self.start>first else 'disabled')
     self.next_round_button.configure(text='下一局 ▶',state='normal' if self.start<last else 'disabled')
+   elif self.dataset is not None and mode=='每周':
+    weeks=self.week_dates()
+    current=week_start(self.date.get())
+    self.previous_round_button.configure(text='◀ 上一周',state='normal' if current>min(weeks) else 'disabled')
+    self.next_round_button.configure(text='下一周 ▶',state='normal' if current<max(weeks) else 'disabled')
    elif self.dataset is not None and mode=='单日':
     dates=self.dataset.get('dates',[]);cur=self.date.get()
     if cur in dates:
@@ -2199,12 +2248,13 @@ class DesktopApp:
     self.next_round_button.configure(text='下一局 ▶',state='disabled')
  def show_all_time(self):
   if not self.dataset:return
-  self.period.set('全部时间');self.start=self.dataset['first'];self.end=self.dataset['last'];self.sync_times();self.show_result()
+  self.period.set('全部时间');self.start=self.dataset['first'];self.end=self.dataset['last'];self.sync_times();self.draw()
  def show_single_round(self,anchor):
   if not self.dataset:return
   first=int(self.dataset['first'])//300*300;last=int(self.dataset['last']-1)//300*300
   self.start=max(first,min(last,int(anchor)//300*300));self.end=self.start+300
-  self.period.set('单局五分钟');self.sync_times();self.show_result()
+  self.date.set(local(self.start)[:10])
+  self.period.set('单局五分钟');self.sync_times();self.draw()
  def show_day(self,date_text=None):
   if not self.dataset:return
   date_text=(date_text or self.date.get()).strip()
@@ -2212,20 +2262,46 @@ class DesktopApp:
   except ValueError:return
   start=max(self.dataset['first'],day_start);end=min(self.dataset['last'],day_start+86400)
   if end<=start:return
-  self.date.set(date_text);self.period.set('单日');self.start,self.end=start,end;self.sync_times();self.show_result()
+  self.date.set(date_text);self.period.set('单日');self.start,self.end=start,end;self.sync_times();self.draw()
+ def week_dates(self):
+  # Use the first recorded date in each week; skip gaps between recording sessions.
+  dates=self.dataset['dates']
+  if getattr(self,'_week_source',None) is not dates:
+   self._week_source=dates
+   self._weeks={}
+   for day in dates:self._weeks.setdefault(week_start(day),day)
+  return self._weeks
+
+ def show_week(self,date_text=None):
+  if not self.dataset:return
+  selected=date_text or self.date.get() or local(self.start)[:10]
+  if week_start(selected) not in self.week_dates():selected=self.dataset['dates'][-1]
+  self.date.set(selected)
+  self.period.set('每周')
+  self.start,self.end=self.view_bounds()
+  self.sync_times()
+  self.draw()
+
  def apply_range(self,event=None):
   if not self.dataset:return
   if self.period.get()=='全部时间':self.show_all_time()
+  elif self.period.get()=='每周':self.show_week()
   elif self.period.get()=='单日':self.show_day()
   else:self.show_single_round(self.start)
  def date_changed(self,event=None):
   if not self.dataset:return
-  self.show_day(self.date.get())
+  if self.period.get()=='每周':self.show_week(self.date.get())
+  else:self.show_day(self.date.get())
  def shift(self,direction):
   if not self.dataset:return
   mode=self.period.get()
   if mode=='单局五分钟':
    self.show_single_round(self.start+300*direction)
+  elif mode=='每周':
+   weeks=self.week_dates()
+   keys=list(weeks)
+   index=keys.index(week_start(self.date.get()))+direction
+   if 0<=index<len(keys):self.show_week(weeks[keys[index]])
   elif mode=='单日':
    dates=self.dataset.get('dates',[]);cur=self.date.get()
    if cur in dates:
@@ -2236,6 +2312,9 @@ class DesktopApp:
     if candidates:self.show_day(candidates[-1] if direction<0 else candidates[0])
  def view_bounds(self):
   if not self.dataset:return 0,1
+  if self.period.get()=='每周':
+   monday=self.parse_time(week_start(self.date.get())+' 00:00:00')
+   return max(self.dataset['first'],monday),min(self.dataset['last'],monday+7*86400)
   if self.period.get()=='单日':
    try:day_start=datetime.strptime(self.date.get(),'%Y-%m-%d').replace(tzinfo=TZ).timestamp()
    except ValueError:return self.dataset['first'],self.dataset['last']
@@ -2245,7 +2324,7 @@ class DesktopApp:
   first,last=self.view_bounds();total=max(1,last-first);span=min(total,max(1,end-start))
   start=max(first,min(last-span,start));return start,start+span
  def zoom(self,factor,x):
-  if not self.dataset or self.period.get() not in ('全部时间','单日'):return
+  if not self.dataset or self.period.get() not in ('全部时间','每周','单日'):return
   first,last=self.view_bounds();left=78;usable=max(1,self.canvas.winfo_width()-100);part=max(0,min(1,(x-left)/usable));span=max(1,self.end-self.start);total=max(1,last-first)
   new=max(min(5,total),min(total,span*factor));anchor=self.start+part*span;self.start,self.end=self.clamp_view(anchor-part*new,anchor+(1-part)*new)
   self.sync_times();self.draw()
@@ -2256,13 +2335,13 @@ class DesktopApp:
   if self.period.get()=='单局五分钟':self.shift(-1 if direction>0 else 1)
   else:self.zoom(.75 if direction>0 else 1.3,e.x)
  def drag_start(self,e):
-  if self.dataset and self.period.get() in ('全部时间','单日'):self.drag=(e.x,self.start,self.end)
+  if self.dataset and self.period.get() in ('全部时间','每周','单日'):self.drag=(e.x,self.start,self.end)
  def drag_move(self,e):
-  if self.drag and self.dataset and self.period.get() in ('全部时间','单日'):
+  if self.drag and self.dataset and self.period.get() in ('全部时间','每周','单日'):
    x,a,b=self.drag;delta=(e.x-x)/max(1,self.canvas.winfo_width()-100)*(b-a);self.start,self.end=self.clamp_view(a-delta,b-delta);self.sync_times();self.draw()
  def drag_end(self,e):
   if self.drag:
-   self.drag=None;self.show_result()
+   self.drag=None;self.draw()
  def open_clicked_round(self,e):
   if not self.dataset:return
   t=self.start+(e.x-78)/max(1,self.canvas.winfo_width()-100)*(self.end-self.start)
@@ -2367,6 +2446,14 @@ class DesktopApp:
   self.set_boundary_selection('start',starts[0] if starts else '');self.set_boundary_selection('end',ends[-1] if ends else '');self.apply_backtest_range()
 
  def key(self,p):return (DATA_QUALITY_REVISION,self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(p,sort_keys=True))
+<<<<<<< HEAD
+=======
+
+ def clear_view_indexes(self):
+  self._coverage_cache={}
+  self._coverage_by_date={}
+  self._marks_cache={}
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
  def coverage_rows(self,result):
   path=result['output']/'round_coverage.csv';key=str(path)
@@ -2377,15 +2464,36 @@ class DesktopApp:
    except OSError:self._coverage_cache[key]=[]
   return self._coverage_cache[key]
 
+ def coverage_by_date(self,result):
+  path=str(result['output'])
+  if not hasattr(self,'_coverage_by_date'):self._coverage_by_date={}
+  if path not in self._coverage_by_date:
+   groups={}
+   for row in self.coverage_rows(result):
+    day=row.get('start','')[:10]
+    if len(day)==10:groups.setdefault(day,[]).append(row)
+   self._coverage_by_date[path]=groups
+  return self._coverage_by_date[path]
+
+ def trades_by_date(self,result):
+  if '_by_day' not in result:
+   days={}
+   for item in result['trades']:
+    days.setdefault(item.get('start','')[:10],[]).append(item)
+   result['_by_day']=days
+  return result['_by_day']
+
  def update_summary_periods(self):
   if not hasattr(self,'summary_period_box'):return
   dates=set()
   for name,result in self.cache.items():
    profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
    if not profile or result['key']!=self.key(profile):continue
-   dates.update(r.get('start','')[:10] for r in self.coverage_rows(result) if len(r.get('start',''))>=10)
+   dates.update(self.coverage_by_date(result))
   values=['全部']+sorted(dates)
-  self.summary_period_box['values']=values
+  if values!=getattr(self,'_display_periods',None):
+   self.summary_period_box['values']=values
+   self._display_periods=values
   if self.summary_period.get() not in values:self.summary_period.set('全部')
 
  def summary_period_changed(self,event=None):
@@ -2436,8 +2544,8 @@ class DesktopApp:
  def summary_for_result(self,result,day=None):
   if day is None:day=self.summary_period.get() if hasattr(self,'summary_period') else '全部'
   if not day or day=='全部':return result['summary']
-  coverage=[r for r in self.coverage_rows(result) if r.get('start','')[:10]==day]
-  trades=[t for t in result['trades'] if t.get('start','')[:10]==day]
+  coverage=self.coverage_by_date(result).get(day,[])
+  trades=self.trades_by_date(result).get(day,[])
   valid=[t for t in trades if t.get('status') in ('closed','closed_with_gap')]
   uncertain=[t for t in trades if t.get('status') in ('unresolved','closed_with_gap')]
   pnls=[]
@@ -2591,7 +2699,14 @@ class DesktopApp:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
   else:
    c['_range_start_ms']=int(range_start*1000);c['_range_end_ms']=int(range_end*1000)
+<<<<<<< HEAD
   self.cache={};self.refresh_inapp()
+=======
+  self.cache={}
+  self.clear_view_indexes()
+  self.update_summary_periods()
+  self.refresh_inapp()
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   self.performance_board.update([],'准备回测｜正在检查数据库和时间范围')
   self.notebook.select(self.calculation_tab)
   key_by_name={p['name']:self.key(p) for p in profiles};self.busy=True
@@ -2615,29 +2730,88 @@ class DesktopApp:
   # Normalize the multi-profile keys in one main-thread queue delivery.
   threading.Thread(target=worker,daemon=True).start()
 
- def series_rows(self):
-  rows=self.dataset['rows'];times=self.plot_times
-  a,b=bisect.bisect_left(times,self.start),bisect.bisect_right(times,self.end)
-  return rows[max(0,a-1):b]
+ def display_lines(self,keys,width):
+  # The worker only reads plot samples. All Tk operations stay on the main thread.
+  key=(id(self.dataset),self.start,self.end,width,keys)
+  if getattr(self,'_line_key',None)==key:return self._line_data
+  running=getattr(self,'_line_task',None)
+  if running:
+   if running[0]!=key:running[1].set()
+   return None
+  rows,times=self.dataset['rows'],self.plot_times
+  args=(rows,times,self.start,self.end,width,keys,threading.Event())
+  if bisect.bisect_right(times,self.end)-bisect.bisect_left(times,self.start)<8000:
+   self._line_data=chart_lines(*args)
+   self._line_key=key
+   return self._line_data
+  completed=queue.Queue()
+  self._line_task=(key,args[-1],completed)
+  def reduce_view():
+   try:completed.put(chart_lines(*args))
+   except Exception as error:completed.put(error)
+  self.canvas.delete('refreshing')
+  self.canvas.create_text(12,14,text='正在绘制行情…',anchor='w',fill='#2563eb',tags='refreshing')
+  threading.Thread(target=reduce_view,daemon=True).start()
+  self.root.after(25,self.finish_lines)
+  return None
+
+ def finish_lines(self):
+  key,cancelled,completed=self._line_task
+  try:lines=completed.get_nowait()
+  except queue.Empty:
+   self.root.after(25,self.finish_lines)
+   return
+  self._line_task=None
+  self.canvas.delete('refreshing')
+  if isinstance(lines,Exception) and not cancelled.is_set():
+   self.cursor.set('行情绘制失败：'+str(lines))
+   return
+  if lines is not None and not cancelled.is_set() and key[0]==id(self.dataset):
+   self._line_key,self._line_data=key,lines
+  self.draw()
 
  def draw(self):
-  c=self.canvas;c.delete('all');self.marker_tooltips={};w=c.winfo_width();height=c.winfo_height()
+  if not hasattr(self,'canvas') or getattr(self,'_draw_job',None) is not None:return
+  self._draw_job=self.root.after(35,self.paint_chart)
+
+ def paint_chart(self):
+  self._draw_job=None
+  if not self.canvas.winfo_ismapped():return
+  c=self.canvas;w=c.winfo_width();height=c.winfo_height()
   if w<200 or height<200:return
   if not self.dataset:
+   c.delete('all')
+   self.marker_tooltips={}
    c.create_text(w/2,height/2,text='将 BTC 采集数据库拖到这里\n或点击左上角“打开数据文件”\n\n自动识别时间 · 小时/天/周切换 · 策略比较',justify='center',font=('Microsoft YaHei',18),fill='#66788b');return
+<<<<<<< HEAD
   self.plot_times=getattr(self,'plot_times',None) or [r['_t'] for r in self.dataset['rows']];rows=self.series_rows();span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
+=======
+  span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   top=26
   result=self.cache.get(self.strategy.get());p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
   valid_result=bool(p and result and result['key']==self.key(p))
   btc_definition=('BTC价格：参考价绿 / 现货灰 / 目标黄虚线',[('reference_price','#148d73',None),('spot_price','#9aa3b0',None),('target_price','#c68a17',(4,3))],False)
   definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True)]
+<<<<<<< HEAD
+=======
+  keys=tuple(key for _,series,_ in definitions for key,_,_ in series)
+  lines=self.display_lines(keys,pw)
+  if lines is None:return
+  c.delete('all')
+  self.marker_tooltips={}
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   available=max(80,height-top-28)
   weights=[1.0] if len(definitions)==1 else [.62,.38]
   self.plot_axes=[];offset=0
   for idx,(label,series,prob) in enumerate(definitions):
    panel=available*weights[idx];y0=top+offset;y1=y0+panel-30;offset+=panel
    c.create_text(left,y0-12,text=label,anchor='w',fill='#3e526a',font=('Microsoft YaHei',10))
+<<<<<<< HEAD
    vals=[r[k] for r in rows for k,_,_ in series if r.get(k) is not None]
+=======
+   vals=[v for key,_,_ in series for segment in lines[key] for _,v in segment] if not prob else []
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    lo,hi=(0.,1.) if prob else (min(vals),max(vals)) if vals else (0.,1.)
    if lo==hi:lo-=1;hi+=1
    if not prob:pad=(hi-lo)*.08;lo-=pad;hi+=pad
@@ -2649,7 +2823,11 @@ class DesktopApp:
    # Every five minutes when zoomed in; thin boundary lines at wider scales.
    step=300*max(1,math.ceil(span/300/150));boundary=math.ceil(self.start/step)*step
    for t in range(int(boundary),int(self.end)+1,int(step)):c.create_line(xp(t),y0,xp(t),y1,fill='#eef0f4',dash=(2,4))
+<<<<<<< HEAD
    for key,color,dash in series:self.draw_series(rows,key,color,dash,xp,yp,left,right)
+=======
+   for key,color,dash in series:self.draw_series(lines[key],color,dash,xp,yp)
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    if idx==0 and valid_result:
     for mark in self.strategy_marks(result):
      t=mark['time'];i=bisect.bisect_right(self.plot_times,t)-1
@@ -2682,6 +2860,7 @@ class DesktopApp:
    except (OSError,ValueError):bundle={}
 
   for trade in result['trades']:
+   if not trade.get('entry_time') and not trade.get('exit_time'):continue
    r=self.dataset['rounds'].get(trade['round_id']);events=[]
    if r:
     safe=''.join(ch for ch in self.strategy.get() if ch.isalnum() or ch in '_-')
@@ -2694,28 +2873,12 @@ class DesktopApp:
   self._marks_cache[cache_key]=marks
   return marks
 
- def draw_series(self,rows,key,color,dash,xp,yp,left,right):
-  # Reduce within each screen pixel while keeping extrema and real gaps.
-  segments=[];current=[];prev=None;round_id=None
-  for r in rows:
-   value=r.get(key);t=r['_t']
-   if t<self.start or t>self.end:continue
-   gap=value is None or (prev is not None and t-prev>2) or (key=='target_price' and round_id is not None and r['round_id']!=round_id)
-   if gap:
-    if current:segments.append(current);current=[]
-   if value is not None:current.append((t,value))
-   prev=t;round_id=r['round_id']
-  if current:segments.append(current)
-  for seg in segments:
-   buckets={}
-   for t,v in seg:buckets.setdefault(int(xp(t)),[]).append((t,v))
-   reduced=[]
-   for values in buckets.values():
-    chosen={values[0],values[-1],min(values,key=lambda a:a[1]),max(values,key=lambda a:a[1])};reduced.extend(sorted(chosen))
+ def draw_series(self,segments,color,dash,xp,yp):
+  for segment in segments:
    points=[]
-   for t,v in reduced:points.extend((xp(t),yp(v)))
+   for t,v in segment:points.extend((xp(t),yp(v)))
    if len(points)>=4:self.canvas.create_line(*points,fill=color,width=1.4,dash=dash)
-   elif len(points)==2:self.canvas.create_oval(points[0]-1,points[1]-1,points[0]+1,points[1]+1,fill=color,outline='')
+   elif points:self.canvas.create_oval(points[0]-1,points[1]-1,points[0]+1,points[1]+1,fill=color,outline='')
 
  def hover(self,e):
   current=self.canvas.find_withtag('current')
@@ -2746,6 +2909,7 @@ class DesktopApp:
   self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
   ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
   self.performance_board=PerformanceBoard(self.summary_tab,tk,ttk,self.open_ranked_strategy,on_select=self.show_strategy_days)
+<<<<<<< HEAD
   self.performance_board.frame.pack(fill='both',expand=True)
   self.summary_tree=self.performance_board.tree
   self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
@@ -2756,6 +2920,56 @@ class DesktopApp:
   self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','手续费(U)','净盈亏(已扣费)','状态','退出/跳过原因'],[210,145,60,145,145,70,90,95,110,100,180])
   self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')
   self.coverage_tree=self.make_tree(self.coverage_tab,('round','start','seconds','missing','imputed','selected','reason'),['局号','开始时间','真实采样秒','缺失秒数','补齐秒数','是否纳入','缺失及排除原因'],[230,155,95,85,85,90,430])
+=======
+  self.performance_board.on_date_open=self.open_daily_records
+  self.performance_board.frame.pack(fill='both',expand=True)
+  self.summary_tree=self.performance_board.tree
+  self.summary_tree.bind('<<TreeviewSelect>>',self.remember_ranked_strategy,add='+')
+  self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
+  trade_bar=ttk.Frame(self.trade_tab);trade_bar.pack(fill='x',pady=(0,8))
+  ttk.Label(trade_bar,text='策略').pack(side='left')
+  self.record_strategy=ttk.Combobox(trade_bar,textvariable=self.strategy,state='readonly',width=29)
+  self.record_strategy.pack(side='left',padx=(5,14))
+  self.record_strategy.bind('<<ComboboxSelected>>',lambda event:self.show_result())
+  self._record_result=None
+  self._records_dirty=self._coverage_dirty=False
+  self.record_day=tk.StringVar()
+  ttk.Label(trade_bar,text='成交日期').pack(side='left')
+  self.record_dates=ttk.Combobox(trade_bar,textvariable=self.record_day,state='readonly',width=12)
+  self.record_dates.pack(side='left',padx=5)
+  self.record_dates.bind('<<ComboboxSelected>>',lambda event:self.display_day(True))
+  ttk.Button(trade_bar,text='返回收益日历',command=self.return_to_calendar,style='Compact.TButton').pack(side='right')
+  self.record_split=ttk.Panedwindow(self.trade_tab,orient='horizontal')
+  self.record_split.pack(fill='both',expand=True)
+  rounds=ttk.Frame(self.record_split,padding=(0,0,7,0))
+  fills=ttk.Frame(self.record_split,padding=(7,0,0,0))
+  self.record_split.add(rounds,weight=3)
+  self.record_split.add(fills,weight=2)
+  self.record_split.bind('<Map>',self.place_record_sash)
+  page_bar=ttk.Frame(rounds)
+  page_bar.pack(fill='x',pady=(0,5))
+  ttk.Label(page_bar,text='逐局记录',font=('Microsoft YaHei UI',10,'bold')).pack(side='left')
+  self.fill_summary=tk.StringVar(value='当日逐笔成交')
+  ttk.Label(fills,textvariable=self.fill_summary,font=('Microsoft YaHei UI',10,'bold')).pack(fill='x',pady=(0,6))
+  self.fill_tree=self.make_tree(fills,('time','side','pnl','fees','reason'),['时间','方向','净盈亏(U)','手续费(U)','状态/原因'],[84,56,100,95,134])
+  self.fill_tree.tag_configure('gain',foreground='#047857')
+  self.fill_tree.tag_configure('loss',foreground='#be123c')
+  self.fill_tree.bind('<<TreeviewSelect>>',self.fill_selected)
+  cols=('round','start','side','entry','exit','cost','returned','fees','pnl','status','reason')
+  self.trade_tree=self.make_tree(rounds,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','手续费(U)','净盈亏(已扣费)','状态','退出/跳过原因'],[210,145,60,145,145,70,90,95,110,100,180])
+  self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')
+  self.trade_tree.configure(displaycolumns=('start','side','pnl','cost','returned','fees','status','reason','entry','exit','round'))
+  self.trade_pages=PagedRows(self.trade_tree,page_bar,self.round_values)
+  self.trade_tree.bind('<<TreeviewSelect>>',self.round_selected)
+  self.trade_tree.bind('<Double-1>',self.open_trade_chart)
+  self.fill_tree.bind('<Double-1>',self.open_trade_chart)
+  coverage_bar=ttk.Frame(self.coverage_tab)
+  coverage_bar.pack(fill='x',pady=(0,5))
+  self.coverage_tree=self.make_tree(self.coverage_tab,('round','start','seconds','missing','imputed','selected','reason'),['局号','开始时间','真实采样秒','缺失秒数','补齐秒数','是否纳入','缺失及排除原因'],[230,155,95,85,85,90,430])
+
+  self.coverage_pages=PagedRows(self.coverage_tree,coverage_bar,self.coverage_values)
+  self.notebook.bind('<<NotebookTabChanged>>',self.display_page,add='+')
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
  def make_tree(self,parent,columns,labels,widths):
   ttk=self.ttk;frame=ttk.Frame(parent);frame.pack(fill='both',expand=True)
@@ -2772,9 +2986,17 @@ class DesktopApp:
 
  def refresh_inapp(self):
   if not hasattr(self,'summary_tree'):return
+<<<<<<< HEAD
   self.update_summary_periods()
   self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
   for tree in (self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
+=======
+  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
+  names=[p['name'] for p in self.settings['profiles']]
+  if names!=getattr(self,'_record_names',None):
+   self.record_strategy['values']=names
+   self._record_names=names
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   if not self.busy:
    rows=[]
    for name,r in self.cache.items():
@@ -2787,10 +3009,154 @@ class DesktopApp:
   result=self.cache.get(self.strategy.get());profile=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get())
   if result and result['key']==self.key(profile):
    self.inapp_info.set(self.metrics.get()+'。收益为盘口回放估算；已实际平仓/结算的缺口局计入收益，未能定价的仓位仍单列不确定。')
+<<<<<<< HEAD
    for index,t in enumerate(result['trades']):
     self.trade_tree.insert('', 'end',iid=str(index),values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t.get('fees_usdt')),self.display_num(t['pnl']),t['status'],t['reason']])
    for r in self.coverage_rows(result):self.coverage_tree.insert('', 'end',values=[r['round_id'],r['start'],r['recorded_seconds'],r.get('missing_seconds','—'),r.get('imputed_seconds','0'),'纳入' if str(r['complete']).lower() in ('true','1') else '排除','完整' if r['reason']=='complete' else r['reason']])
   else:self.inapp_info.set('当前策略还没有回测结果。请点击“一次回测全部策略”。')
+=======
+  else:
+   result=None
+   self.inapp_info.set('当前策略还没有回测结果。请点击“回测所选策略”。')
+  if result is not getattr(self,'_record_result',None):
+   self._record_result=result
+   self._records_dirty=True
+   self._coverage_dirty=True
+   self._shown_fills=None
+   dates=sorted(set(self.coverage_by_date(result))|set(self.trades_by_date(result)),reverse=True) if result else []
+   self.record_dates['values']=dates
+   if self.record_day.get() not in dates:self.record_day.set(dates[0] if dates else '')
+   if not result:
+    self.trade_pages.set_rows(())
+    self.coverage_pages.set_rows(())
+    self.display_day()
+  self.display_page()
+
+ def place_record_sash(self,event):
+  if self.record_split.winfo_width()>500:
+   self.record_split.sashpos(0,int(self.record_split.winfo_width()*.58))
+   self.record_split.unbind('<Map>')
+
+ def round_values(self,t):
+  side={'up':'涨','down':'跌'}.get(t['side'],'—')
+  return [t['round_id'],t['start'],side,t['entry_time'],t['exit_time'],self.display_num(t['cost']),
+          self.display_num(t['returned']),self.display_num(t.get('fees_usdt')),self.display_num(t['pnl']),t['status'],t['reason']]
+
+ def coverage_values(self,r):
+  return [r['round_id'],r['start'],r['recorded_seconds'],r.get('missing_seconds','—'),r.get('imputed_seconds','0'),
+          '纳入' if str(r['complete']).lower() in ('true','1') else '排除','完整' if r['reason']=='complete' else r['reason']]
+
+ def remember_ranked_strategy(self,event):
+  if self.notebook.select()==str(self.summary_tab):
+   self._rank_choice=next(iter(self.summary_tree.selection()),None)
+
+ def display_page(self,event=None):
+  if event is not None:
+   chosen=getattr(self,'_rank_choice',None)
+   self._rank_choice=None
+   if self.notebook.select()==str(self.trade_tab) and chosen in self.cache and chosen!=self.strategy.get():
+    self.strategy.set(chosen)
+    self.show_result()
+    return
+  result=getattr(self,'_record_result',None)
+  if not result:return
+  tab=self.notebook.select()
+  if tab==str(self.trade_tab) and self._records_dirty:
+   self._records_dirty=False
+   self.trade_pages.set_rows(result['trades'])
+   self.display_day(True)
+  elif tab==str(self.coverage_tab) and self._coverage_dirty:
+   self._coverage_dirty=False
+   self.coverage_pages.set_rows(self.coverage_rows(result))
+
+ def open_daily_records(self,name,day):
+  if self.busy or name not in self.cache:return
+  self._rank_choice=None
+  self.strategy.set(name)
+  self.record_day.set(day)
+  self.show_result()
+  self._records_dirty=True
+  self.notebook.select(self.trade_tab)
+  self.display_page()
+
+ def return_to_calendar(self):
+  board=self.performance_board
+  name=self.strategy.get()
+  if name in board.rows:
+   if not board.tree.exists(name):
+    board.series.set('全部系列')
+    board._render()
+   board.tree.selection_set(name)
+   board.tree.see(name)
+   self.show_strategy_days(name)
+   day=self.record_day.get()
+   if day in board.days:
+    board.calendar.month=datetime.strptime(day,'%Y-%m-%d').date().replace(day=1)
+    board.calendar.selected=day
+    board.calendar.follow_latest=False
+    board.calendar.update_header()
+    board._day_selected()
+  self.notebook.select(self.summary_tab)
+
+ def display_day(self,reveal=False):
+  result=self._record_result
+  day=self.record_day.get()
+  if not result or not day:
+   self.fill_tree.delete(*self.fill_tree.get_children())
+   self.fill_summary.set('当日逐笔成交 · 暂无结果')
+   return
+  if '_record_index' not in result:
+   result['_record_index']={t['round_id']:i for i,t in enumerate(result['trades'])}
+  records=self.trades_by_date(result).get(day,[])
+  if self._shown_fills!=day:
+   self._shown_fills=day
+   self.fill_tree.delete(*self.fill_tree.get_children())
+   summary=self.summary_for_result(result,day)
+   net=self.performance_board._fmt(summary.get('known_net_profit'),True)
+   count=0
+   for trade in records:
+    if float(trade.get('cost') or 0)<=0:continue
+    count+=1
+    stamp=trade.get('exit_time') or trade.get('entry_time') or trade.get('start','')
+    side={'up':'涨','down':'跌'}.get(trade['side'],'—')
+    value=float(trade.get('pnl') or 0)
+    tag='gain' if value>0 else 'loss' if value<0 else ''
+    self.fill_tree.insert('','end',iid=str(result['_record_index'][trade['round_id']]),
+        values=[stamp[-8:],side,self.display_num(trade['pnl']),self.display_num(trade.get('fees_usdt')),
+                trade.get('reason') or trade['status']],tags=(tag,) if tag else ())
+   self.fill_summary.set(f'当日成交 {count} 笔   ·   净收益 {net} U')
+   self.fill_tree.yview_moveto(0)
+  if reveal:
+   if records:self.trade_pages.reveal(result['_record_index'][records[0]['round_id']])
+   else:self.trade_tree.selection_remove(*self.trade_tree.selection())
+
+ def round_selected(self,event=None):
+  selected=self.trade_tree.selection()
+  if not selected or not self._record_result or self._records_dirty:return
+  index=selected[0]
+  day=self.trade_pages.rows[int(index)]['start'][:10]
+  if day!=self.record_day.get():
+   self.record_day.set(day)
+   self.display_day()
+  if self.fill_tree.exists(index):
+   if self.fill_tree.selection()!=selected:self.fill_tree.selection_set(index)
+   self.fill_tree.see(index)
+  elif self.fill_tree.selection():
+   self.fill_tree.selection_remove(*self.fill_tree.selection())
+
+ def fill_selected(self,event=None):
+  selected=self.fill_tree.selection()
+  if selected and selected!=self.trade_tree.selection() and not self._records_dirty:
+   self.trade_pages.reveal(int(selected[0]))
+
+ def open_trade_chart(self,event):
+  index=event.widget.identify_row(event.y)
+  if index and self._record_result:
+   self.show_single_round(self.parse_time(self.trade_pages.rows[int(index)]['start']))
+   self.notebook.select(self.chart_tab)
+
+
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  def install_drop(self):
   if sys.platform!='win32':return
   # Native Windows WM_DROPFILES; no pip dependency and no fixed working directory.
@@ -2825,6 +3191,7 @@ class DesktopApp:
    self.status.set('原生拖放暂不可用；点击“打开数据文件”效果相同。')
 
  def close(self):
+  if getattr(self,'_line_task',None):self._line_task[1].set()
   if self.backtest_active():
    self.backtest_cancel_event.set();self.backtest_pause_event.clear()
   if hasattr(self,'live_panel'):
@@ -2843,6 +3210,7 @@ class DesktopApp:
   result=self.cache.get(name)
   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
   if profile and result and result['key']==self.key(profile):
+<<<<<<< HEAD
    days=sorted({row.get('start','')[:10] for row in self.coverage_rows(result) if row.get('start')},reverse=True)
    rows=[]
    for day in days:
@@ -2850,6 +3218,15 @@ class DesktopApp:
     trades=[t for t in result['trades'] if t.get('start','')[:10]==day and float(t.get('cost') or 0)>0]
     rows.append(dict(summary,day=day,trades=trades,note='按五分钟局开始日统计；净收益已扣手续费'))
    self.performance_board.update_days(name,rows)
+=======
+   if '_calendar' not in result:
+    rows=[]
+    for day in sorted(self.coverage_by_date(result),reverse=True):
+     summary=self.summary_for_result(result,day)
+     rows.append(dict(summary,day=day,note='按局开始日统计，点击日期查看逐笔成交'))
+    result['_calendar']=rows
+   self.performance_board.update_days(name,result['_calendar'])
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   else:
    rows=self.performance_board.rows.get(name,{}).get('daily_rows',[])
    self.performance_board.update_days(name,rows)
@@ -2896,8 +3273,14 @@ def _poll(self):
     if task_id!=self.backtest_generation:continue
     self.busy=False;self.backtest_cancel_event=self.backtest_pause_event=None
     self.pause_backtest_button.configure(state='disabled',text='暂停回测')
+    grouped={}
+    for trade in trades:grouped.setdefault(trade['strategy'],[]).append(trade)
     for p in profiles:
+<<<<<<< HEAD
      self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']])
+=======
+     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=grouped.get(p['name'],[]),output=out,key=keys[p['name']])
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
     final_rows=[dict(row,done_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds'],total_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds']) for row in summary]
     total=final_rows[0]['total_rounds'] if final_rows else 0
     self.update_calculation_view(final_rows,total,total,getattr(self,'_calculation_workers',1));latest_rows=None

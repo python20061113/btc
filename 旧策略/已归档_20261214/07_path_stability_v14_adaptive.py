@@ -9,7 +9,11 @@ import math
 ENABLED = True
 
 STRATEGY = {
-    "name": "07_前半程稳定_v14_双层日稳",
+    "name": "旧2.0_07前半程稳定v14",
+    "series": "旧",
+    "version": "1.0",
+    "source_family": "07_前半程稳定_v14_双层日稳",
+    "category": "趋势/路径",
     "mode": "momentum",
     "stake": 0.25,
     "entry_start": 180,

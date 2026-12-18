@@ -9,8 +9,11 @@ REFERENCE_EVENT_MAX_AGE_MS = 10000
 REFERENCE_RECV_MAX_AGE_MS = 6000
 DEFAULT_SLIPPAGE_BPS = 200
 PRE_CLOSE_BUY_GUARD_MS = 10000
+<<<<<<< HEAD
 MAKER_FEE_BPS = 0.0
 MAKER_MIN_REST_MS = 1000
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 # Live paper and historical replay both make their once-per-second decision at
 # this phase. Keep it here so the two independently running engines cannot
 # silently drift apart.
@@ -137,6 +140,7 @@ def market_speed_bump_ms(market, now_ms=None):
         return max(0, int(delay))
     except (TypeError, ValueError):
         return 0
+<<<<<<< HEAD
 
 
 def round_tick_down(price, tick=0.01):
@@ -174,3 +178,5 @@ def maker_buy_filled(limit_price, budget, ask_levels, fee_bps=MAKER_FEE_BPS, str
     if breakdown is not None:
         breakdown['fees_usdt'] = fee_val
     return net_shares if net_shares > 0 else None
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)

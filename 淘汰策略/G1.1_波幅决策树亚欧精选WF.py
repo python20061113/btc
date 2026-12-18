@@ -1,0 +1,17 @@
+# -*- coding: utf-8 -*-
+"""G1.1_波幅决策树亚欧精选WF
+8折扩展窗口残差波幅树 Walk-Forward 滚动训练版（自 2026-11-29 起严格隔离评估），纯标准库推理。
+"""
+from hashlib import sha256
+from pathlib import Path
+
+_dir = Path(__file__).resolve().parent / "_g_trees_wf_20261214"
+_src = (_dir / "runtime.py").read_bytes()
+if sha256(_src).hexdigest() != 'ded9dedc5635b62bdff9ccf5560e2061ccbbb71b1e6739df8b67b63990c6967b':
+    raise ValueError("G 系列 WF 运行库校验失败")
+_env = {"__name__": "_g_trees_wf_20261214", "__file__": str(_dir / "runtime.py")}
+exec(compile(_src, _env["__file__"], "exec"), _env)
+ENABLED = True
+STRATEGY, decide = _env["setup"](
+    _dir, 'G1.1_波幅决策树亚欧精选WF', '1.1', "G_WF.json", 'f0a709c730d59760f5f385bf7b83440c8d83c7eda853207f667df2dcbeb1df4c', {'ae_only': True, 'ae_thr': 0.02, 'ae_stake': 4.5, 'min_fill': 0.5, 'penalty': 0.25, 'min_ask': 0.6, 'max_ask': 0.8, 'entry_start': 150, 'entry_end': 256, 'daily_safety_buffer': 0.5}
+)

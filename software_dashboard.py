@@ -10,6 +10,10 @@ import queue
 import threading
 import time
 from collections import deque
+<<<<<<< HEAD
+=======
+from calendar_views import ProfitCalendar
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
 
 def _number(value):
@@ -22,6 +26,12 @@ class PerformanceBoard:
         self.tk, self.ttk, self.on_open, self.mode = tk, ttk, on_open, mode
         self.on_select = on_select
         self.on_day = None
+<<<<<<< HEAD
+=======
+        self.on_date_open = None
+        self._displayed = {}
+        self._last_page = None
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.trade_offset = 0
         self._trade_key = None
         self.rows, self.days = {}, {}
@@ -48,7 +58,11 @@ class PerformanceBoard:
         picker = ttk.Combobox(top, textvariable=self.sort, values=['净收益','胜率','回撤'], state='readonly', width=8)
         picker.pack(side='left', padx=(0, 10))
         picker.bind('<<ComboboxSelected>>', lambda event: self._render())
+<<<<<<< HEAD
         self.info = tk.StringVar(value='单击策略查看每日状况')
+=======
+        self.info = tk.StringVar(value='选择策略查看收益日历')
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         ttk.Label(top, textvariable=self.info).pack(side='left', fill='x', expand=True)
         self.split = ttk.Panedwindow(self.frame, orient='horizontal')
         self.split.grid(row=1, column=0, sticky='nsew')
@@ -70,6 +84,7 @@ class PerformanceBoard:
         self.tree.bind('<<TreeviewSelect>>', self._selected)
         self.tree.bind('<Double-1>', self._open)
         detail.columnconfigure(0, weight=1)
+<<<<<<< HEAD
         detail.rowconfigure(2, weight=2)
         detail.rowconfigure(5, weight=3)
         self.detail_title = tk.StringVar(value='选择左侧策略')
@@ -85,6 +100,34 @@ class PerformanceBoard:
         trade_host=ttk.Frame(detail);trade_host.grid(row=5,column=0,sticky='nsew')
         trade_host.columnconfigure(0,weight=1);trade_host.rowconfigure(0,weight=1)
         self.day_trades=self._table(trade_host,[('time','时间',90),('side','方向',48),('pnl','净盈亏(U)',95),('fees','手续费(U)',95),('reason','状态/原因',170)])
+=======
+        detail.rowconfigure(1, weight=3)
+        self.detail_title = tk.StringVar(value='选择左侧策略')
+        ttk.Label(detail, textvariable=self.detail_title, font=('Microsoft YaHei UI', 10, 'bold')).grid(
+            row=0, column=0, sticky='w')
+        self.calendar = ProfitCalendar(detail, self._calendar_selected)
+        self.calendar.grid(row=1, column=0, sticky='nsew')
+        self.day_note = tk.StringVar(value='选择有数据的日期查看成交')
+        self.note_label = ttk.Label(detail, textvariable=self.day_note, justify='left',
+                                    font=('Microsoft YaHei UI', 9), wraplength=400)
+        self.note_label.grid(row=2, column=0, sticky='ew', pady=4)
+        detail.bind('<Configure>', lambda event: self.note_label.configure(wraplength=max(180,event.width-16)))
+        if mode == 'paper':
+            detail.rowconfigure(3, weight=1)
+            trade_host = ttk.Frame(detail)
+            trade_host.grid(row=3, column=0, sticky='nsew')
+            trade_host.columnconfigure(0, weight=1)
+            trade_host.rowconfigure(0, weight=1)
+            self.day_trades = self._table(trade_host, [
+                ('time','时间',90),('side','方向',48),('pnl','净盈亏(U)',95),
+                ('fees','手续费(U)',95),('reason','状态/原因',170)])
+        self.split.bind('<Map>', self._place_sash)
+
+    def _place_sash(self, event):
+        if event.widget == self.split and self.split.winfo_width() > 500:
+            self.split.sashpos(0, int(self.split.winfo_width()*.57))
+            self.split.unbind('<Map>')
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
     def _table(self, parent, specs):
         tree=self.ttk.Treeview(parent, columns=[s[0] for s in specs],show='headings',style='Dashboard.Treeview',selectmode='browse',height=5)
@@ -115,6 +158,7 @@ class PerformanceBoard:
         self.rows={row['strategy']:dict(row) for row in rows}
         if hasattr(self,'series_picker'):
             choices=['全部系列']+sorted({self._series(name) for name in self.rows})
+<<<<<<< HEAD
             self.series_picker.configure(values=choices)
             if self.series.get() not in choices:self.series.set('全部系列')
         if description:self.info.set(description)
@@ -129,23 +173,68 @@ class PerformanceBoard:
         for iid in self.tree.get_children():
             if iid not in names:self.tree.delete(iid)
         for index,row in enumerate(sorted(rows,key=key,reverse=True)):
+=======
+            if choices != getattr(self, '_series_choices', None):
+                self.series_picker.configure(values=choices)
+                self._series_choices = choices
+            if self.series.get() not in choices:self.series.set('全部系列')
+        if description and description != self.info.get():self.info.set(description)
+        self._render()
+
+    def _render(self):
+        sort, series = self.sort.get(), self.series.get()
+        def key(row):
+            value=-(row.get('max_realized_drawdown') or 0.0) if sort=='回撤' else row.get('win_rate') if sort=='胜率' else row.get('known_net_profit')
+            return value if _number(value) else float('-inf')
+        rows=[row for row in self.rows.values() if self.mode!='history' or series=='全部系列' or self._series(row['strategy'])==series]
+        names={row['strategy'] for row in rows}
+        for iid in self.tree.get_children():
+            if iid not in names:
+                self.tree.delete(iid)
+                self._displayed.pop(iid, None)
+        rows.sort(key=key, reverse=True)
+        for index,row in enumerate(rows):
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             name=row['strategy'];pnl=row.get('known_net_profit');rate=row.get('win_rate')
             values=['#%d'%(index+1),name,self._fmt(pnl,True),'%.1f%%'%(100*rate) if _number(rate) else '—',row.get('closed_rounds',0)]
             if self.mode=='history':values += [self._fmt(row.get('max_realized_drawdown')),'%s/%s'%(row.get('done_rounds',0),row['total_rounds']) if row.get('total_rounds') else '—']
             else:values += [self._fmt(row.get('unrealized_pnl'),True),row.get('position_text','—'),row.get('risk_status','—'),self._fmt(row.get('entry_available'))]
             tag='positive' if _number(pnl) and pnl>0 else 'negative' if _number(pnl) and pnl<0 else ''
+<<<<<<< HEAD
             if self.tree.exists(name):self.tree.item(name,values=values,tags=(tag,) if tag else ());self.tree.move(name,'',index)
             else:self.tree.insert('',index,iid=name,values=values,tags=(tag,) if tag else ())
         if not self.tree.selection() and self.tree.get_children():self.tree.selection_set(self.tree.get_children()[0])
+=======
+            previous = self._displayed.get(name)
+            if previous == values:
+                continue
+            tags = (tag,) if tag else ()
+            if previous is None:
+                self.tree.insert('', index, iid=name, values=values, tags=tags)
+            else:
+                self.tree.item(name, values=values, tags=tags)
+            self._displayed[name] = values
+        order = [row['strategy'] for row in rows]
+        if tuple(order) != self.tree.get_children():
+            self.tree.set_children('', *order)
+        if not self.tree.selection() and order:
+            self.tree.selection_set(order[0])
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self._selected()
 
     def _selected(self,event=None):
         selected=self.tree.selection()
+<<<<<<< HEAD
+=======
+        if event is not None and selected and selected[0]==self.detail_strategy:
+            return
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         if selected:
             if self.on_select:self.on_select(selected[0])
             else:self.update_days(selected[0],self.rows.get(selected[0],{}).get('daily_rows',[]))
         else:self.update_days(None,[])
 
+<<<<<<< HEAD
     def update_days(self,name,rows):
         old=self.day_tree.selection();day=old[0] if old and name==self.detail_strategy else None
         self.detail_strategy=name;self.detail_title.set(name or '选择左侧策略')
@@ -162,12 +251,50 @@ class PerformanceBoard:
         selected=self.day_tree.selection();row=self.days.get(selected[0]) if selected else None
         self.day_trades.delete(*self.day_trades.get_children())
         if row is None:self.day_note.set('暂无每日结果；计算中会持续刷新');return
+=======
+    def update_days(self, name, rows):
+        reset = self.detail_strategy != name
+        days = {row['day']:row for row in rows}
+        if reset or days != self.days:
+            self.detail_strategy = name
+            self.detail_title.set(name or '选择左侧策略')
+            self.days = days
+            self.calendar.set_days(days, reset=reset)
+            self._day_selected()
+        elif self.mode == 'paper' and self.record_kind.get() == '状态事件':
+            self._day_selected()
+
+    def _calendar_selected(self, day, clicked):
+        self._day_selected()
+        if clicked and day and self.on_date_open and self.detail_strategy:
+            self.on_date_open(self.detail_strategy, day)
+
+    def _day_selected(self,event=None):
+        row = self.days.get(self.calendar.selected)
+        if row is None:
+            self.day_note.set('本月暂无数据' if self.days else '暂无每日结果')
+            if self.mode == 'paper':
+                self.day_trades.delete(*self.day_trades.get_children())
+                self._last_page = self._trade_key = None
+            return
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         risk=row.get('risk_status','正常');note=row.get('note','')
         if row.get('risk_note'):note+='｜'+row['risk_note']
         if row.get('uncertain_rounds'):note+='｜不确定 %s 局'%row['uncertain_rounds']
         if row.get('liquidation_time'):note+='｜触发 %s，亏损 %s U'%(row['liquidation_time'],self._fmt(row.get('liquidation_loss')))
+<<<<<<< HEAD
         self.day_note.set('%s｜%s胜 / %s负｜%s'%(risk,row.get('winning_rounds',0),row.get('losing_rounds',0),note or '净收益已扣手续费'))
         trades=row.get('trades',[])
+=======
+        self.day_note.set(
+            f"{row['day']}  净收益 {self._fmt(row.get('known_net_profit'), True)} U  "
+            f"手续费 {self._fmt(row.get('fees_usdt'))} U\n"
+            f"平仓 {row.get('closed_rounds',0)}  ·  {row.get('winning_rounds',0)}胜 / "
+            f"{row.get('losing_rounds',0)}负  ·  {risk}  {note}")
+        if self.mode == 'history':
+            return
+        trades = row.get('trades', [])
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         if self.on_day and self.detail_strategy:
             key=(self.detail_strategy,row['day'],self.record_kind.get())
             if key!=self._trade_key:self.trade_offset=0;self._trade_key=key
@@ -176,6 +303,14 @@ class PerformanceBoard:
                 self.trade_offset=(total-1)//100*100
                 trades,total=self.on_day(self.detail_strategy,row['day'],self.trade_offset)
             self.day_note.set(self.day_note.get()+'｜%s %d 条，第 %d 页'%(self.record_kind.get(),total,self.trade_offset//100+1))
+<<<<<<< HEAD
+=======
+        page = (self._trade_key, self.trade_offset, trades)
+        if page == self._last_page:
+            return
+        self._last_page = page
+        self.day_trades.delete(*self.day_trades.get_children())
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         for trade in trades:
             stamp=trade.get('exit_time') or trade.get('entry_time') or trade.get('start','')
             if not stamp and trade.get('exit_ms') is not None:stamp=datetime.fromtimestamp(trade['exit_ms']/1000, timezone(timedelta(hours=8))).strftime('%H:%M:%S')
@@ -295,12 +430,27 @@ def make_live_panel(Base, PaperSession, timezone):
                 label='%s｜%s'%(datetime.fromtimestamp(start/1000,timezone).strftime('%Y-%m-%d %H:%M:%S'),{'running':'运行中','paused':'已暂停','ended':'已结束','interrupted':'曾中断'}.get(status,status))
                 if label in self.session_ids:label+='（%d）'%(len(self.session_ids)+1)
                 self.session_ids[label]=sid
+<<<<<<< HEAD
             self.session_picker.configure(values=list(self.session_ids))
             for label,sid in self.session_ids.items():
                 if sid==self.view_session_id:self.session_choice.set(label);break
 
         def select_saved_session(self,event=None):
             self.view_session_id=self.session_ids.get(self.session_choice.get())
+=======
+            choices = list(self.session_ids)
+            if choices != getattr(self,'_session_labels',None):
+                self.session_picker.configure(values=choices)
+                self._session_labels = choices
+            for label,sid in self.session_ids.items():
+                if sid==self.view_session_id:
+                    if self.session_choice.get()!=label:self.session_choice.set(label)
+                    break
+
+        def select_saved_session(self,event=None):
+            self.view_session_id=self.session_ids.get(self.session_choice.get())
+            self.board.detail_strategy = self.board._trade_key = None
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             self.refresh_board(force=True)
 
         def trade_page(self,direction):
@@ -479,7 +629,11 @@ def make_live_panel(Base, PaperSession, timezone):
                             strategy_started=time.perf_counter()
                             for event in session.update(snapshot):
                                 self.store.record_event(self.paper_session_id,name,event)
+<<<<<<< HEAD
                                 if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel','limit_place','limit_cancel'):
+=======
+                                if event.get('kind') in ('buy','sell','settlement','blocked','error','unresolved','risk_status','cancel'):
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
                                     self.messages.put(('paper_event','[%s] %s'%(name,event['text'])))
                             # Only current-round reentry guards belong in RAM.
                             current=(snapshot.get('round') or {}).get('id')
@@ -559,6 +713,12 @@ def make_live_panel(Base, PaperSession, timezone):
                     metrics.get('recent_loop_p99_ms',0),metrics.get('source_lag_ms',0),
                     metrics.get('slowest_strategy','—'),metrics.get('slowest_ms',0),
                     '处理落后，成交仍按过期规则过滤' if metrics.get('source_lag_ms',0)>1000 else '当前处理未落后1秒'))
+<<<<<<< HEAD
+=======
+            if getattr(self, '_rendered_session', None) != self.view_session_id:
+                self.board.detail_strategy = self.board._trade_key = None
+                self._rendered_session = self.view_session_id
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
             self.board.update(rows,'%d个策略｜从模拟开始累计｜独立模拟成交'%len(rows))
 
         def end_session(self):

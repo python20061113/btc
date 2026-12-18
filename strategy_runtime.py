@@ -15,7 +15,10 @@ CAPABILITIES = (
     "gap_safe_series", "data_quality_gate", "continuous_strategy_state",
     "spot_price_series", "account_risk_context",
     "shared_frame_cache", "spot_basis_median", "volatility_ratio",
+<<<<<<< HEAD
     "maker_limit_orders",
+=======
+>>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 )
 
 DEFAULT_MAX_GAP_MS = 8000
