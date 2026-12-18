@@ -2512,6 +2512,11 @@ class DesktopApp:
   path=filedialog.askopenfilename(title='导入已完成回测数据',filetypes=[('回测数据压缩包','*.zip'),('所有文件','*.*')])
   if not path:return
   try:
+   # A new archive represents a separate result set.  Remove only the
+   # previous imported set; live/currently computed results remain intact.
+   for old_name in [name for name,result in self.cache.items() if result.get('imported')]:
+    self.cache.pop(old_name,None)
+   self.settings['profiles']=[p for p in self.settings['profiles'] if not p.get('_imported')]
    root=Path(tempfile.gettempdir())/'BTCReplay'/'imported_backtests'/Path(path).stem
    if root.exists():shutil.rmtree(root,ignore_errors=True)
    root.mkdir(parents=True,exist_ok=True)
