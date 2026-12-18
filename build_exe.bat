@@ -111,7 +111,7 @@ echo [4/5] Packaging complete. No self-test or application launch.
 
 :copy_exe
 echo [5/5] Copying the new EXE to Desktop...
-python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); folder=pathlib.Path(r'%SOURCE_DIR%'); name=''.join(map(chr,[0x91cf,0x5316,0x6a21,0x62df,0x5668]))+'.exe'; dst=folder/name; shutil.copy2(src,dst); print('Created:',dst)"
+python -c "import os,pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); folder=pathlib.Path(os.environ['SOURCE_DIR']); name=''.join(map(chr,[0x91cf,0x5316,0x6a21,0x62df,0x5668]))+'.exe'; dst=folder/name; shutil.copy2(src,dst); print('Created:',dst)"
 if errorlevel 1 goto :copy_pending
 rem Clear Explorer's cached icon for the reused Desktop EXE path.
 where ie4uinit.exe >nul 2>nul
