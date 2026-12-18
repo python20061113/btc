@@ -1465,7 +1465,11 @@ class LiveSimulationPanel:
         self.warmup_bar = ttk.Progressbar(warmup_card, style="Live.Horizontal.TProgressbar", orient="horizontal", length=280, mode="determinate", maximum=100)
         self.warmup_bar.pack(side="right", padx=(12, 0))
 
-        body = tk.Frame(self.parent, bg=self.BG);body.pack(fill="both", expand=True, padx=22, pady=(0, 16));body.columnconfigure(0, weight=3);body.columnconfigure(1, weight=2);body.rowconfigure(0, weight=3);body.rowconfigure(1, weight=2)
+        body = tk.Frame(self.parent, bg=self.BG);body.pack(fill="both", expand=True, padx=22, pady=(0, 16));body.grid_propagate(False)
+        # Keep card boundaries stable.  Dynamic account/status text must not
+        # feed back into grid's requested sizes and move the chart split.
+        body.columnconfigure(0, weight=3, minsize=680);body.columnconfigure(1, weight=2, minsize=360)
+        body.rowconfigure(0, weight=3, minsize=300);body.rowconfigure(1, weight=2, minsize=220)
         chart_card = tk.Frame(body, bg=self.CARD, highlightthickness=1, highlightbackground=self.BORDER, padx=14, pady=12);chart_card.grid(row=0, column=0, sticky="nsew", padx=(0, 8), pady=(0, 8))
         top = tk.Frame(chart_card, bg=self.CARD);top.pack(fill="x")
         self.label(top, "BTC 实时价格 · 固定显示最近180秒（3分钟）", size=12, bold=True, side="left")
