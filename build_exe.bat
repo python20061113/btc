@@ -111,12 +111,12 @@ echo [4/5] Packaging complete. No self-test or application launch.
 
 :copy_exe
 echo [5/5] Copying the new EXE to Desktop...
-python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); folder=pathlib.Path(r'%SOURCE_DIR%'); dst=folder/'量化模拟器.exe'; shutil.copy2(src,dst); print('Created:',dst)"
+python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); folder=pathlib.Path(r'%SOURCE_DIR%'); name=''.join(map(chr,[0x91cf,0x5316,0x6a21,0x62df,0x5668]))+'.exe'; dst=folder/name; shutil.copy2(src,dst); print('Created:',dst)"
 if errorlevel 1 goto :copy_pending
 rem Clear Explorer's cached icon for the reused Desktop EXE path.
 where ie4uinit.exe >nul 2>nul
 if not errorlevel 1 ie4uinit.exe -ClearIconCache >nul 2>nul
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$desktop=[Environment]::GetFolderPath('Desktop'); $target=Join-Path (Split-Path '%SOURCE_DIR%' -Parent) 'btc_recorder_v2\量化模拟器.exe'; $link=Join-Path $desktop '量化模拟器.lnk'; $shell=New-Object -ComObject WScript.Shell; $shortcut=$shell.CreateShortcut($link); $shortcut.TargetPath=$target; $shortcut.WorkingDirectory=(Split-Path $target); $shortcut.IconLocation=$target+',0'; $shortcut.Description='BTC量化模拟器'; $shortcut.Save(); Write-Host ('Shortcut: '+$link)"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$desktop=[Environment]::GetFolderPath('Desktop'); $folder=Join-Path (Split-Path '%SOURCE_DIR%' -Parent) 'btc_recorder_v2'; $name=(-join ([char]0x91cf,[char]0x5316,[char]0x6a21,[char]0x62df,[char]0x5668))+'.exe'; $target=Join-Path $folder $name; $link=Join-Path $desktop ((-join ([char]0x91cf,[char]0x5316,[char]0x6a21,[char]0x62df,[char]0x5668))+'.lnk'); $shell=New-Object -ComObject WScript.Shell; $shortcut=$shell.CreateShortcut($link); $shortcut.TargetPath=$target; $shortcut.WorkingDirectory=$folder; $shortcut.IconLocation=$target+',0'; $shortcut.Description='BTC Quant Simulator'; $shortcut.Save(); Write-Host ('Shortcut created')"
 if errorlevel 1 goto :copy_pending
 goto :copy_done
 
