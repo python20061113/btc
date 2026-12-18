@@ -705,55 +705,6 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   processed_strategy_seconds.add(strategy_second)
   s={'_ms':ms,'target_price':recorded_sample[_S_TGT]}
   elapsed=(ms-r['start']*1000)/1000
-  remaining_s=(r['end']*1000-ms)/1000
-  if resting_order is not None and entry_ms is None:
-   if ms>=resting_order['placed_ms']:
-    b_now,_=h.book(ms)
-    asks_now=h.levels(b_now,resting_order['side'],True) if b_now is not None else []
-    bids_now=h.levels(b_now,resting_order['side'],False) if b_now is not None else []
-    if not resting_order['active']:
-     if not maker_post_only_valid(resting_order['limit_price'],asks_now):
-      trace.append(dict(time=local(ms/1000),event='limit_reject_post_only',side=resting_order['side'],limit_price=resting_order['limit_price']))
-      resting_order=None
-     else:
-      resting_order['active']=True
-      trace.append(dict(time=local(ms/1000),event='limit_placed',side=resting_order['side'],limit_price=resting_order['limit_price'],amount=resting_order['amount']))
-    if resting_order is not None and resting_order['active']:
-     if ms>=resting_order['placed_ms']+MAKER_MIN_REST_MS and asks_now:
-      m_det={}
-      qty=maker_buy_filled(resting_order['limit_price'],resting_order['amount'],asks_now,fee_bps=MAKER_FEE_BPS,strict_cross=True,breakdown=m_det)
-      if qty is not None:
-       side=resting_order['side'];amount=resting_order['amount'];entry_plan=resting_order['plan'];info=resting_order['info']
-       result['fees_usdt']+=m_det.get('fees_usdt',0.)
-       positions={side:qty};cost=amount;entry_ms=ms;entry_elapsed=elapsed;last_ms=ms
-       strategy_state['round']['_filled_entries']=int(strategy_state['round'].get('_filled_entries',0))+1
-       strategy_state['round']['_filled_spent']=float(strategy_state['round'].get('_filled_spent',0.0))+amount
-       result.update(status='holding',reason='',entry_time=local(ms/1000),side=side,cost=cost,
-        entry_reference=info['reference'],entry_distance=info['distance'],entry_impulse=info['impulse'],entry_speed=info['speed'],
-        entry_ask=resting_order['limit_price'],entry_bid=bids_now[0][0] if bids_now else resting_order['limit_price'])
-       trace.append(dict(time=local(ms/1000),event='maker_buy_fill',side=side,amount=amount,limit_price=resting_order['limit_price'],net_shares=qty))
-       resting_order=None
-       continue
-     if resting_order['cancel_due_ms'] is not None and ms>=resting_order['cancel_due_ms']:
-      trace.append(dict(time=local(ms/1000),event='limit_cancelled',side=resting_order['side'],reason=resting_order.get('cancel_reason','cancel')))
-      resting_order=None
-      continue
-     if resting_order['cancel_due_ms'] is None:
-      age_rest=(ms-resting_order['placed_ms'])/1000.0
-      c_reason=None
-      if remaining_s<=resting_order['cancel_remaining']:c_reason='near_expiry_cancel'
-      elif age_rest>=resting_order['ttl_seconds']:c_reason='ttl_expired'
-      elif resting_order.get('shock_sigma') is not None and resting_order.get('place_spot') is not None:
-       sp_now=h.spot_context(ms,h.ref(ms)).get('spot_price')
-       if finite(sp_now) and finite(resting_order.get('place_sigma')):
-        d_sign=1.0 if resting_order['side']=='up' else -1.0
-        adv=-(float(sp_now)-float(resting_order['place_spot']))*d_sign
-        if adv>=float(resting_order['shock_sigma'])*float(resting_order['place_sigma'])*math.sqrt(max(1.0,age_rest)):
-         c_reason='adverse_spot_shock'
-      if c_reason is not None:
-       resting_order['cancel_due_ms']=ms+base_lat
-       resting_order['cancel_reason']=c_reason
-   continue
   if entry_ms is None:
    if not p['entry_start']<=elapsed<=p['entry_end']:continue
    decision_book,why=h.book(ms)
@@ -773,7 +724,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if not p['min_entry_ask']<=ask_p<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
    amount=float(entry_plan.get('amount',p['stake']));sizer=STRATEGY_SIZERS.get(p['name'])
    if sizer:
-    amount=sizer(dict(params=p,side=side,elapsed=elapsed,remaining=remaining_s,
+    amount=sizer(dict(params=p,side=side,elapsed=elapsed,remaining=(r['end']*1000-ms)/1000,
       reference=info['reference'],target=info['target'],distance=info['distance'],impulse=info['impulse'],speed=info['speed'],
       trend=info.get('trend'),prior_trend=info.get('prior_trend'),
       ask=ask_p,bid=bid_p,spread=ask_p-bid_p,ask_depth=ask_q,bid_depth=bid_q,available_cash=cash))
@@ -782,15 +733,6 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if cash<amount:result['reason']='insufficient_cash';continue
    refusal=safety_order(c,risk_state,amount,cash,0,'entry_buy')
    if refusal:result['reason']='safety:'+refusal;continue
-   if order_type=='limit_post_only':
-    if remaining_s<=entry_plan.get('cancel_remaining',20.0):continue
-    sp_ctx=h.spot_context(ms,info.get('reference'))
-    st_feat=h.statistical_features(ms,info.get('reference'))
-    resting_order=dict(side=side,amount=amount,limit_price=float(entry_plan['limit_price']),placed_ms=ms+base_lat,active=False,
-     ttl_seconds=float(entry_plan.get('ttl_seconds',12.0)),cancel_remaining=float(entry_plan.get('cancel_remaining',20.0)),
-     shock_sigma=entry_plan.get('cancel_on_spot_shock_sigma'),place_spot=sp_ctx.get('spot_price'),
-     place_sigma=st_feat.get('volatility_per_s') or 3.0,cancel_due_ms=None,cancel_reason=None,plan=entry_plan,info=info)
-    continue
    arrival=ms+lat
    if arrival+PRE_CLOSE_BUY_GUARD_MS>=r['end']*1000:result['reason']='too_close_to_expiry';continue
    if not entry_plan.get('hold_to_settlement') and arrival>=cutoff:continue
@@ -829,8 +771,6 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
    if 'raw_asks' in locals():del raw_asks
    result['fees_usdt']+=details['fees_usdt']
    positions={side:qty};cost=amount;entry_ms=arrival;entry_elapsed=elapsed;last_ms=ms
-   strategy_state['round']['_filled_entries']=int(strategy_state['round'].get('_filled_entries',0))+1
-   strategy_state['round']['_filled_spent']=float(strategy_state['round'].get('_filled_spent',0.0))+amount
    result.update(status='holding',reason='',entry_time=local(arrival/1000),side=side,cost=cost,
     entry_reference=info['reference'],entry_distance=info['distance'],entry_impulse=info['impulse'],entry_speed=info['speed'],
     entry_ask=arrival_best_ask if arrival_best_ask is not None else ask_p,entry_bid=bid_p)

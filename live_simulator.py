@@ -438,7 +438,6 @@ class PaperSession:
         self.cash = self.initial_cash
         self.position = None
         self.pending = None
-        self.resting_order = None
         self.traded_rounds = set()
         self.realized = 0.0
         self.fees_usdt = 0.0
@@ -889,8 +888,7 @@ class PaperSession:
         if round_info and snapshot.get("quotes"):
             if self.state_round_id != round_info["id"]:
                 self.state_round_id = round_info["id"]
-                self.strategy_state["round"] = {"_filled_entries": 0, "_filled_spent": 0.0}
-                self.resting_order = None
+                self.strategy_state["round"] = {}
                 self.diagnostic_keys.clear()
             features = dict(snapshot["quotes"])
             features["order_count"] = (snapshot.get("book") or {}).get("orderCount")
@@ -899,8 +897,6 @@ class PaperSession:
                 self._book_version += 1
         if self.pending and now_ms >= self.pending["due_ms"]:
             output.extend(self.execute_pending(snapshot))
-        if self.resting_order and not self.position:
-            output.extend(self._manage_resting_order(snapshot))
         if self.position and now_ms >= self.position.get("end_ms", float("inf")):
             output.extend(self.settle_expired_position(now_ms))
         if not round_info or not snapshot.get("book") or not snapshot.get("connected") or not snapshot.get("tradable", True):
@@ -917,7 +913,7 @@ class PaperSession:
             if strategy_tick:
                 output.extend(self.manage_position(snapshot))
             return output
-        if self.pending or self.resting_order or round_info["id"] in self.traded_rounds:
+        if self.pending or round_info["id"] in self.traded_rounds:
             return output
         if not strategy_tick:
             return output
@@ -960,9 +956,7 @@ class PaperSession:
             ))
             return output
         ask, bid = buy_levels[0][0], sell_levels[0][0]
-        order_type = plan.get("order_type", "market")
-        check_px = plan["limit_price"] if order_type == "limit_post_only" else ask
-        if not self.profile["min_entry_ask"] <= check_px <= self.profile["max_entry_ask"] or ask - bid > self.profile["max_spread"]:
+        if not self.profile["min_entry_ask"] <= ask <= self.profile["max_entry_ask"] or ask - bid > self.profile["max_spread"]:
             output.extend(self.diagnostic_once(
                 "quote_filter_%s" % side,
                 "策略信号未执行：报价或买卖差超过策略允许范围",
@@ -1000,76 +994,6 @@ class PaperSession:
                                  decision_audit=info.get('decision_audit'),limit_price=limit_price,latency_ms=latency))
         return output
 
-    def _manage_resting_order(self, snapshot):
-        ro = self.resting_order
-        round_info = snapshot.get("round")
-        now_ms = snapshot["now_ms"]
-        if not ro or not round_info or ro["round_id"] != round_info["id"]:
-            self.resting_order = None
-            return []
-        if now_ms < ro["placed_ms"] or not snapshot.get("book"):
-            return []
-        buy_levels = levels(snapshot["book"], round_info, ro["side"], True)
-        sell_levels = levels(snapshot["book"], round_info, ro["side"], False)
-        if not ro["active"]:
-            if not maker_post_only_valid(ro["limit_price"], buy_levels):
-                self.resting_order = None
-                return [self.event("limit_cancel", "Post-Only挂单触碰卖一被拒，已撤回", side=ro["side"], round_id=round_info["id"])]
-            ro["active"] = True
-        if now_ms >= ro["placed_ms"] + MAKER_MIN_REST_MS and buy_levels:
-            m_det = {}
-            qty = maker_buy_filled(ro["limit_price"], ro["amount"], buy_levels, fee_bps=MAKER_FEE_BPS, strict_cross=True, breakdown=m_det)
-            if qty is not None:
-                self.resting_order = None
-                self.record_fees(m_det.get("fees_usdt", 0.0), now_ms)
-                self.cash -= ro["amount"]
-                self.strategy_state["round"]["_filled_entries"] = int(self.strategy_state["round"].get("_filled_entries", 0)) + 1
-                self.strategy_state["round"]["_filled_spent"] = float(self.strategy_state["round"].get("_filled_spent", 0.0)) + ro["amount"]
-                safety_reentry = bool((getattr(self.safety, "LIMITS", None) or {}).get("allow_reentry", False))
-                if not (safety_reentry and self.profile.get("allow_reentry")):
-                    self.traded_rounds.add(round_info["id"])
-                plan = ro.get("plan") or {}
-                info = ro["info"]
-                self.position = {
-                    "fees_usdt": m_det.get("fees_usdt", 0.0), "round_id": round_info["id"], "side": ro["side"],
-                    "shares": qty, "cost": ro["amount"], "proceeds": 0.0, "flipped": False,
-                    "entry_ms": now_ms, "entry_elapsed": now_ms / 1000.0 - round_info["start"], "peak_pnl": None,
-                    "target": round_info.get("target"), "end_ms": int(round_info["end"] * 1000), "info": info,
-                    "hold_to_settlement": bool(plan.get("hold_to_settlement", True)),
-                    "metadata": dict(plan.get("metadata") or {}, order_type="limit_post_only", limit_price=ro["limit_price"]),
-                    "entry_reference": info.get("reference"), "entry_distance": info.get("distance"),
-                    "entry_impulse": info.get("impulse"), "entry_speed": info.get("speed"),
-                    "entry_ask": ro["limit_price"], "entry_bid": sell_levels[0][0] if sell_levels else ro["limit_price"],
-                    "entry_book_recv_ms": snapshot.get("book_recv_ms"),
-                    "entry_reference_event_ms": (snapshot.get("reference") or {}).get("event_ms"),
-                }
-                self.trade_count += 1
-                return [self.event("buy", "Maker限价成交(0%%费率)：买%s %.2f USDT @ %.4f" % ("涨" if ro["side"] == "up" else "跌", ro["amount"], ro["limit_price"]),
-                                   amount=ro["amount"], side=ro["side"], limit_price=ro["limit_price"], round_id=round_info["id"])]
-        if ro["cancel_due_ms"] is not None and now_ms >= ro["cancel_due_ms"]:
-            reason = ro.get("cancel_reason") or "cancel"
-            self.resting_order = None
-            return [self.event("limit_cancel", "Maker挂单已撤单（%s）" % reason, side=ro["side"], reason=reason, round_id=round_info["id"])]
-        if ro["cancel_due_ms"] is None:
-            age_rest = (now_ms - ro["placed_ms"]) / 1000.0
-            remaining_s = round_info["end"] - now_ms / 1000.0
-            c_reason = None
-            if remaining_s <= ro["cancel_remaining"]:
-                c_reason = "near_expiry_cancel"
-            elif age_rest >= ro["ttl_seconds"]:
-                c_reason = "ttl_expired"
-            elif ro.get("shock_sigma") is not None and ro.get("place_spot") is not None:
-                spot_now = (snapshot.get("spot") or {}).get("price")
-                if finite(spot_now) and finite(ro.get("place_sigma")):
-                    d_sign = 1.0 if ro["side"] == "up" else -1.0
-                    adv = -(float(spot_now) - float(ro["place_spot"])) * d_sign
-                    if adv >= float(ro["shock_sigma"]) * float(ro["place_sigma"]) * math.sqrt(max(1.0, age_rest)):
-                        c_reason = "adverse_spot_shock"
-            if c_reason is not None:
-                ro["cancel_due_ms"] = now_ms + int(self.settings.get("latency_ms", 0) or 0)
-                ro["cancel_reason"] = c_reason
-        return []
-
     def execute_pending(self, snapshot):
         pending, round_info = self.pending, snapshot.get("round")
         self.pending = None
@@ -1104,8 +1028,6 @@ class PaperSession:
                 return [self.event("cancel", "订单限价范围内深度不足，FOK取消，本单不成交")]
             self.record_fees(details["fees_usdt"], snapshot["now_ms"])
             self.cash -= pending["amount"]
-            self.strategy_state["round"]["_filled_entries"] = int(self.strategy_state["round"].get("_filled_entries", 0)) + 1
-            self.strategy_state["round"]["_filled_spent"] = float(self.strategy_state["round"].get("_filled_spent", 0.0)) + pending["amount"]
             plan = pending.get("plan") or {}
             info = pending["info"]
             self.position = {"fees_usdt": details["fees_usdt"], "round_id": round_info["id"], "side": pending["side"], "shares": quantity, "cost": pending["amount"], "proceeds": 0.0, "flipped": False, "entry_ms": snapshot["now_ms"], "entry_elapsed": pending.get("entry_elapsed"), "peak_pnl": None, "target": round_info.get("target"), "end_ms": int(round_info["end"]*1000), "info": info, "hold_to_settlement": bool(plan.get("hold_to_settlement")), "metadata": plan.get("metadata") or {},
