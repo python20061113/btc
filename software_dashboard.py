@@ -636,14 +636,17 @@ def make_live_panel(Base, PaperSession, timezone):
                 self.paper_session_id=None
                 self.locked=False;self.started_at=None
                 self.pending_runtimes=[];self.price_points.clear()
+                self._chart_end=self._chart_clock_anchor=self._chart_sample_clock=None
                 self.start_btn.configure(state='normal',text='开始实时模拟');self.stop_btn.configure(state='disabled')
                 self.choose_button.configure(state='normal')
                 self.live_status.set('本次模拟已结束；完整看盘记录仍可按策略和日期查看')
                 self.account_text.set('已保存：'+str(self.store.path))
                 self.refresh_profiles()
+                self.draw_chart()
             self.refresh_board(force=True)
 
         def close(self):
+            self.stop_chart_animation()
             self._paper_worker_stop.set()
             with self._account_lock:
                 self.running=False

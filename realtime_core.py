@@ -102,6 +102,11 @@ class SharedFeed:
         data['slippage_bps'] = slippage_bps
         with _lock:_real_account = data
 
+    def chart_snapshot(self):
+        """Small read-only price view; does not run strategies or copy books."""
+        with _lock:raw = _transport
+        return raw.chart_snapshot() if raw is not None else None
+
     def mark_market_restricted(self, market_id, reason):
         with _lock:raw = _transport
         if raw is not None:raw.mark_market_restricted(market_id,reason)

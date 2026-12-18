@@ -366,6 +366,21 @@ class LiveFeed:
                         pass
             self.stop_event.wait(2)
 
+    def chart_snapshot(self):
+        """UI-only prices, independent of account computation and execution."""
+        with self.lock:
+            now_ms = int(time.time() * 1000)
+            current = self.active(now_ms / 1000)
+            ref = self.reference
+            reference = dict(ref) if (ref and self.reference_ok and
+                0 <= now_ms-ref['recv_ms'] <= REFERENCE_RECV_MAX_AGE_MS and
+                0 <= now_ms-ref['event_ms'] <= REFERENCE_EVENT_MAX_AGE_MS) else None
+            spot = dict(self.spot) if (self.spot and
+                0 <= now_ms-self.spot['recv_ms'] <= 5000 and
+                self.spot.get('event_ms',now_ms) <= now_ms) else None
+            return dict(now_ms=now_ms, reference=reference, spot=spot,
+                        round={key:current.get(key) for key in ('id','start','end','target')} if current else None)
+
     def snapshot(self, signal_max_age_seconds=2):
         with self.lock:
             now_ms = int(time.time() * 1000)
@@ -1349,11 +1364,16 @@ class LiveSimulationPanel:
         self.last_chart_second = None
         self.last_chart_sample_at = None
         self._chart_end = None
+        self._chart_clock_anchor = None
+        self._chart_sample_clock = None
+        self._chart_job = None
+        self._chart_closed = False
         self.saved_daily = None
         self.warmup_announced = False
         self.build()
         self.refresh_profiles()
         parent.after(200, self.tick)
+        self._chart_job = parent.after(33, self.animate_chart)
 
     def label(self, parent, text="", variable=None, size=11, color=None, bold=False, **pack):
         widget = self.tk.Label(parent, text=text, textvariable=variable, bg=parent.cget("bg"), fg=color or self.TEXT,
@@ -1608,17 +1628,56 @@ class LiveSimulationPanel:
             self.update_display(snapshot)
         self.parent.after(250, self.tick)
 
+    def animate_chart(self):
+        """30 Hz visual clock, 4 Hz transport reads; never takes account locks."""
+        self._chart_job = None
+        if self._chart_closed:return
+        try:
+            clock = time.monotonic()
+            if not self.price_points:
+                self._chart_clock_anchor = None
+            if self.running and self.feed:
+                if self._chart_sample_clock is None or clock-self._chart_sample_clock >= .25:
+                    self._chart_sample_clock = clock
+                    snapshot = self.feed.chart_snapshot()
+                    if snapshot:
+                        now = snapshot['now_ms']/1000
+                        ref = (snapshot.get('reference') or {}).get('price')
+                        spot = (snapshot.get('spot') or {}).get('price')
+                        if ref is not None or spot is not None:
+                            if not self.price_points or now > self.price_points[-1][0]:
+                                target = (snapshot.get('round') or {}).get('target')
+                                self.price_points.append((now,ref,spot,target))
+                                if self._chart_clock_anchor is None:
+                                    self._chart_clock_anchor = (now,clock)
+                                self.last_chart_sample_at = now
+                if self._chart_clock_anchor is not None and self.price_points:
+                    epoch,origin = self._chart_clock_anchor
+                    # Reveal the real line 300ms behind receipt, so each
+                    # endpoint advances through an already received segment.
+                    # A monotonic clock makes scrolling independent of arrivals.
+                    end = min(epoch+clock-origin-.30,self.price_points[-1][0])
+                    self._chart_end = end if self._chart_end is None else max(self._chart_end,end)
+                    cutoff = self._chart_end-self.CHART_WINDOW_SECONDS
+                    # Keep one point before the left edge for clipping.
+                    while len(self.price_points)>2 and self.price_points[1][0]<cutoff:
+                        self.price_points.pop(0)
+                    if self.chart.winfo_ismapped():self.draw_chart()
+        finally:
+            if not self._chart_closed:
+                self._chart_job = self.parent.after(33,self.animate_chart)
+
+    def stop_chart_animation(self):
+        self._chart_closed = True
+        if self._chart_job is not None:
+            self.parent.after_cancel(self._chart_job)
+            self._chart_job = None
+
     def update_display(self, snapshot):
         now, round_info = snapshot["now_ms"] / 1000, snapshot.get("round")
         reference = snapshot["reference"]["price"] if snapshot.get("reference") else None
         spot = snapshot["spot"]["price"] if snapshot.get("spot") else None
         self.price_text.set("参考价 %s   现货 %s" % ("—" if reference is None else "%.2f" % reference, "—" if spot is None else "%.2f" % spot))
-        second = int(now)
-        if (self.last_chart_sample_at is None or now - self.last_chart_sample_at >= 0.25) and (reference is not None or spot is not None):
-            target = round_info.get("target") if round_info else None
-            self.last_chart_second = second;self.last_chart_sample_at = now;self.price_points.append((now, reference, spot, target))
-            cutoff = now - self.CHART_WINDOW_SECONDS;self.price_points = [point for point in self.price_points if point[0] >= cutoff]
-            self.draw_chart()
         if round_info:
             remaining = max(0, round_info["end"] - now)
             self.round_time.set("%02d:%02d" % (remaining // 60, remaining % 60))
@@ -1676,39 +1735,52 @@ class LiveSimulationPanel:
             canvas.create_text(width/2, height/2, text="启动后固定显示最近180秒（3分钟）BTC曲线\n停止保留缓存，结束本次才清除", fill=self.MUTED, font=("Microsoft YaHei", 13), justify="center")
             return
         left,right,top,bottom = 64,width-16,18,height-32
-        values = [value for _, ref, spot, target in points for value in (ref, spot, target) if value is not None]
+        end = self._chart_end if self._chart_end is not None else points[-1][0]
+        start = end-self.CHART_WINDOW_SECONDS
+        visible = []
+        for point in points:
+            if point[0]<=end:
+                visible.append(point)
+            else:
+                if visible:
+                    previous=visible[-1]
+                    duration=point[0]-previous[0]
+                    if 0<duration<=1.5:
+                        ratio=(end-previous[0])/duration
+                        values=[previous[i]+(point[i]-previous[i])*ratio
+                                if previous[i] is not None and point[i] is not None else None for i in (1,2)]
+                        visible.append((end,*values,previous[3]))
+                break
+        if not visible:return
+        values = [value for _, ref, spot, target in visible for value in (ref, spot, target) if value is not None]
         lo,hi = min(values),max(values)
         if lo == hi:lo -= 1;hi += 1
         pad = (hi-lo)*.08;lo -= pad;hi += pad
-        # Use the feed timestamp as the sole horizontal-axis clock. Mixing it
-        # with time.time() made the whole window jump when the two clocks
-        # briefly differed or a snapshot arrived late.
-        latest = float(points[-1][0])
-        self._chart_end = latest if self._chart_end is None else max(self._chart_end, latest)
-        end = self._chart_end;start=end-self.CHART_WINDOW_SECONDS
         x=lambda stamp:left+(stamp-start)/(end-start)*(right-left);y=lambda value:bottom-(value-lo)/(hi-lo)*(bottom-top)
         for index in range(5):
             value=lo+(hi-lo)*index/4;yy=y(value);canvas.create_line(left,yy,right,yy,fill="#1d3046");canvas.create_text(left-7,yy,text="%.1f"%value,fill=self.MUTED,anchor="e",font=("Consolas",9))
         for position in range(7):
             stamp=start+(end-start)*position/6;xx=x(stamp);canvas.create_text(xx,height-12,text=datetime.fromtimestamp(stamp,TZ).strftime("%H:%M"),fill=self.MUTED,font=("Consolas",9))
         for field,color in ((1,self.GREEN),(2,"#a9b7c8")):
-            samples=[(x(point[0]), y(point[field])) for point in points if point[field] is not None]
-            if len(samples) < 2:
-                continue
-            # Live display must remain faithful to the sampled observations:
-            # connect the actual points directly and never invent intermediate
-            # values that can create artificial bends or overshoot.
-            coords=[value for sample in samples for value in sample]
+            coords=[];previous_time=None
+            for point in visible:
+                value=point[field]
+                if value is None or (previous_time is not None and point[0]-previous_time>1.5):
+                    if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
+                    coords=[]
+                if value is not None:coords.extend((x(point[0]),y(value)))
+                previous_time=point[0]
             if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
         # The current round's target is shown as a dashed guide so the live
         # reference/spot curves can be read against the settlement threshold.
-        target = points[-1][3] if len(points[-1]) > 3 else None
+        target = visible[-1][3]
         if target is not None:
             yy = y(target)
             canvas.create_line(left, yy, right, yy, fill="#f2c14e", width=1.5, dash=(7, 4))
             canvas.create_text(right - 4, yy - 7, text="目标", fill="#f2c14e", anchor="e", font=("Microsoft YaHei", 9))
 
     def close(self):
+        self.stop_chart_animation()
         if self.feed:
             self.feed.stop()
 
