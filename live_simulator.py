@@ -1425,6 +1425,7 @@ class LiveSimulationPanel:
         self.messages = queue.Queue()
         self.price_points = []
         self.last_chart_second = None
+        self.last_chart_sample_at = None
         self._chart_end = None
         self.saved_daily = None
         self.warmup_announced = False
@@ -1600,7 +1601,7 @@ class LiveSimulationPanel:
         self.feed.start()
         self.started_at = time.time()
         self.running = self.locked = True
-        self.price_points.clear();self.last_chart_second = None;self._chart_end = None;self.log.delete(0, "end")
+        self.price_points.clear();self.last_chart_second = None;self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % name)
@@ -1650,7 +1651,7 @@ class LiveSimulationPanel:
         self.session.purge_market_data()
         self.feed = self.session = self.last_snapshot = None
         self.locked = False;self.started_at = None
-        self.price_points.clear();self._chart_end = None;self.log.delete(0, "end")
+        self.price_points.clear();self.last_chart_sample_at = None;self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="normal")
         self.start_btn.configure(state="normal",text="开始实时模拟");self.stop_btn.configure(state="disabled")
         self.live_status.set("未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
@@ -1691,9 +1692,9 @@ class LiveSimulationPanel:
         spot = snapshot["spot"]["price"] if snapshot.get("spot") else None
         self.price_text.set("参考价 %s   现货 %s" % ("—" if reference is None else "%.2f" % reference, "—" if spot is None else "%.2f" % spot))
         second = int(now)
-        if second != self.last_chart_second and (reference is not None or spot is not None):
+        if (self.last_chart_sample_at is None or now - self.last_chart_sample_at >= 0.25) and (reference is not None or spot is not None):
             target = round_info.get("target") if round_info else None
-            self.last_chart_second = second;self.price_points.append((now, reference, spot, target))
+            self.last_chart_second = second;self.last_chart_sample_at = now;self.price_points.append((now, reference, spot, target))
             cutoff = now - self.CHART_WINDOW_SECONDS;self.price_points = [point for point in self.price_points if point[0] >= cutoff]
             self.draw_chart()
         if round_info:
