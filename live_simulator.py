@@ -1687,7 +1687,8 @@ class LiveSimulationPanel:
         self.price_text.set("参考价 %s   现货 %s" % ("—" if reference is None else "%.2f" % reference, "—" if spot is None else "%.2f" % spot))
         second = int(now)
         if second != self.last_chart_second and (reference is not None or spot is not None):
-            self.last_chart_second = second;self.price_points.append((now, reference, spot))
+            target = round_info.get("target") if round_info else None
+            self.last_chart_second = second;self.price_points.append((now, reference, spot, target))
             cutoff = now - self.CHART_WINDOW_SECONDS;self.price_points = [point for point in self.price_points if point[0] >= cutoff]
             self.draw_chart()
         if round_info:
@@ -1747,7 +1748,7 @@ class LiveSimulationPanel:
             canvas.create_text(width/2, height/2, text="启动后固定显示最近180秒（3分钟）BTC曲线\n停止保留缓存，结束本次才清除", fill=self.MUTED, font=("Microsoft YaHei", 13), justify="center")
             return
         left,right,top,bottom = 64,width-16,18,height-32
-        values = [value for _, ref, spot in points for value in (ref, spot) if value is not None]
+        values = [value for _, ref, spot, target in points for value in (ref, spot, target) if value is not None]
         lo,hi = min(values),max(values)
         if lo == hi:lo -= 1;hi += 1
         pad = (hi-lo)*.08;lo -= pad;hi += pad
@@ -1763,6 +1764,13 @@ class LiveSimulationPanel:
                 value=point[field]
                 if value is not None:coords.extend((x(point[0]),y(value)))
             if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
+        # The current round's target is shown as a dashed guide so the live
+        # reference/spot curves can be read against the settlement threshold.
+        target = points[-1][3] if len(points[-1]) > 3 else None
+        if target is not None:
+            yy = y(target)
+            canvas.create_line(left, yy, right, yy, fill="#f2c14e", width=1.5, dash=(7, 4))
+            canvas.create_text(right - 4, yy - 7, text="目标", fill="#f2c14e", anchor="e", font=("Microsoft YaHei", 9))
 
     def close(self):
         if self.feed:
