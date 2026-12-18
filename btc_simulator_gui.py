@@ -2507,6 +2507,44 @@ class DesktopApp:
    except Exception as error:self.events.put(('export_error',str(error)))
   threading.Thread(target=worker,daemon=True).start()
 
+ def import_backtest_data(self):
+  from tkinter import filedialog, messagebox
+  path=filedialog.askopenfilename(title='导入已完成回测数据',filetypes=[('回测数据压缩包','*.zip'),('所有文件','*.*')])
+  if not path:return
+  try:
+   root=Path(tempfile.gettempdir())/'BTCReplay'/'imported_backtests'/Path(path).stem
+   if root.exists():shutil.rmtree(root,ignore_errors=True)
+   root.mkdir(parents=True,exist_ok=True)
+   with zipfile.ZipFile(path) as archive:archive.extractall(root)
+   summary_path=root/'当前显示汇总.csv'
+   if not summary_path.is_file():raise ValueError('压缩包缺少当前显示汇总.csv')
+   with summary_path.open(encoding='utf-8-sig',newline='') as f:summary=list(csv.DictReader(f))
+   trade_map={}
+   for trade_path in (root/'回测结果').glob('*/trades.csv'):
+    with trade_path.open(encoding='utf-8-sig',newline='') as f:
+     for trade in csv.DictReader(f):trade_map.setdefault(trade.get('strategy'),[]).append(trade)
+   imported=[]
+   for row in summary:
+    name=row.get('strategy')
+    if not name:continue
+    for key in ('fees_usdt','known_net_profit','max_realized_drawdown','liquidation_loss'):
+     try: row[key]=float(row[key]) if row.get(key) not in ('',None) else None
+     except (TypeError,ValueError): row[key]=None
+    for key in ('eligible_complete_rounds','excluded_incomplete_rounds','closed_rounds','winning_rounds','losing_rounds','uncertain_rounds'):
+     try: row[key]=int(float(row.get(key) or 0))
+     except (TypeError,ValueError): row[key]=0
+    row.setdefault('strict_complete_rounds',row.get('eligible_complete_rounds',0))
+    row.setdefault('window_complete_rounds',row.get('eligible_complete_rounds',0))
+    row.setdefault('risk_status','正常')
+    self.cache[name]=dict(summary=row,trades=trade_map.get(name,[]),output=root/'回测结果',key=None,imported=True)
+    imported.append(name)
+    if not any(p.get('name')==name for p in self.settings['profiles']):
+     self.settings['profiles'].append({'name':name,'path':'','_imported':True})
+   if not imported:raise ValueError('压缩包中没有可识别的策略结果')
+   self.strategy.set(imported[0]);self.summary_period.set('全部');self.refresh_inapp();self.show_result();self.notebook.select(self.summary_tab)
+   self.status.set('✓ 已导入历史回测结果：%s'%Path(path).name)
+  except Exception as error:messagebox.showerror('导入回测数据失败',str(error))
+
  def summary_for_result(self,result,day=None):
   if day is None:day=self.summary_period.get() if hasattr(self,'summary_period') else '全部'
   if not day or day=='全部':return result['summary']
@@ -2546,7 +2584,7 @@ class DesktopApp:
   if hasattr(self,'strategy_select_button'):self.update_backtest_selection_label()
   self.update_summary_periods()
   p=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get());result=self.cache.get(p['name'])
-  if result and result['key']==self.key(p):
+  if result and (result.get('imported') or result['key']==self.key(p)):
    s=self.summary_for_result(result);money='未回测' if s['known_net_profit'] is None else '%.4f USDT'%s['known_net_profit']
    risk=('单日爆仓：%s，单日损失 %.4f USDT'%(s.get('liquidation_time',''),s.get('liquidation_loss') or 0)) if s.get('risk_status')=='单日爆仓' else '正常'
    period='全部日期' if self.summary_period.get()=='全部' else self.summary_period.get()
@@ -2748,7 +2786,7 @@ class DesktopApp:
   span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
   top=26
   result=self.cache.get(self.strategy.get());p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
-  valid_result=bool(p and result and result['key']==self.key(p))
+  valid_result=bool(p and result and (result.get('imported') or result['key']==self.key(p)))
   btc_definition=('BTC价格：参考价绿 / 现货灰 / 目标黄虚线',[('reference_price','#148d73',None),('spot_price','#9aa3b0',None),('target_price','#c68a17',(4,3))],False)
   definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True)]
   keys=tuple(key for _,series,_ in definitions for key,_,_ in series)
@@ -2853,6 +2891,7 @@ class DesktopApp:
   ttk.Label(summary_bar,text='这里只切换统计展示，不会重新回测或改变交易记录。').pack(side='left')
   self.export_backtest_button=ttk.Button(summary_bar,text='导出回测数据',command=self.export_backtest_data)
   self.export_backtest_button.pack(side='right')
+  ttk.Button(summary_bar,text='导入回测数据',command=self.import_backtest_data).pack(side='right',padx=(0,6))
   self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
   ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
   self.performance_board=PerformanceBoard(self.summary_tab,tk,ttk,self.open_ranked_strategy,on_select=self.show_strategy_days)
@@ -2929,13 +2968,13 @@ class DesktopApp:
    rows=[]
    for name,r in self.cache.items():
     p=next((p for p in self.settings['profiles'] if p['name']==name),None)
-    if not p or r['key']!=self.key(p):continue
+    if not p or (not r.get('imported') and r['key']!=self.key(p)):continue
     summary=self.summary_for_result(r);total=summary['eligible_complete_rounds']+summary['excluded_incomplete_rounds']
     closed=summary.get('closed_rounds',0)
     rows.append(dict(summary,strategy=name,win_rate=summary.get('winning_rounds',0)/closed if closed else None,done_rounds=total,total_rounds=total))
    self.performance_board.update(rows,'最终汇总｜%s｜双击策略查看行情买卖标记'%self.summary_period.get() if rows else '暂无回测结果')
   result=self.cache.get(self.strategy.get());profile=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get())
-  if result and result['key']==self.key(profile):
+  if result and (result.get('imported') or result['key']==self.key(profile)):
    self.inapp_info.set(self.metrics.get()+'。收益为盘口回放估算；已实际平仓/结算的缺口局计入收益，未能定价的仓位仍单列不确定。')
   else:
    result=None
@@ -3130,7 +3169,7 @@ class DesktopApp:
  def show_strategy_days(self,name):
   result=self.cache.get(name)
   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
-  if profile and result and result['key']==self.key(profile):
+  if profile and result and (result.get('imported') or result['key']==self.key(profile)):
    if '_calendar' not in result:
     rows=[]
     for day in sorted(self.coverage_by_date(result),reverse=True):
