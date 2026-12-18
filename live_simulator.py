@@ -18,7 +18,7 @@ import urllib.request
 from collections import deque
 from realtime_core import SharedFeed
 from safety import entry_budget_status, REAL_EXECUTION
-from market_data_quality import usable_reference, round_quality_reason
+from execution_model import usable_reference, round_quality_reason
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundHistoryView,

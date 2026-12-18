@@ -25,7 +25,7 @@ import io
 import zipfile
 import zlib
 import safety as BUILTIN_SAFETY
-from market_data_quality import DATA_QUALITY_REVISION, usable_reference, round_quality_reason
+from execution_model import DATA_QUALITY_REVISION, usable_reference, round_quality_reason
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
  STRATEGY_TICK_OFFSET_MS, DEFAULT_SLIPPAGE_BPS, PRE_CLOSE_BUY_GUARD_MS,
  buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,

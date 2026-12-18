@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager, nullcontext
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
-from market_data_quality import REFERENCE_QUARANTINES_MS
+from execution_model import REFERENCE_QUARANTINES_MS
 from strategy_runtime import DEFAULT_MAX_GAP_MS
 
 
