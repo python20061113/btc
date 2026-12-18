@@ -1425,6 +1425,7 @@ class LiveSimulationPanel:
         self.messages = queue.Queue()
         self.price_points = []
         self.last_chart_second = None
+        self._chart_end = None
         self.saved_daily = None
         self.warmup_announced = False
         self.build()
@@ -1595,7 +1596,7 @@ class LiveSimulationPanel:
         self.feed.start()
         self.started_at = time.time()
         self.running = self.locked = True
-        self.price_points.clear();self.last_chart_second = None;self.log.delete(0, "end")
+        self.price_points.clear();self.last_chart_second = None;self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="disabled")
         self.start_btn.configure(state="disabled");self.stop_btn.configure(state="normal")
         self.live_status.set("运行中 · %s · 最近一小时滚动缓存" % name)
@@ -1645,7 +1646,7 @@ class LiveSimulationPanel:
         self.session.purge_market_data()
         self.feed = self.session = self.last_snapshot = None
         self.locked = False;self.started_at = None
-        self.price_points.clear();self.log.delete(0, "end")
+        self.price_points.clear();self._chart_end = None;self.log.delete(0, "end")
         self.choose_button.configure(state="normal")
         self.start_btn.configure(state="normal",text="开始实时模拟");self.stop_btn.configure(state="disabled")
         self.live_status.set("未启动 · 模拟与影子逻辑已统一 · 不发送真实订单")
@@ -1752,7 +1753,12 @@ class LiveSimulationPanel:
         lo,hi = min(values),max(values)
         if lo == hi:lo -= 1;hi += 1
         pad = (hi-lo)*.08;lo -= pad;hi += pad
-        end=max(points[-1][0],time.time());start=end-self.CHART_WINDOW_SECONDS
+        # Use the feed timestamp as the sole horizontal-axis clock. Mixing it
+        # with time.time() made the whole window jump when the two clocks
+        # briefly differed or a snapshot arrived late.
+        latest = float(points[-1][0])
+        self._chart_end = latest if self._chart_end is None else max(self._chart_end, latest)
+        end = self._chart_end;start=end-self.CHART_WINDOW_SECONDS
         x=lambda stamp:left+(stamp-start)/(end-start)*(right-left);y=lambda value:bottom-(value-lo)/(hi-lo)*(bottom-top)
         for index in range(5):
             value=lo+(hi-lo)*index/4;yy=y(value);canvas.create_line(left,yy,right,yy,fill="#1d3046");canvas.create_text(left-7,yy,text="%.1f"%value,fill=self.MUTED,anchor="e",font=("Consolas",9))
