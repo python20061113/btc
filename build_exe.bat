@@ -30,7 +30,7 @@ set "BUILD_ROOT=%LOCALAPPDATA%\BTCReplay\build-cache\%BUILD_TAG%"
 set "DIST_DIR=%BUILD_ROOT%\dist"
 set "WORK_DIR=%BUILD_ROOT%\work"
 set "SPEC_DIR=%BUILD_ROOT%\spec"
-set "BUILT_EXE=%DIST_DIR%\量化模拟器.exe"
+set "BUILT_EXE=%DIST_DIR%\QuantSimulator.exe"
 
 
 rem Find top-level modules without importing the SDK, numpy or scipy repeatedly.
@@ -56,7 +56,7 @@ if not exist "%SPEC_DIR%" goto :failed_keep
 echo [3/5] Building the one-file EXE with cached analysis...
 echo The first build still collects dependencies. Later builds reuse this work.
 python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
-    --name "量化模拟器" ^
+    --name QuantSimulator ^
     --icon "%SOURCE_DIR%assets\btc_quant_icon.ico" ^
     --hidden-import backtest_history ^
     --hidden-import backtest_cache ^
