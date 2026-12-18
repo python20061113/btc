@@ -28,13 +28,7 @@ import safety as BUILTIN_SAFETY
 from market_data_quality import DATA_QUALITY_REVISION, usable_reference, round_quality_reason
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
  STRATEGY_TICK_OFFSET_MS, DEFAULT_SLIPPAGE_BPS, PRE_CLOSE_BUY_GUARD_MS,
-<<<<<<< HEAD
- MAKER_FEE_BPS, MAKER_MIN_REST_MS,
  buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
- maker_post_only_valid, maker_buy_filled,
-=======
- buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  market_speed_bump_ms, market_status_allows_trading, price_payout_factors)
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
@@ -49,10 +43,7 @@ from backtest_cache import (unpack_blob, extract_top_of_book, top_tuple_to_dict,
                             strategy_run_key, load_cached_coverages, save_cached_coverages,
                             load_strategy_checkpoints, save_strategy_checkpoints)
 from software_dashboard import PerformanceBoard
-<<<<<<< HEAD
-=======
 from calendar_views import PagedRows, week_start, chart_lines
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 from strategy_selector import StrategySelector
 
 ROOT=Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else Path(__file__).resolve().parent
@@ -664,13 +655,8 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
   status='no_entry',reason='no_signal',entry_time='',exit_time='',side='',cost=0.,returned=None,pnl=None,
   flipped=False,entry_reference=None,entry_distance=None,entry_impulse=None,entry_speed=None,entry_ask=None,entry_bid=None,fees_usdt=0.)
  if not rows:return result
-<<<<<<< HEAD
- strategy_state=strategy_state or {'session':{},'round':{},'continuous':{}};strategy_state['round']={'_filled_entries':0,'_filled_spent':0.0}
- positions={};cost=0.;proceeds=0.;entry_ms=None;entry_elapsed=None;entry_plan=None;peak_pnl=None;flip=False;trace=[];gap=bool(r.get('_coverage_gap'));last_ms=None;resting_order=None
-=======
  strategy_state=strategy_state or {'session':{},'round':{},'continuous':{}};strategy_state['round']={}
  positions={};cost=0.;proceeds=0.;entry_ms=None;entry_elapsed=None;entry_plan=None;peak_pnl=None;flip=False;trace=[];gap=bool(r.get('_coverage_gap'));last_ms=None
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  cutoff=(r['end']-p['exit_remaining'])*1000
  base_lat=int(c['latency_ms']);lat=max(base_lat,int(getattr(h,'speed_bump_ms',0))) if base_lat>0 else 0
  slip_bps=float(c.get('slippage_bps',DEFAULT_SLIPPAGE_BPS) or 0)
@@ -784,13 +770,7 @@ def simulate_round(h,r,p,c,cash,risk_state=None,strategy_state=None,checkpoint=N
     asks=h.levels(decision_book,side,True);bids=h.levels(decision_book,side,False)
     if not asks or not bids:result['reason']='empty_top';continue
     ask_p,ask_q=asks[0];bid_p,bid_q=bids[0]
-<<<<<<< HEAD
-   order_type=entry_plan.get('order_type','market')
-   check_px=entry_plan['limit_price'] if order_type=='limit_post_only' else ask_p
-   if not p['min_entry_ask']<=check_px<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
-=======
    if not p['min_entry_ask']<=ask_p<=p['max_entry_ask'] or ask_p-bid_p>p['max_spread']:continue
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    amount=float(entry_plan.get('amount',p['stake']));sizer=STRATEGY_SIZERS.get(p['name'])
    if sizer:
     amount=sizer(dict(params=p,side=side,elapsed=elapsed,remaining=remaining_s,
@@ -1541,13 +1521,9 @@ def load_config():
  if not CONFIG.exists():CONFIG.write_text(json.dumps(DEFAULTS,ensure_ascii=False,indent=2),encoding='utf-8')
  settings=json.loads(CONFIG.read_text(encoding='utf-8'));settings['coverage_mode']='window'
  # Migrate only when this new build is launched by the user, never while editing files.
-<<<<<<< HEAD
- local_strategies=Path(default_strategy_folder())
-=======
  local_strategies=ROOT/'有效策略'
  if not local_strategies.is_dir() and (ROOT/'btc_recorder_v2'/'有效策略').is_dir():
   local_strategies=ROOT/'btc_recorder_v2'/'有效策略'
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  settings.setdefault('strategy_folder',str(local_strategies))
  if settings.get('_letter_selector_revision',0)<1 and any(local_strategies.glob('A1.0_*.py')):
   settings['strategy_folder']=str(local_strategies)
@@ -1989,11 +1965,7 @@ class DesktopApp:
   ttk.Label(bar,textvariable=self.filename,style='Card.TLabel').pack(side='left',padx=10)
   ttk.Button(bar,text='刷新当前文件',command=self.reload).pack(side='right')
   controls=ttk.Frame(card1_wrap,style='Card.TFrame');controls.pack(fill='x',pady=(3,3))
-<<<<<<< HEAD
-  ttk.Label(controls,text='显示范围',style='Muted.TLabel').pack(side='left');self.period_box=ttk.Combobox(controls,textvariable=self.period,values=['全部时间','单日','单局五分钟'],state='readonly',width=11);self.period_box.pack(side='left',padx=(6,4));self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
-=======
   ttk.Label(controls,text='显示范围',style='Muted.TLabel').pack(side='left');self.period_box=ttk.Combobox(controls,textvariable=self.period,values=['全部时间','每周','单日','单局五分钟'],state='readonly',width=11);self.period_box.pack(side='left',padx=(6,4));self.period_box.bind('<<ComboboxSelected>>',self.apply_range)
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   ttk.Button(controls,text='回到全部时间',command=self.show_all_time).pack(side='left',padx=4)
   ttk.Label(controls,text='定位日期',style='Muted.TLabel').pack(side='left',padx=(8,0));self.date_box=ttk.Combobox(controls,textvariable=self.date,state='readonly',width=11);self.date_box.pack(side='left',padx=(6,4));self.date_box.bind('<<ComboboxSelected>>',self.date_changed)
   self.previous_round_button=ttk.Button(controls,text='◀ 上一天',command=lambda:self.shift(-1),state='disabled');self.previous_round_button.pack(side='left',padx=3)
@@ -2062,10 +2034,7 @@ class DesktopApp:
   self.chart_strategy_box.bind('<<ComboboxSelected>>',lambda event:self.show_result())
   for text,color in [('▲ 买涨  ■ 卖涨','#2563eb'),('▼ 买跌  ■ 卖跌','#7c3aed'),('◆ 结算','#64748b')]:
    tk.Label(self.chart_controls,text=text,bg='#edf2f7',fg=color,font=('Microsoft YaHei UI',9)).pack(side='left',padx=(0,12))
-<<<<<<< HEAD
-=======
   self.canvas.bind('<Map>',lambda event:self.draw())
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   self.canvas.bind('<Configure>',lambda e:self.draw());self.canvas.bind('<Motion>',self.hover);self.canvas.bind('<MouseWheel>',self.wheel)
   self.canvas.bind('<Button-4>',lambda e:self.linux_wheel(e,1));self.canvas.bind('<Button-5>',lambda e:self.linux_wheel(e,-1))
   self.canvas.bind('<ButtonPress-1>',self.drag_start);self.canvas.bind('<B1-Motion>',self.drag_move);self.canvas.bind('<ButtonRelease-1>',self.drag_end)
@@ -2446,14 +2415,11 @@ class DesktopApp:
   self.set_boundary_selection('start',starts[0] if starts else '');self.set_boundary_selection('end',ends[-1] if ends else '');self.apply_backtest_range()
 
  def key(self,p):return (DATA_QUALITY_REVISION,self.dataset['path'] if self.dataset else '',self.backtest_range_start.get().strip(),self.backtest_range_end.get().strip(),self.settings.get('coverage_mode','strict'),self.settings.get('_safety_sha256'),json.dumps(p,sort_keys=True))
-<<<<<<< HEAD
-=======
 
  def clear_view_indexes(self):
   self._coverage_cache={}
   self._coverage_by_date={}
   self._marks_cache={}
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
  def coverage_rows(self,result):
   path=result['output']/'round_coverage.csv';key=str(path)
@@ -2699,14 +2665,10 @@ class DesktopApp:
    c.pop('_range_start_ms',None);c.pop('_range_end_ms',None)
   else:
    c['_range_start_ms']=int(range_start*1000);c['_range_end_ms']=int(range_end*1000)
-<<<<<<< HEAD
-  self.cache={};self.refresh_inapp()
-=======
   self.cache={}
   self.clear_view_indexes()
   self.update_summary_periods()
   self.refresh_inapp()
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   self.performance_board.update([],'准备回测｜正在检查数据库和时间范围')
   self.notebook.select(self.calculation_tab)
   key_by_name={p['name']:self.key(p) for p in profiles};self.busy=True
@@ -2783,35 +2745,24 @@ class DesktopApp:
    c.delete('all')
    self.marker_tooltips={}
    c.create_text(w/2,height/2,text='将 BTC 采集数据库拖到这里\n或点击左上角“打开数据文件”\n\n自动识别时间 · 小时/天/周切换 · 策略比较',justify='center',font=('Microsoft YaHei',18),fill='#66788b');return
-<<<<<<< HEAD
-  self.plot_times=getattr(self,'plot_times',None) or [r['_t'] for r in self.dataset['rows']];rows=self.series_rows();span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
-=======
   span=max(1,self.end-self.start);left,right=78,w-22;pw=right-left
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   top=26
   result=self.cache.get(self.strategy.get());p=next((p for p in self.settings['profiles'] if p['name']==self.strategy.get()),None)
   valid_result=bool(p and result and result['key']==self.key(p))
   btc_definition=('BTC价格：参考价绿 / 现货灰 / 目标黄虚线',[('reference_price','#148d73',None),('spot_price','#9aa3b0',None),('target_price','#c68a17',(4,3))],False)
   definitions=[btc_definition] if self.period.get()=='全部时间' else [btc_definition,('预测份额报价：涨绿 / 跌红；买入实线 / 卖出虚线',[('up_ask','#148d73',None),('up_bid','#148d73',(4,3)),('down_ask','#d2586d',None),('down_bid','#d2586d',(4,3))],True)]
-<<<<<<< HEAD
-=======
   keys=tuple(key for _,series,_ in definitions for key,_,_ in series)
   lines=self.display_lines(keys,pw)
   if lines is None:return
   c.delete('all')
   self.marker_tooltips={}
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   available=max(80,height-top-28)
   weights=[1.0] if len(definitions)==1 else [.62,.38]
   self.plot_axes=[];offset=0
   for idx,(label,series,prob) in enumerate(definitions):
    panel=available*weights[idx];y0=top+offset;y1=y0+panel-30;offset+=panel
    c.create_text(left,y0-12,text=label,anchor='w',fill='#3e526a',font=('Microsoft YaHei',10))
-<<<<<<< HEAD
-   vals=[r[k] for r in rows for k,_,_ in series if r.get(k) is not None]
-=======
    vals=[v for key,_,_ in series for segment in lines[key] for _,v in segment] if not prob else []
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    lo,hi=(0.,1.) if prob else (min(vals),max(vals)) if vals else (0.,1.)
    if lo==hi:lo-=1;hi+=1
    if not prob:pad=(hi-lo)*.08;lo-=pad;hi+=pad
@@ -2823,11 +2774,7 @@ class DesktopApp:
    # Every five minutes when zoomed in; thin boundary lines at wider scales.
    step=300*max(1,math.ceil(span/300/150));boundary=math.ceil(self.start/step)*step
    for t in range(int(boundary),int(self.end)+1,int(step)):c.create_line(xp(t),y0,xp(t),y1,fill='#eef0f4',dash=(2,4))
-<<<<<<< HEAD
-   for key,color,dash in series:self.draw_series(rows,key,color,dash,xp,yp,left,right)
-=======
    for key,color,dash in series:self.draw_series(lines[key],color,dash,xp,yp)
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
    if idx==0 and valid_result:
     for mark in self.strategy_marks(result):
      t=mark['time'];i=bisect.bisect_right(self.plot_times,t)-1
@@ -2909,18 +2856,6 @@ class DesktopApp:
   self.inapp_info=tk.StringVar(value='先运行回测，收益将直接显示在本页，不使用浏览器。')
   ttk.Label(self.summary_tab,textvariable=self.inapp_info,wraplength=1150).pack(fill='x',pady=(0,8))
   self.performance_board=PerformanceBoard(self.summary_tab,tk,ttk,self.open_ranked_strategy,on_select=self.show_strategy_days)
-<<<<<<< HEAD
-  self.performance_board.frame.pack(fill='both',expand=True)
-  self.summary_tree=self.performance_board.tree
-  self.trade_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.trade_tab,text='逐局交易记录')
-  trade_bar=ttk.Frame(self.trade_tab);trade_bar.pack(fill='x',pady=(0,8))
-  ttk.Label(trade_bar,textvariable=self.strategy).pack(side='left')
-  ttk.Label(trade_bar,text='在行情曲线顶部切换查看策略；双击收益排名也可打开该策略曲线。').pack(side='left',padx=12)
-  cols=('round','start','side','entry','exit','cost','returned','fees','pnl','status','reason')
-  self.trade_tree=self.make_tree(self.trade_tab,cols,['局号','本局开始','方向','入场时间','出场时间','投入','卖回/兑付','手续费(U)','净盈亏(已扣费)','状态','退出/跳过原因'],[210,145,60,145,145,70,90,95,110,100,180])
-  self.coverage_tab=ttk.Frame(self.notebook,padding=10);self.notebook.add(self.coverage_tab,text='完整性及排除原因')
-  self.coverage_tree=self.make_tree(self.coverage_tab,('round','start','seconds','missing','imputed','selected','reason'),['局号','开始时间','真实采样秒','缺失秒数','补齐秒数','是否纳入','缺失及排除原因'],[230,155,95,85,85,90,430])
-=======
   self.performance_board.on_date_open=self.open_daily_records
   self.performance_board.frame.pack(fill='both',expand=True)
   self.summary_tree=self.performance_board.tree
@@ -2969,7 +2904,6 @@ class DesktopApp:
 
   self.coverage_pages=PagedRows(self.coverage_tree,coverage_bar,self.coverage_values)
   self.notebook.bind('<<NotebookTabChanged>>',self.display_page,add='+')
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 
  def make_tree(self,parent,columns,labels,widths):
   ttk=self.ttk;frame=ttk.Frame(parent);frame.pack(fill='both',expand=True)
@@ -2986,17 +2920,11 @@ class DesktopApp:
 
  def refresh_inapp(self):
   if not hasattr(self,'summary_tree'):return
-<<<<<<< HEAD
-  self.update_summary_periods()
-  self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
-  for tree in (self.trade_tree,self.coverage_tree):tree.delete(*tree.get_children())
-=======
   self.summary_period_box.configure(state='disabled' if self.busy else 'readonly')
   names=[p['name'] for p in self.settings['profiles']]
   if names!=getattr(self,'_record_names',None):
    self.record_strategy['values']=names
    self._record_names=names
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   if not self.busy:
    rows=[]
    for name,r in self.cache.items():
@@ -3009,12 +2937,6 @@ class DesktopApp:
   result=self.cache.get(self.strategy.get());profile=next(p for p in self.settings['profiles'] if p['name']==self.strategy.get())
   if result and result['key']==self.key(profile):
    self.inapp_info.set(self.metrics.get()+'。收益为盘口回放估算；已实际平仓/结算的缺口局计入收益，未能定价的仓位仍单列不确定。')
-<<<<<<< HEAD
-   for index,t in enumerate(result['trades']):
-    self.trade_tree.insert('', 'end',iid=str(index),values=[t['round_id'],t['start'],'涨' if t['side']=='up' else '跌' if t['side']=='down' else '—',t['entry_time'],t['exit_time'],self.display_num(t['cost']),self.display_num(t['returned']),self.display_num(t.get('fees_usdt')),self.display_num(t['pnl']),t['status'],t['reason']])
-   for r in self.coverage_rows(result):self.coverage_tree.insert('', 'end',values=[r['round_id'],r['start'],r['recorded_seconds'],r.get('missing_seconds','—'),r.get('imputed_seconds','0'),'纳入' if str(r['complete']).lower() in ('true','1') else '排除','完整' if r['reason']=='complete' else r['reason']])
-  else:self.inapp_info.set('当前策略还没有回测结果。请点击“一次回测全部策略”。')
-=======
   else:
    result=None
    self.inapp_info.set('当前策略还没有回测结果。请点击“回测所选策略”。')
@@ -3156,7 +3078,6 @@ class DesktopApp:
    self.notebook.select(self.chart_tab)
 
 
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  def install_drop(self):
   if sys.platform!='win32':return
   # Native Windows WM_DROPFILES; no pip dependency and no fixed working directory.
@@ -3210,15 +3131,6 @@ class DesktopApp:
   result=self.cache.get(name)
   profile=next((p for p in self.settings['profiles'] if p['name']==name),None)
   if profile and result and result['key']==self.key(profile):
-<<<<<<< HEAD
-   days=sorted({row.get('start','')[:10] for row in self.coverage_rows(result) if row.get('start')},reverse=True)
-   rows=[]
-   for day in days:
-    summary=self.summary_for_result(result,day)
-    trades=[t for t in result['trades'] if t.get('start','')[:10]==day and float(t.get('cost') or 0)>0]
-    rows.append(dict(summary,day=day,trades=trades,note='按五分钟局开始日统计；净收益已扣手续费'))
-   self.performance_board.update_days(name,rows)
-=======
    if '_calendar' not in result:
     rows=[]
     for day in sorted(self.coverage_by_date(result),reverse=True):
@@ -3226,7 +3138,6 @@ class DesktopApp:
      rows.append(dict(summary,day=day,note='按局开始日统计，点击日期查看逐笔成交'))
     result['_calendar']=rows
    self.performance_board.update_days(name,result['_calendar'])
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
   else:
    rows=self.performance_board.rows.get(name,{}).get('daily_rows',[])
    self.performance_board.update_days(name,rows)
@@ -3276,11 +3187,7 @@ def _poll(self):
     grouped={}
     for trade in trades:grouped.setdefault(trade['strategy'],[]).append(trade)
     for p in profiles:
-<<<<<<< HEAD
-     self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=[t for t in trades if t['strategy']==p['name']],output=out,key=keys[p['name']])
-=======
      self.cache[p['name']]=dict(summary=next(s for s in summary if s['strategy']==p['name']),trades=grouped.get(p['name'],[]),output=out,key=keys[p['name']])
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
     final_rows=[dict(row,done_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds'],total_rounds=row['eligible_complete_rounds']+row['excluded_incomplete_rounds']) for row in summary]
     total=final_rows[0]['total_rounds'] if final_rows else 0
     self.update_calculation_view(final_rows,total,total,getattr(self,'_calculation_workers',1));latest_rows=None

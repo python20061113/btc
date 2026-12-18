@@ -27,13 +27,7 @@ from strategy_runtime import (API_VERSION, CAPABILITIES, PriceSeriesView, RoundH
  build_account_context, build_spot_context, build_segment_index, DEFAULT_MAX_GAP_MS)
 from execution_model import (BOOK_MAX_AGE_MS, REFERENCE_EVENT_MAX_AGE_MS, REFERENCE_RECV_MAX_AGE_MS,
  STRATEGY_TICK_OFFSET_MS, PRE_CLOSE_BUY_GUARD_MS,
-<<<<<<< HEAD
- MAKER_FEE_BPS, MAKER_MIN_REST_MS,
  buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
- maker_post_only_valid, maker_buy_filled,
-=======
- buy_fok, sell_fok, buy_limit_price, sell_limit_price, filter_buy_levels, filter_sell_levels,
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
  market_speed_bump_ms, market_status_allows_trading, price_payout_factors)
 
 TZ = timezone(timedelta(hours=8))
@@ -990,44 +984,6 @@ class PaperSession:
             output.append(self.event("blocked", "安全规则拒绝入场：" + refusal))
             self.traded_rounds.add(round_info["id"])
             return output
-<<<<<<< HEAD
-        if order_type == "limit_post_only":
-            remaining_s = round_info["end"] - now_ms / 1000.0
-            if remaining_s <= float(plan.get("cancel_remaining", 20.0)):
-                return output
-            if self.settings.get("real_limit_direct"):
-                spot_now = (snapshot.get("spot") or {}).get("price")
-                st_feat = self.statistical_features(now_ms, info.get("reference")) if info.get("reference") is not None else {}
-                output.append(self.event(
-                    "limit_buy",
-                    "Maker限价挂单(Post-Only)：买%s %.2f USDT @ %.4f" % ("涨" if side == "up" else "跌", amount, plan["limit_price"]),
-                    side=side, amount=amount, limit_price=float(plan["limit_price"]),
-                    ttl_seconds=float(plan.get("ttl_seconds", 12.0)),
-                    cancel_remaining=float(plan.get("cancel_remaining", 20.0)),
-                    cancel_on_spot_shock_sigma=plan.get("cancel_on_spot_shock_sigma"),
-                    place_spot=spot_now, place_sigma=st_feat.get("volatility_per_s") or 3.0,
-                    hold_to_settlement=bool(plan.get("hold_to_settlement", True)),
-                    reason=plan.get("reason"), round_id=round_info["id"],
-                ))
-                return output
-            base_lat = int(self.settings.get("latency_ms", 0) or 0)
-            spot_now = (snapshot.get("spot") or {}).get("price")
-            st_feat = self.statistical_features(now_ms, info.get("reference")) if info.get("reference") is not None else {}
-            self.resting_order = {
-                "round_id": round_info["id"], "side": side, "amount": amount,
-                "limit_price": float(plan["limit_price"]), "placed_ms": now_ms + base_lat,
-                "active": False, "ttl_seconds": float(plan.get("ttl_seconds", 12.0)),
-                "cancel_remaining": float(plan.get("cancel_remaining", 20.0)),
-                "shock_sigma": plan.get("cancel_on_spot_shock_sigma"),
-                "place_spot": spot_now, "place_sigma": st_feat.get("volatility_per_s") or 3.0,
-                "cancel_due_ms": None, "cancel_reason": None, "entry_elapsed": elapsed,
-                "info": info, "plan": plan,
-            }
-            output.append(self.event("limit_place", "提交Maker挂单：%s %.2f U @ %.4f" % ("涨" if side == "up" else "跌", amount, plan["limit_price"]),
-                                     side=side, amount=amount, limit_price=plan["limit_price"], round_id=round_info["id"]))
-            return output
-=======
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         latency = self._order_latency_ms(snapshot, round_info)
         if self.account_provider is None and now_ms + latency + PRE_CLOSE_BUY_GUARD_MS >= int(round_info["end"] * 1000):
             return output + self.diagnostic_once(

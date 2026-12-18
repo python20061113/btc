@@ -24,15 +24,11 @@ _SQRT_5 = math.sqrt(5.0)
 _SCALE_T5 = math.sqrt(5.0 / 3.0)
 
 STRATEGY = {
-<<<<<<< HEAD:有效策略/Q4_Q1V2与v13高胜率双核.py
-    "name": "Q4_Q1V3与无量纲v13双核",
-=======
     "name": "旧1.0_Q4双核高胜率",
     "series": "旧",
     "version": "1.0",
     "source_family": "Q4_Q1V2与v13高胜率双核",
     "category": "定价/现货",
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档):淘汰策略/旧1.0_Q4双核高胜率.py
     "mode": "momentum",
     "stake": 2.20,
     "entry_start": 120,

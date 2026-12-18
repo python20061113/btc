@@ -17,11 +17,6 @@ def strategy_category(profile):
     if profile.get('category'):
         return str(profile['category'])
     name = str(profile['name'])
-<<<<<<< HEAD
-    if any(key in name for key in ('Maker', '做市', '限价', '挂单')):
-        return 'Maker做市/挂单'
-=======
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
     if any(key in name for key in ('LGBM', '定价', '套利', '概率')):
         return '定价/现货'
     if any(key in name for key in ('剥头皮', '盘口', '耗竭', '高频')):
@@ -82,11 +77,8 @@ class StrategySelector:
         scroll.pack(side='right', fill='y')
         self.canvas.pack(side='left', fill='both', expand=True)
         self.body = ttk.Frame(self.canvas, padding=(10, 6))
-<<<<<<< HEAD
-=======
         self._checks = {}
         self._empty = ttk.Label(self.body, text='当前筛选下没有策略', padding=16)
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.body_id = self.canvas.create_window((0, 0), window=self.body, anchor='nw')
         self.body.bind('<Configure>', lambda _: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.body_id, width=e.width))
@@ -158,25 +150,6 @@ class StrategySelector:
         self.render_rows()
 
     def render_rows(self):
-<<<<<<< HEAD
-        for child in self.body.winfo_children():
-            child.destroy()
-        self.visible = self.visible_profiles()
-        for p in self.visible:
-            name = p['name']
-            variable = self.variables.get(name)
-            if variable is None:
-                continue
-            row = ttk.Checkbutton(self.body,
-                text=f"[{strategy_group(p)}系列 · {strategy_category(p)}]  {name}",
-                variable=variable, command=lambda n=name: self.changed(n), padding=(3, 7))
-            row.pack(anchor='w', fill='x')
-            row.bind('<MouseWheel>', self._wheel)
-            if not self.editable:
-                row.state(['disabled'])
-        if not self.visible:
-            ttk.Label(self.body, text='当前筛选下没有策略', padding=16).pack(anchor='w')
-=======
         for widget in self.body.pack_slaves():
             widget.pack_forget()
         self.visible = self.visible_profiles()
@@ -195,7 +168,6 @@ class StrategySelector:
             self._checks[name].pack(anchor='w', fill='x')
         if not self.visible:
             self._empty.pack(anchor='w')
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.canvas.yview_moveto(0)
         self.update_count()
 
@@ -223,12 +195,9 @@ class StrategySelector:
         self.changed()
 
     def replace_profiles(self, profiles, variables):
-<<<<<<< HEAD
-=======
         for row in self._checks.values():
             row.destroy()
         self._checks.clear()
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
         self.profiles = sorted(list(profiles), key=strategy_sort_key)
         self.variables = variables
         if self.series not in {strategy_group(p) for p in self.profiles}:

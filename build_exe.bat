@@ -43,11 +43,7 @@ if errorlevel 1 (
 )
 
 echo [1/5] Checking source syntax...
-<<<<<<< HEAD
-python -c "from pathlib import Path; names=('btc_simulator_gui.py','backtest_history.py','backtest_cache.py','live_simulator.py','real_trader.py','strategy_runtime.py','safety.py','software_dashboard.py','execution_model.py','realtime_core.py','execution_accounting.py','live_paper_store.py','market_data_quality.py','strategy_selector.py'); [compile(Path(n).read_text(encoding='utf-8-sig'),n,'exec') for n in names]"
-=======
 python -c "from pathlib import Path; names=('btc_simulator_gui.py','backtest_history.py','backtest_cache.py','live_simulator.py','real_trader.py','strategy_runtime.py','safety.py','software_dashboard.py','execution_model.py','realtime_core.py','execution_accounting.py','live_paper_store.py','market_data_quality.py','strategy_selector.py','calendar_views.py'); [compile(Path(n).read_text(encoding='utf-8-sig'),n,'exec') for n in names]"
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
 if errorlevel 1 goto :failed
 
 echo [2/5] Reusing incremental build cache...
@@ -68,10 +64,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
     --hidden-import execution_accounting ^
     --hidden-import software_dashboard ^
     --hidden-import strategy_selector ^
-<<<<<<< HEAD
-=======
     --hidden-import calendar_views ^
->>>>>>> 29aaaa3 (更新模拟器界面并整理策略归档)
     --hidden-import live_paper_store ^
     --hidden-import market_data_quality ^
     --hidden-import requests ^
