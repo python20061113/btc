@@ -113,6 +113,9 @@ echo [4/5] Packaging complete. No self-test or application launch.
 echo [5/5] Copying the new EXE to Desktop...
 python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); dst=pathlib.Path(r'%DESKTOP_DIR%')/('BTC\u6a21\u62df\u5668.exe'); shutil.copy2(src,dst); print('Created:',dst)"
 if errorlevel 1 goto :copy_pending
+rem Clear Explorer's cached icon for the reused Desktop EXE path.
+where ie4uinit.exe >nul 2>nul
+if not errorlevel 1 ie4uinit.exe -ClearIconCache >nul 2>nul
 goto :copy_done
 
 :copy_pending
