@@ -1780,8 +1780,13 @@ class LiveSimulationPanel:
                 p3=samples[index+2] if index+2 < len(samples) else p2
                 for step in range(steps):
                     t=step/steps; t2=t*t; t3=t2*t
-                    qx=.5*((2*p1[0])+(-p0[0]+p2[0])*t+(2*p0[0]-5*p1[0]+4*p2[0]-p3[0])*t2+(-p0[0]+3*p1[0]-3*p2[0]+p3[0])*t3)
-                    qy=.5*((2*p1[1])+(-p0[1]+p2[1])*t+(2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2+(-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)
+                    # Keep X strictly advancing and clamp the interpolated
+                    # Y to the neighboring observations.  This preserves a
+                    # smooth visual line without Catmull-Rom overshoot that
+                    # can visibly wiggle left/right between live ticks.
+                    qx=p1[0]+(p2[0]-p1[0])*t
+                    raw_y=.5*((2*p1[1])+(-p0[1]+p2[1])*t+(2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2+(-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)
+                    qy=max(min(raw_y,max(p1[1],p2[1])),min(p1[1],p2[1]))
                     smooth.extend((qx,qy))
             smooth.extend(samples[-1])
             if len(smooth)>=4:canvas.create_line(*smooth,fill=color,width=1.7,smooth=True)
