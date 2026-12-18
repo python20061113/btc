@@ -57,6 +57,7 @@ echo [3/5] Building the one-file EXE with cached analysis...
 echo The first build still collects dependencies. Later builds reuse this work.
 python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
     --name "BTC_Simulator" ^
+    --icon "%SOURCE_DIR%assets\btc_quant_icon.ico" ^
     --hidden-import backtest_history ^
     --hidden-import backtest_cache ^
     --hidden-import orjson ^
