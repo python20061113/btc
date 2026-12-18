@@ -1772,28 +1772,11 @@ class LiveSimulationPanel:
             samples=[(x(point[0]), y(point[field])) for point in points if point[field] is not None]
             if len(samples) < 2:
                 continue
-            # Visual-only Catmull-Rom/Hermite interpolation.  The original
-            # samples remain untouched; intermediate points only make the
-            # live canvas less angular without introducing future data.
-            smooth=[]
-            steps=6
-            for index in range(len(samples)-1):
-                p0=samples[index-1] if index else samples[index]
-                p1=samples[index]
-                p2=samples[index+1]
-                p3=samples[index+2] if index+2 < len(samples) else p2
-                for step in range(steps):
-                    t=step/steps; t2=t*t; t3=t2*t
-                    # Keep X strictly advancing and clamp the interpolated
-                    # Y to the neighboring observations.  This preserves a
-                    # smooth visual line without Catmull-Rom overshoot that
-                    # can visibly wiggle left/right between live ticks.
-                    qx=p1[0]+(p2[0]-p1[0])*t
-                    raw_y=.5*((2*p1[1])+(-p0[1]+p2[1])*t+(2*p0[1]-5*p1[1]+4*p2[1]-p3[1])*t2+(-p0[1]+3*p1[1]-3*p2[1]+p3[1])*t3)
-                    qy=max(min(raw_y,max(p1[1],p2[1])),min(p1[1],p2[1]))
-                    smooth.extend((qx,qy))
-            smooth.extend(samples[-1])
-            if len(smooth)>=4:canvas.create_line(*smooth,fill=color,width=1.7,smooth=True)
+            # Live display must remain faithful to the sampled observations:
+            # connect the actual points directly and never invent intermediate
+            # values that can create artificial bends or overshoot.
+            coords=[value for sample in samples for value in sample]
+            if len(coords)>=4:canvas.create_line(*coords,fill=color,width=1.7)
         # The current round's target is shown as a dashed guide so the live
         # reference/spot curves can be read against the settlement threshold.
         target = points[-1][3] if len(points[-1]) > 3 else None
