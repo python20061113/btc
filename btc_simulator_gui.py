@@ -2519,10 +2519,11 @@ class DesktopApp:
    summary_path=root/'当前显示汇总.csv'
    if not summary_path.is_file():raise ValueError('压缩包缺少当前显示汇总.csv')
    with summary_path.open(encoding='utf-8-sig',newline='') as f:summary=list(csv.DictReader(f))
-   trade_map={}
+   trade_map={};folder_map={}
    for trade_path in (root/'回测结果').glob('*/trades.csv'):
     with trade_path.open(encoding='utf-8-sig',newline='') as f:
-     for trade in csv.DictReader(f):trade_map.setdefault(trade.get('strategy'),[]).append(trade)
+     for trade in csv.DictReader(f):
+      trade_map.setdefault(trade.get('strategy'),[]).append(trade);folder_map[trade.get('strategy')]=trade_path.parent
    imported=[]
    for row in summary:
     name=row.get('strategy')
@@ -2536,7 +2537,7 @@ class DesktopApp:
     row.setdefault('strict_complete_rounds',row.get('eligible_complete_rounds',0))
     row.setdefault('window_complete_rounds',row.get('eligible_complete_rounds',0))
     row.setdefault('risk_status','正常')
-    self.cache[name]=dict(summary=row,trades=trade_map.get(name,[]),output=root/'回测结果',key=None,imported=True)
+    self.cache[name]=dict(summary=row,trades=trade_map.get(name,[]),output=folder_map.get(name,root/'回测结果'),key=None,imported=True)
     imported.append(name)
     if not any(p.get('name')==name for p in self.settings['profiles']):
      self.settings['profiles'].append({'name':name,'path':'','_imported':True})
