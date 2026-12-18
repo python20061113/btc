@@ -30,7 +30,7 @@ set "BUILD_ROOT=%LOCALAPPDATA%\BTCReplay\build-cache\%BUILD_TAG%"
 set "DIST_DIR=%BUILD_ROOT%\dist"
 set "WORK_DIR=%BUILD_ROOT%\work"
 set "SPEC_DIR=%BUILD_ROOT%\spec"
-set "BUILT_EXE=%DIST_DIR%\BTC_Simulator.exe"
+set "BUILT_EXE=%DIST_DIR%\量化模拟器.exe"
 
 
 rem Find top-level modules without importing the SDK, numpy or scipy repeatedly.
@@ -56,7 +56,7 @@ if not exist "%SPEC_DIR%" goto :failed_keep
 echo [3/5] Building the one-file EXE with cached analysis...
 echo The first build still collects dependencies. Later builds reuse this work.
 python -m PyInstaller --noconfirm --onefile --windowed --noupx ^
-    --name "BTC_Simulator" ^
+    --name "量化模拟器" ^
     --icon "%SOURCE_DIR%assets\btc_quant_icon.ico" ^
     --hidden-import backtest_history ^
     --hidden-import backtest_cache ^
@@ -111,7 +111,7 @@ echo [4/5] Packaging complete. No self-test or application launch.
 
 :copy_exe
 echo [5/5] Copying the new EXE to Desktop...
-python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); dst=pathlib.Path(r'%DESKTOP_DIR%')/('BTC\u6a21\u62df\u5668.exe'); shutil.copy2(src,dst); print('Created:',dst)"
+python -c "import pathlib,shutil; src=pathlib.Path(r'%BUILT_EXE%'); dst=pathlib.Path(r'%DESKTOP_DIR%')/('\u91cf\u5316\u6a21\u62df\u5668.exe'); shutil.copy2(src,dst); print('Created:',dst)"
 if errorlevel 1 goto :copy_pending
 rem Clear Explorer's cached icon for the reused Desktop EXE path.
 where ie4uinit.exe >nul 2>nul
